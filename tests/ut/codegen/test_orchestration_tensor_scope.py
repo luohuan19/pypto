@@ -105,7 +105,9 @@ def test_loop_yield_cannot_read_closed_scope_tensor():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, a: pl.Tensor[[16, 16], pl.FP32], log: pl.Tensor[[2], pl.INDEX]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             for i in pl.range(2):
                 n = pl.min(i + 1, 2)
                 with pl.scope():
@@ -113,6 +115,9 @@ def test_loop_yield_cannot_read_closed_scope_tensor():
                     for bi in pl.spmd(n):
                         scratch[0:16, 0:16] = pl.add(a, 1.0)
                     a = scratch
+                # Keep the scope before another observable statement. Its local
+                # tensor has gone out of scope when the loop reads its yield.
+                pl.tensor.write(log, [i], n)
             return a
 
     with pytest.raises(ValueError, match="used after its AUTO runtime scope has closed"):
@@ -260,7 +265,7 @@ class Program:
         # Keep the original loop for carry tracking; Default also exercises
         # the ordinary snapshot alias left after folding a one-iteration loop.
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         program = passes.convert_to_ssa()(program)
         generate_code = _generate_orch_code
     if trip_count is None or trip_count > 1 or (trip_count == 1 and consume_fresh):
@@ -307,7 +312,7 @@ class Program:
 """)
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     program = passes.convert_to_ssa()(program)
     if capture_fresh:
         with pytest.raises(ValueError, match="allocation from a closed runtime scope"):
@@ -343,7 +348,7 @@ def test_loop_carry_read_rejects_allocation_closed_by_previous_iteration(trip_co
             return out
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     program = passes.convert_to_ssa()(Program)
     if trip_count > 1:
         with pytest.raises(ValueError, match="allocation from a closed runtime scope"):

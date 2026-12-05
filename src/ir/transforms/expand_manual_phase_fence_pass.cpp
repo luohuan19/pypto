@@ -271,7 +271,7 @@ class ManualPhaseFenceMutator : public IRMutator {
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     std::vector<BarrierDecision> decisions;
     if (in_manual_scope_) {
-      decisions = BuildDecisions(op, op->body_);
+      decisions = BuildDecisions(op, op->body_->stmts_);
     }
 
     std::unordered_map<const Expr*, VarPtr> consumer_to_barrier;
@@ -282,7 +282,7 @@ class ManualPhaseFenceMutator : public IRMutator {
     }
 
     auto body_with_current_rewrites = RewriteCoveredConsumers(op->body_, consumer_to_barrier);
-    auto body_with_nested = VisitStmt(body_with_current_rewrites);
+    auto body_with_nested = VisitControlFlowBody(body_with_current_rewrites);
     auto new_start = VisitExpr(op->start_);
     auto new_stop = VisitExpr(op->stop_);
     auto new_step = VisitExpr(op->step_);
@@ -290,10 +290,10 @@ class ManualPhaseFenceMutator : public IRMutator {
                               new_start.get() != op->start_.get() || new_stop.get() != op->stop_.get() ||
                               new_step.get() != op->step_.get();
     if (!decisions.empty()) {
-      auto new_for = std::make_shared<const ForStmt>(op->loop_var_, std::move(new_start), std::move(new_stop),
-                                                     std::move(new_step), op->iter_args_,
-                                                     std::move(body_with_nested), op->return_vars_, op->span_,
-                                                     op->kind_, op->attrs_, op->leading_comments_);
+      auto new_for = std::make_shared<const ForStmt>(
+          op->loop_var_, std::move(new_start), std::move(new_stop), std::move(new_step), op->iter_args_,
+          std::move(body_with_nested), op->return_vars_, op->span_, op->kind_, op->attrs_,
+          op->leading_comments_, op->hardware_loop_policy_);
       std::vector<StmtPtr> with_barriers;
       with_barriers.reserve(decisions.size() + 1);
       for (const auto& decision : decisions) {
@@ -306,7 +306,7 @@ class ManualPhaseFenceMutator : public IRMutator {
       return std::make_shared<const ForStmt>(op->loop_var_, std::move(new_start), std::move(new_stop),
                                              std::move(new_step), op->iter_args_, std::move(body_with_nested),
                                              op->return_vars_, op->span_, op->kind_, op->attrs_,
-                                             op->leading_comments_);
+                                             op->leading_comments_, op->hardware_loop_policy_);
     }
     return op;
   }
@@ -364,7 +364,7 @@ class ManualPhaseFenceMutator : public IRMutator {
     auto [inserted_it, inserted] = loop_summary_cache_.emplace(for_stmt.get(), LoopBodyDepIndex{});
     if (inserted) {
       inserted_it->second = BuildLoopBodyDepIndex(
-          for_stmt->body_, array_aliases_,
+          for_stmt->body_->stmts_, array_aliases_,
           [this](const ForStmtPtr& nested_for, LoopBodyDepIndex* nested_index, bool include_consumers) {
             MergeNestedLoopSummary(nested_for, nested_index, include_consumers);
           },
@@ -428,8 +428,8 @@ class ManualPhaseFenceMutator : public IRMutator {
     return decisions;
   }
 
-  StmtPtr RewriteCoveredConsumers(const StmtPtr& body,
-                                  const std::unordered_map<const Expr*, VarPtr>& consumer_to_barrier) {
+  ControlFlowBodyPtr RewriteCoveredConsumers(
+      const ControlFlowBodyPtr& body, const std::unordered_map<const Expr*, VarPtr>& consumer_to_barrier) {
     class Rewriter : public IRMutator {
      public:
       explicit Rewriter(const std::unordered_map<const Expr*, VarPtr>& consumer_to_barrier)
@@ -449,7 +449,7 @@ class ManualPhaseFenceMutator : public IRMutator {
 
     if (consumer_to_barrier.empty()) return body;
     Rewriter rewriter(consumer_to_barrier);
-    return rewriter.VisitStmt(body);
+    return rewriter.VisitControlFlowBody(body);
   }
 
   bool in_manual_scope_ = false;

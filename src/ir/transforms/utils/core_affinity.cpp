@@ -21,6 +21,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -67,8 +68,8 @@ CVDirection ClassifyMoveDirection(const CallPtr& call) {
   INTERNAL_CHECK_SPAN(target_memory.has_value(), call->span_)
       << "Internal error: tile.move missing target_memory kwarg";
 
-  bool src_cube = IsCubeMemorySpace(src_memory.value());
-  bool tgt_cube = IsCubeMemorySpace(target_memory.value());
+  bool src_cube = core_affinity::IsCubeMemorySpace(src_memory.value());
+  bool tgt_cube = core_affinity::IsCubeMemorySpace(target_memory.value());
   if (src_cube && !tgt_cube) return CVDirection::CUBE_TO_VECTOR;
   if (!src_cube && tgt_cube) return CVDirection::VECTOR_TO_CUBE;
   return CVDirection::NONE;
@@ -83,6 +84,22 @@ bool IsNoDuplicateCall(const CallPtr& call) {
   return registry.GetEntry(opnode->name_).IsNoDuplicate();
 }
 
+/// True when `call` is one of the zero-operand pipe barriers (`system.bar_*`).
+///
+/// They share a lane rule: each drains ONE hardware pipeline, and the two lanes
+/// of a mixed kernel own different pipelines, so an author may pin one with
+/// `core_type`. Listed by name because they carry no operand or memory spec to
+/// infer a lane from.
+bool IsPipeBarrier(const CallPtr& call) {
+  return IsOp(call, "system.bar_mte1") || IsOp(call, "system.bar_mte2") || IsOp(call, "system.bar_mte3") ||
+         IsOp(call, "system.bar_m") || IsOp(call, "system.bar_v") || IsOp(call, "system.bar_s") ||
+         IsOp(call, "system.bar_fix") || IsOp(call, "system.bar_all");
+}
+
+bool IsBufferToken(const CallPtr& call) {
+  return IsOp(call, "system.get_buf") || IsOp(call, "system.rls_buf");
+}
+
 bool HasStatedLane(const CallPtr& call) {
   if (!call || !call->op_) return false;
   auto op = std::dynamic_pointer_cast<const Op>(call->op_);
@@ -93,7 +110,16 @@ bool HasStatedLane(const CallPtr& call) {
   // The core_type-dispatched control ops (rules 2a / 2b below). Their lane is
   // author-written, so it is as explicit as a registry declaration even though
   // it is decided per call rather than per op.
-  return IsOp(call, "system.syncall") || IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait");
+  // A pipe barrier states its lane only when the author actually wrote
+  // `core_type`. Without it the barrier is SHARED, and that IS the unstated
+  // default -- reporting it as stated would exempt every existing barrier from
+  // the split_aiv placement override and the AivSplitValid verifier.
+  if (IsPipeBarrier(call)) return call->HasKwarg("core_type");
+  // MTE2 exists on both cores. Every other accepted token pipe names its owner.
+  if (IsBufferToken(call)) return call->GetKwarg<int>("pipe") != static_cast<int>(PipeType::MTE2);
+  return IsOp(call, "system.syncall") || IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
+         IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+         IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
 }
 
 CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
@@ -111,7 +137,13 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   // 1. Explicit override — cross-core ops, SPMD shared ops, tile.create/alloc.
   if (auto fixed = entry.GetCoreAffinity()) return *fixed;
 
-  // 2. tile.move is the one dynamically-classified op: MIXED when the move
+  if (IsBufferToken(call)) {
+    const auto pipe = static_cast<PipeType>(call->GetKwarg<int>("pipe"));
+    if (pipe == PipeType::MTE2) return CoreAffinity::SHARED;
+    return (pipe == PipeType::V || pipe == PipeType::MTE3) ? CoreAffinity::VECTOR : CoreAffinity::CUBE;
+  }
+
+  // 2. tile.move is MIXED when the move
   // crosses the C/V divide (the stmt logically runs on both sides — a tpush
   // on the producer plus a tpop on the consumer), otherwise inherits from
   // the src memory. The per-stmt "is this a boundary" decision lives in
@@ -120,7 +152,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   if (IsOp(op, "tile.move")) {
     if (ClassifyMoveDirection(call) != CVDirection::NONE) return CoreAffinity::MIXED;
     auto ms = GetFirstTileArgMemory(call);
-    return (ms && IsCubeMemorySpace(*ms)) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+    return (ms && core_affinity::IsCubeMemorySpace(*ms)) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   }
 
   // 2a. system.syncall is dynamically classified by its `core_type` (for both
@@ -146,7 +178,27 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   // 2b. Explicit cross-core events are shared when authored inside an already
   // typed AIC/AIV function. A mixed InCore kernel, however, needs an explicit
   // target so ExpandMixedKernel retains the set/wait on only that lane.
-  if (IsOp(op, "system.sync_set") || IsOp(op, "system.sync_wait")) {
+  if (IsOp(op, "system.sync_set") || IsOp(op, "system.sync_wait") || IsOp(op, "system.set_flag") ||
+      IsOp(op, "system.wait_flag") || IsOp(op, "system.set_intra_block") ||
+      IsOp(op, "system.wait_intra_block")) {
+    for (const auto& [key, value] : call->kwargs_) {
+      if (key != "core_type") continue;
+      const auto core_type = AnyCast<std::string>(value, "core_type");
+      if (core_type == "aic") return CoreAffinity::CUBE;
+      if (core_type == "aiv") return CoreAffinity::VECTOR;
+    }
+    return CoreAffinity::SHARED;
+  }
+
+  // 2b-bis. Pipe barriers (system.bar_*) drain ONE hardware pipeline, and the
+  // two lanes of a mixed kernel own different pipelines -- FIX and MTE1 are
+  // cube-side, V is vector-side. Without a stated lane a barrier falls through
+  // to SHARED below (no operands, no memory spec), so ExpandMixedKernel
+  // duplicates it onto both kernels and the lane that does not own the pipe
+  // executes a barrier for it. `core_type` lets the author pin it, exactly as
+  // rule 2b does for the event ops. Omitting it stays SHARED, which is what an
+  // already typed AIC/AIV function wants: there is only one kernel to land in.
+  if (IsPipeBarrier(call)) {
     for (const auto& [key, value] : call->kwargs_) {
       if (key != "core_type") continue;
       const auto core_type = AnyCast<std::string>(value, "core_type");
@@ -177,7 +229,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   if (spec && spec->deduce_output_memory) {
     auto out = spec->deduce_output_memory(call->kwargs_);
     if (out.has_value()) {
-      return IsCubeMemorySpace(*out) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+      return core_affinity::IsCubeMemorySpace(*out) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
     }
     // nullopt means "inherit from first tile input" (set_output_memory_inherit_input)
     // — fall through to the first-tile-input branch below.
@@ -188,7 +240,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   // (tile.store, tile.mscatter).
   auto in_ms = GetFirstTileArgMemory(call);
   if (in_ms.has_value()) {
-    return IsCubeMemorySpace(*in_ms) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+    return core_affinity::IsCubeMemorySpace(*in_ms) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   }
 
   return CoreAffinity::SHARED;

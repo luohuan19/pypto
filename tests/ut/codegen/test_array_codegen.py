@@ -194,7 +194,7 @@ def _build_array_iter_arg_program(dtype: DataType, extent: int) -> tuple[ir.Prog
             else:
                 value = k
             updated = ib.let("upd", ir_array.update_element(arr_iter, k, value))
-            ib.emit(ir.YieldStmt([updated], ir.Span.unknown()))
+            ib.set_yield([updated], ir.Span.unknown())
         ib.return_stmt(x)
     program = ir.Program([orch_f.get_result()], "test_array_iter_arg", ir.Span.unknown())
     return _classify_carries(program)
@@ -379,10 +379,10 @@ def _build_nested_array_iter_arg_program(
                 else:
                     value = branch
                 updated = ib.let("upd", ir_array.update_element(inner_arr, branch, value))
-                ib.emit(ir.YieldStmt([updated], ir.Span.unknown()))
+                ib.set_yield([updated], ir.Span.unknown())
             inner_for = inner.get_result()
             inner_rv = inner_for.return_vars[0]
-            ib.emit(ir.YieldStmt([inner_rv], ir.Span.unknown()))
+            ib.set_yield([inner_rv], ir.Span.unknown())
         ib.return_stmt(x)
     program = ir.Program([orch_f.get_result()], "test_nested_array_iter_arg", ir.Span.unknown())
     return _classify_carries(program)
@@ -464,7 +464,7 @@ def _generate_pto(program_cls) -> str:
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program_cls)
@@ -670,7 +670,7 @@ def _compile_orch(program_cls) -> str:
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program_cls)

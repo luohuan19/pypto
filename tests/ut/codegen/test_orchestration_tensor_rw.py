@@ -16,7 +16,9 @@ import pypto.language.distributed as pld
 import pytest
 from _orchestration_codegen_common import (
     _generate_orch_code,
+    _generate_orch_full_pipeline,
     _generate_orch_result,
+    _out_of_scope_tensor_refs,
 )
 from pypto import backend, codegen, passes
 from pypto.backend import BackendType
@@ -79,7 +81,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_tensor_read_constant_1d(self):
         """1D tensor [8], read(t, [3]) -> get_tensor_data<float>(ext_t, 1, indices_val)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -97,7 +99,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_tensor_read_constant_2d(self):
         """2D tensor [4, 8], read(t, [1, 3]) -> get_tensor_data<float>(ext_t, 2, indices_val)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -116,7 +118,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_tensor_read_constant_3d(self):
         """3D tensor [2, 4, 8], read(t, [1, 2, 3]) -> get_tensor_data<float>(ext_t, 3, indices_val)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -133,7 +135,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_tensor_read_variable_index(self):
         """2D tensor [4, 8], read(t, [i, j]) -> indices array carries the runtime expressions."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -160,7 +162,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_tensor_write_constant_2d(self):
         """2D tensor [4, 8], write(t, [1, 3], val) -> set_tensor_data<float>(ext_t, 2, indices_t, val)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -185,7 +187,7 @@ class TestTensorReadWriteOffsetCodegen:
         """Loop-carried store to a default-In tensor should emit output params."""
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class OutputProgram:
@@ -221,7 +223,7 @@ class TestTensorReadWriteOffsetCodegen:
         """Loop-carried read-modify-write should emit inout params."""
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class InOutProgram:
@@ -259,7 +261,7 @@ class TestTensorReadWriteOffsetCodegen:
         """Loop-carried Out handles must not cross-wire after an IfStmt merge (#2392)."""
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         program = pl.parse_program(_LOOP_CARRIED_OUT_SRC)
         transformed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
@@ -310,7 +312,7 @@ class TestTensorReadWriteOffsetCodegen:
         """
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class MixedReturnProgram:
@@ -369,7 +371,7 @@ class TestTensorReadWriteOffsetCodegen:
         """OutWindowExternalizer tuple outputs must rebind loop carries instead of redeclaring them."""
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class WindowedTupleLoopCarryProgram:
@@ -459,7 +461,7 @@ class TestTensorReadWriteOffsetCodegen:
         """
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         N, M, W = 64, 2048, 8
 
@@ -518,7 +520,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_group_submit_uses_both_aiv_slots_for_split_vector_kernel(self):
         """Cross-core split inferred from pipe ops should reuse one AIV kernel across both slots."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SplitGroupProgram:
@@ -577,18 +579,18 @@ class TestTensorReadWriteOffsetCodegen:
         orch_result = _generate_orch_result(transformed)
         code = orch_result.code
         expected_ids = (
-            orch_result.func_name_to_id["cube_consumer"],
-            orch_result.func_name_to_id["vector_producer"],
-            orch_result.func_name_to_id["vector_producer"],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}["cube_consumer"],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}["vector_producer"],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}["vector_producer"],
         )
 
         assert f"MixedKernels mixed_0 = {{{expected_ids[0]}, {expected_ids[1]}, {expected_ids[2]}}};" in code
         assert "rt_submit_task(mixed_0, params_t0);" in code
 
     def test_no_split_mixed_group_dispatches_same_aiv_on_both_lanes(self):
-        """Ascend910B no-split mixed kernels should still launch both AIV lanes."""
+        """Ascend910 no-split mixed kernels should still launch both AIV lanes."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class NoSplitGroupProgram:
@@ -617,9 +619,9 @@ class TestTensorReadWriteOffsetCodegen:
         orch_result = _generate_orch_result(transformed)
         code = orch_result.code
         expected_ids = (
-            orch_result.func_name_to_id[aic_funcs[0].name],
-            orch_result.func_name_to_id[aiv_funcs[0].name],
-            orch_result.func_name_to_id[aiv_funcs[0].name],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}[aic_funcs[0].name],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}[aiv_funcs[0].name],
+            {r.code_name: r.func_id for r in orch_result.kernel_registrations}[aiv_funcs[0].name],
         )
 
         assert f"MixedKernels mixed_0 = {{{expected_ids[0]}, {expected_ids[1]}, {expected_ids[2]}}};" in code
@@ -628,11 +630,11 @@ class TestTensorReadWriteOffsetCodegen:
     def test_standalone_spmd_dispatches_group_with_spmd_launch_spec(self):
         """Standalone Spmd should remain a wrapper and carry launch spec into Group dispatch."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdMixedProgram:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -688,11 +690,11 @@ class TestTensorReadWriteOffsetCodegen:
         the orchestration helper rather than a baked literal.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdQueryProgram:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -749,13 +751,13 @@ class TestTensorReadWriteOffsetCodegen:
         the callee body to the source Param and uses that index for the alias.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdMultiOutSingleReturnProgram:
             # Mixed kernel with multiple Out params: a scratch buffer (1st Out)
             # and the real result (2nd Out, the one that the kernel returns).
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -852,7 +854,7 @@ class TestTensorReadWriteOffsetCodegen:
         ``GenerateSingleReturnAlias`` aliased to ``out_indices[0]`` (= ``pre``).
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdMultiOutReturnLast:
@@ -932,7 +934,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_spmd_multi_assemble(self):
         """SPMD multi-output call with assemble should preserve both OutputExisting tuple aliases."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdMultiAssembleProgram:
@@ -981,11 +983,14 @@ class TestTensorReadWriteOffsetCodegen:
     def test_spmd_gm_pipe_buffer_tensor_create_scales_with_core_num(self):
         """SPMD gm_pipe_buffer allocation should scale by launch core_num in orchestration codegen."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SpmdGMPipeProgram:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            # split_aiv marks outliner-produced InCore IR, as required by the placement verifier.
+            @pl.function(
+                type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN, "split_aiv": True}
+            )
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -998,9 +1003,11 @@ class TestTensorReadWriteOffsetCodegen:
                 tile_a_l0a = pl.move(tile_a_l1, target_memory=pl.MemorySpace.Left)
                 tile_b_l0b = pl.move(tile_b_l1, target_memory=pl.MemorySpace.Right)
                 tile_mm = pl.matmul(tile_a_l0a, tile_b_l0b)
-                tile_bias = pl.load(bias, [0, 0], [64, 64])
-                tile_out = pl.add(tile_mm, tile_bias)
-                out = pl.store(tile_out, [0, 0], out)
+                for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                    half = pl.aiv_shard(tile_mm)
+                    tile_bias = pl.load(bias, [lane * 32, 0], [32, 64])
+                    tile_out = pl.add(half, tile_bias)
+                    out = pl.store(tile_out, [lane * 32, 0], out)
                 return out
 
             @pl.function(type=pl.FunctionType.Orchestration)
@@ -1027,7 +1034,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_gm_pipe_buffer_tensor_create_uses_callee_workspace(self):
         """Each injected gm_pipe_buffer tensor.create is sized from its callee pipe layout."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class PerCalleeGMPipeProgram:
@@ -1090,7 +1097,7 @@ class TestTensorReadWriteOffsetCodegen:
         of the allocation.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class BidirGMPipeProgram:
@@ -1128,7 +1135,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_gm_pipe_buffer_honours_explicit_slot_num(self):
         """Workspace sizing follows the slot_num the pipe was actually initialized with."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class DeepGMPipeProgram:
@@ -1164,7 +1171,7 @@ class TestTensorReadWriteOffsetCodegen:
     def test_submit_dispatched_pipe_group_sizes_workspace_and_resolves_callees(self):
         """Submitted pipe kernels with different signatures share one Group ABI (#2097)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SubmitPipeProgram:
@@ -1231,11 +1238,13 @@ class TestTensorReadWriteOffsetCodegen:
         # dir_mask=3 is two rings: 2 * 4 slots * 512 B / sizeof(float) == 1024 elements.
         assert shape_values == ["1024"], code
         assert "rt_submit_task" in code, code
-        assert result.func_name_to_signature["cube_side"] == result.func_name_to_signature["vec_side"]
+        assert {r.code_name: r.signature for r in result.kernel_registrations}["cube_side"] == {
+            r.code_name: r.signature for r in result.kernel_registrations
+        }["vec_side"]
         expected_mixed = (
-            result.func_name_to_id["cube_side"],
-            result.func_name_to_id["vec_side"],
-            result.func_name_to_id["vec_side"],
+            {r.code_name: r.func_id for r in result.kernel_registrations}["cube_side"],
+            {r.code_name: r.func_id for r in result.kernel_registrations}["vec_side"],
+            {r.code_name: r.func_id for r in result.kernel_registrations}["vec_side"],
         )
         assert (
             f"MixedKernels mixed_0 = {{{expected_mixed[0]}, {expected_mixed[1]}, {expected_mixed[2]}}};"
@@ -1248,6 +1257,187 @@ class TestTensorReadWriteOffsetCodegen:
         task_add_text = "\n".join(task_add_lines)
         for expected in ("ext_q", "ext_sink", "ext_out", "gm_pipe_buffer_0", "task"):
             assert expected in task_add_text, code
+
+
+@pytest.mark.parametrize("full_pipeline", [False, True], ids=["direct", "full-pipeline"])
+def test_reassigned_tensor_write_before_conditional_write(full_pipeline):
+    """Issue #3585: both writes and branch yields use the external tensor."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, flag: pl.Scalar[pl.INT32], out: pl.Out[pl.Tensor[[2], pl.INT32]]
+        ) -> pl.Tensor[[2], pl.INT32]:
+            out = pl.write(out, [0], flag)
+            if flag > 0:
+                out = pl.write(out, [1], flag)
+            return out
+
+    if full_pipeline:
+        code = _generate_orch_full_pipeline(Program)
+    else:
+        code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert not re.search(r"\bout_v[12]\b", code), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_sequential_reassigned_tensor_writes_then_read():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, out: pl.InOut[pl.Tensor[[2], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            out = pl.write(out, [0], value)
+            out = pl.write(out, [1], value)
+            _ = pl.read(out, [0])
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert "get_tensor_data<int32_t>(ext_out, 1," in code, code
+
+
+def test_reassigned_rank_zero_tensor_write_then_read():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, out: pl.InOut[pl.Tensor[[], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            out = pl.write(out, [], value)
+            _ = pl.read(out, [])
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert "set_tensor_data<int32_t>(ext_out, 0, nullptr," in code, code
+    assert "get_tensor_data<int32_t>(ext_out, 0, nullptr)" in code, code
+
+
+def test_reassigned_tensor_write_to_slice():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, out: pl.InOut[pl.Tensor[[4], pl.INT32]], value: pl.Scalar[pl.INT32]):
+        window = pl.slice(out, [2], [1])
+        window = pl.write(window, [0], value)
+        _ = pl.read(window, [0])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    assert "Tensor window = ext_out.view(" in code, code
+    assert "set_tensor_data<int32_t>(window, 1, indices_window," in code, code
+    assert "get_tensor_data<int32_t>(window, 1," in code, code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_to_local_tensor_and_if_result():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        scratch = pl.create_tensor([2], dtype=pl.INT32)
+        if flag > 0:
+            scratch = pl.write(scratch, [0], flag)
+            _ = pl.read(scratch, [0])
+        scratch = pl.write(scratch, [1], flag)
+        _ = pl.read(scratch, [1])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    targets = re.findall(r"set_tensor_data<int32_t>\((\w+), 1, indices_\1,", code)
+    assert len(targets) == 2 and targets[0] == "scratch", code
+    # The post-if write and read must agree with the declared merge variable.
+    for target in targets:
+        assert f"get_tensor_data<int32_t>({target}, 1," in code, code
+    assert re.search(rf"\bTensor {targets[1]} = scratch;", code), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_has_trivial_loop_carry():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, out: pl.InOut[pl.Tensor[[2], pl.INT32]], value: pl.Scalar[pl.INT32]
+        ) -> pl.Tensor[[2], pl.INT32]:
+            for i in pl.range(2):
+                out = pl.write(out, [i], value)
+            first = pl.read(out, [0])
+            out = pl.write(out, [1], first)
+            return out
+
+    code = _generate_orch_full_pipeline(Program)
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert "get_tensor_data<int32_t>(ext_out, 1," in code, code
+    assert not re.search(r"^\s*Tensor \w+\s*=", code, re.MULTILINE), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+@pytest.mark.parametrize("scope_name", ["scope", "manual_scope"])
+def test_reassigned_tensor_write_can_escape_scope_with_enclosing_target(scope_name):
+    program = pl.parse(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        with pl.scope():
+            scratch = pl.create_tensor([2], dtype=pl.INT32)
+            with pl.{scope_name}():
+                scratch = pl.write(scratch, [0], flag)
+            _ = pl.read(scratch, [0])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    assert "set_tensor_data<int32_t>(scratch, 1, indices_scratch," in code, code
+    assert "get_tensor_data<int32_t>(scratch, 1," in code, code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_cannot_escape_scope_with_local_target():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        with pl.scope():
+            scratch = pl.create_tensor([2], dtype=pl.INT32)
+            scratch = pl.write(scratch, [0], flag)
+        _ = pl.read(scratch, [0])
+""")
+    assert isinstance(program, ir.Program)
+    with pytest.raises(ValueError, match="used after its AUTO runtime scope has closed"):
+        _generate_orch_code(passes.convert_to_ssa()(program))
+
+
+def test_reassigned_tensor_write_in_graph_helper():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(self, control: pl.InOut[pl.Tensor[[2], pl.INT32]]) -> pl.Tensor[[2], pl.INT32]:
+            control = pl.write(control, [0], pl.const(2, pl.INT32))
+            control = pl.write(control, [1], pl.const(3, pl.INT32))
+            return control
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, control: pl.InOut[pl.Tensor[[2], pl.INT32]]) -> pl.Tensor[[2], pl.INT32]:
+            result = self.layer(control)
+            return result
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert "static void pypto_graph_layer(" in code, code
+    assert code.count("set_tensor_data<int32_t>(control, 1, indices_control,") == 2, code
+    assert not _out_of_scope_tensor_refs(code), code
 
 
 class TestWindowScalarReadWriteCodegen:
@@ -1288,6 +1478,67 @@ class TestWindowScalarReadWriteCodegen:
         assert "set_tensor_data<float>" in code, (
             f"tensor.write on a window must emit the runtime accessor:\n{code}"
         )
+
+    def test_window_reassigned_scalar_write_then_read(self):
+        @pl.program
+        class ReassignedWindowScalarRW:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                win: pl.InOut[pld.DistributedTensor[[4, 8], pl.FP32]],
+            ) -> pld.DistributedTensor[[4, 8], pl.FP32]:
+                win = pl.tensor.write(win, [1, 2], pl.const(3.0, pl.FP32))
+                _ = pl.tensor.read(win, [0, 0])
+                return win
+
+        with passes.PassContext([]):
+            program = passes.materialize_dist_tensor_ctx()(passes.convert_to_ssa()(ReassignedWindowScalarRW))
+        code = _generate_orch_code(program)
+        assert "set_tensor_data<float>(ext_win, 2," in code, code
+        assert "get_tensor_data<float>(ext_win, 2," in code, code
+        assert not _out_of_scope_tensor_refs(code), code
+
+
+@pytest.mark.parametrize("manual_dep", [False, True])
+@pytest.mark.parametrize("scope_name", ["scope", "manual_scope"])
+def test_inline_tensor_identity_return_across_runtime_scope(manual_dep, scope_name):
+    """Issue #3107: tuple-return self-assignment must not escape as a C++ local.
+
+    The buffer and dependency array belong to the parent. Keep the producer
+    and array publication inside the scope, with one consumer on either side.
+    """
+    program = pl.parse(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Inline, auto_scope=False)
+    def produce(self, x: pl.Tensor[[16, 32], pl.FP32], q: pl.Tensor[[16, 32], pl.FP32]):
+        with pl.spmd(1) as ready:
+            row = pl.tile.get_block_idx() * 16
+            q[row:row + 16, :] = pl.add(x[row:row + 16, :], 1.0)
+        return q, ready
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, x: pl.Tensor[[16, 32], pl.FP32],
+             out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+             captured: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
+        q = pl.create_tensor([16, 32], dtype=pl.FP32, manual_dep={manual_dep})
+        signals = pl.array.create(1, pl.TASK_ID)
+        signals[0] = pl.system.task_invalid()
+        with pl.{scope_name}():
+            q, ready = self.produce(x, q)
+            signals[0] = ready
+            with pl.spmd(1, deps=[signals]):
+                row = pl.tile.get_block_idx() * 16
+                out[row:row + 16, :] = pl.mul(q[row:row + 16, :], 2.0)
+        with pl.spmd(1, deps=[signals]):
+            row = pl.tile.get_block_idx() * 16
+            captured[row:row + 16, :] = q[row:row + 16, :]
+        return out
+""")
+    code = _generate_orch_full_pipeline(program)
+    assert not _out_of_scope_tensor_refs(code), code
+    assert "params_t2.add_input(q);" in code, code
+    assert "params_t2.set_dependencies(" in code, code
 
 
 if __name__ == "__main__":

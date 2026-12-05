@@ -14,7 +14,7 @@ same table:
 
 * ``SoC::GetMemoryGraph()`` (``src/backend/common/soc.cpp``) models the memory
   hierarchy for ``Backend::FindMemPath``. It is coarser than tmov legality --
-  it omits ``Acc -> Vec`` on Ascend910B, a move the pipeline emits and PTOAS
+  it omits ``Acc -> Vec`` on Ascend910, a move the pipeline emits and PTOAS
   accepts -- so it must not be used to decide whether a ``tile.move`` is legal.
 * ``IsTileMoveEverSupported`` (``src/ir/memref.cpp``) mirrors PTOAS's
   ``TMovOp::verify``, unioned over targets.
@@ -41,9 +41,10 @@ _SPACES = [
     MS.Bias,
     MS.LeftScale,
     MS.RightScale,
+    MS.Scaling,
 ]
 
-_TARGETS = [backend.BackendType.Ascend910B, backend.BackendType.Ascend950]
+_TARGETS = [backend.BackendType.Ascend910, backend.BackendType.Ascend950]
 
 
 @pytest.fixture(autouse=True)
@@ -95,7 +96,7 @@ def test_targets_disagree_on_some_edges():
     Recorded so a future attempt to collapse these into one table has to
     confront the difference rather than average it away.
     """
-    a2a3 = _direct_edges(backend.BackendType.Ascend910B)
+    a2a3 = _direct_edges(backend.BackendType.Ascend910)
     backend.reset_for_testing()
     a5 = _direct_edges(backend.BackendType.Ascend950)
 
@@ -103,6 +104,8 @@ def test_targets_disagree_on_some_edges():
     assert "Vec->Mat" not in a2a3
     assert "Acc->Vec" in a5
     assert "Acc->Vec" not in a2a3
+    assert "Mat->Scaling" in a5
+    assert "Mat->Scaling" in a2a3
 
 
 if __name__ == "__main__":

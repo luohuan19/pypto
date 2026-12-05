@@ -68,6 +68,98 @@ def _run_pass(program: ir.Program) -> ir.Program:
 class TestSliceIntoExtract:
     """A Mat tile.slice consumed by tile.extract is folded into the extract."""
 
+    @staticmethod
+    def _fixpipe_extract(control, origin, scale_words, *, folded=False, bare=False, valid_cols=None):
+        base = "acc" if folded else "sub"
+        valid = "" if valid_cols is None else f", valid_shape=[16, {valid_cols}]"
+        source = "" if folded else f"        sub = pl.tile.slice(acc, [16, 32], [16, {origin}]{valid})\n"
+        row, col = (16, origin) if folded else (0, 0)
+        call = (
+            f"pl.tile.extract({base}, {row}, {col}, [16, 16], target_memory=pl.Mem.Mat, "
+            f"dtype=pl.FP16, pre_quant={control}, pre_relu=True)"
+        )
+        action = f"        {call}" if bare else f"        return {call}"
+        return_type = "" if bare else " -> pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat]"
+        return pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.InCore)\n"
+            "    def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], "
+            f"words: pl.Tile[[1, {scale_words}], pl.INT64, pl.Mem.Scaling], "
+            f"factor: pl.Scalar[pl.FP32]){return_type}:\n{source}{action}\n"
+        )
+
+    @pytest.mark.parametrize("control", ["words", "factor", "pl.const(1065353216, pl.UINT64)"])
+    @pytest.mark.parametrize("bare", [False, True], ids=["return", "eval"])
+    def test_scaled_acc_extract_uses_absolute_window_and_preserves_control(self, control, bare):
+        before = self._fixpipe_extract(control, 16, 32, bare=bare)
+        expected = self._fixpipe_extract(control, 16, 32, folded=True, bare=bare)
+        # Packed words keep their original column indices when the data window is rebased.
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize(
+        "input_slice", [None, "", ", valid_shape=[8, 32]"], ids=["root", "slice", "partial"]
+    )
+    @pytest.mark.parametrize("final_slice", [False, True])
+    def test_fixpipe_extract_rejects_shape_changing_acc_alias(self, input_slice, final_slice):
+        # Changing the origin's shape changes which physical accumulator columns an apparent row spans.
+        # A final slice or even a full new extent cannot restore the original coordinates.
+        origin = (
+            "        origin = pl.tile.reshape(acc, [64, 32])\n"
+            if input_slice is None
+            else f"        origin = pl.tile.slice(acc, [16, 32], [16, 16]{input_slice})\n"
+        )
+        new_shape = "[64, 32]" if input_slice is None else "[32, 16]"
+        source = "sub" if final_slice else "reshaped"
+        last = "        sub = pl.tile.slice(reshaped, [16, 16], [0, 0])\n" if final_slice else ""
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.InCore)\n"
+            "    def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], "
+            "factor: pl.Scalar[pl.FP32]):\n"
+            f"{origin}        reshaped = pl.tile.reshape(origin, {new_shape})\n"
+            f"{last}        pl.tile.extract({source}, 0, 0, [16, 16], target_memory=pl.Mem.Mat, "
+            "dtype=pl.FP16, pre_quant=factor)\n"
+        )
+        with pytest.raises(ValueError, match="requires an exact accumulator window"):
+            _run_pass(program)
+
+    def test_reshaped_sibling_does_not_invalidate_original_accumulator(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], factor: pl.Scalar[pl.FP32]):
+                sibling = pl.tile.reshape(acc, [64, 32])
+                pl.tile.extract(
+                    acc, 16, 16, [16, 16], target_memory=pl.Mem.Mat, dtype=pl.FP16, pre_quant=factor
+                )
+                return sibling
+
+        ir.assert_structural_equal(_run_pass(Program), Program)
+
+    def test_scaled_acc_extract_explicit_valid_extent(self):
+        expected = self._fixpipe_extract("words", 16, 32, folded=True)
+        # All 32 valid columns preserve the exact slice. Twelve cannot provide the requested 16 columns.
+        full = self._fixpipe_extract("words", 16, 32, valid_cols=32)
+        ir.assert_structural_equal(_run_pass(full), expected)
+        narrowed = self._fixpipe_extract("factor", 16, 32, valid_cols=12)
+        with pytest.raises(ValueError, match="requires an exact accumulator window"):
+            _run_pass(narrowed)
+
+    @pytest.mark.parametrize(
+        ("control", "origin", "words", "message"),
+        [
+            ("words", 3, 32, "aligned to 16 words"),
+            ("factor", 3, 32, "must be a multiple of 16"),
+            ("words", 16, 16, "cover the destination window"),
+        ],
+    )
+    def test_scaled_acc_extract_validates_absolute_column(self, control, origin, words, message):
+        program = self._fixpipe_extract(control, origin, words)
+        with pytest.raises(ValueError, match=message):
+            _run_pass(program)
+
     def test_zero_offset_slice_folded(self):
         """An offset-0 full-shape Mat ``tile.slice`` feeding ``tile.extract``
         is dropped; the extract reads the slice's source directly."""
@@ -1407,6 +1499,43 @@ class TestVecExtractPlacement:
     slice. A slice whose storage may be written keeps the consumer-site extract,
     which is the only placement that reads what the view would have read."""
 
+    def test_deferred_yield_extract_stays_inside_trailing_split_aiv_scope(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[16, 8], pl.FP32], out: pl.Out[pl.Tensor[[16, 1], pl.FP32]]
+            ) -> pl.Tensor[[16, 1], pl.FP32]:
+                pl.func_attr({"split_aiv": True})
+                local = pl.tile.load(x, [0, 0], [16, 8], target_memory=pl.Mem.Vec)
+                seed = pl.tile.load(x, [0, 0], [16, 1], target_memory=pl.Mem.Vec)
+                for _i, (_carry,) in pl.range(2, init_values=(seed,)):
+                    for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        head = pl.tile.slice(local, [16, 1], [0, 1])
+                        _padded = pl.tile.fillpad_inplace(local, pad_value=0)
+                    result = pl.yield_(head)
+                return pl.tile.store(result, [0, 0], out)
+
+        # The source write requires a consumer-site copy. The yield reads the
+        # slice after the write, while the copy still executes in the split region.
+        after = _run_pass(Before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.AivSplitValid)
+        assert [d.message for d in passes.PropertyVerifierRegistry.verify(props, after)] == []
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        assert isinstance(kernel.body, ir.SeqStmts)
+        loop = kernel.body.stmts[2]
+        assert isinstance(loop, ir.ForStmt)
+        (region,) = loop.body.stmts.stmts
+        assert isinstance(region, ir.SplitAivScopeStmt)
+        assert isinstance(region.body, ir.SeqStmts)
+        extract = region.body.stmts[-1]
+        assert isinstance(extract, ir.AssignStmt)
+        assert isinstance(extract.value, ir.Call)
+        assert extract.value.op.name == ir.get_op("tile.extract").name
+        ir.assert_structural_equal(loop.body.yield_values[0], extract.var)
+
     def test_extract_stays_in_the_split_aiv_region_that_defines_the_slice(self):
         """A slice written in a ``NONE`` region and consumed in the next
         ``UP_DOWN`` region is extracted inside ``NONE``. A consumer-site extract
@@ -1625,6 +1754,19 @@ class TestVecExtractPlacement:
 
 class TestNoOp:
     """Cases the pass must leave untouched."""
+
+    def test_rank_reduced_packed_column_keeps_its_original_window(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self, src: pl.Tensor[[32, 128], pl.FP4E2M1X2], out: pl.Out[pl.Tensor[[1, 64], pl.BF16]]
+            ) -> pl.Tensor[[1, 64], pl.BF16]:
+                packed = pl.tile.load(src, [0, 0], [32, 128])
+                column = pl.tile.slice(packed, [32, 1], [0, 1], drop_dims=[1])
+                return pl.tile.store(pl.cast(column, pl.BF16), [0, 0], out)
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
 
     def test_program_without_mat_slice_unchanged(self):
         """A matmul kernel with no ``tile.slice`` at all is returned as-is."""

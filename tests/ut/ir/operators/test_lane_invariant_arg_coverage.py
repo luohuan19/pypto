@@ -49,6 +49,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 BASE_SHAPE = [64, 32]
 _SHAPE_CANDIDATES = ([64, 32], [64, 1], [1, 32])
 
+# Quantization's full-vector source load needs a width divisible by 64.
+# Its scale/offset still use column vectors, and the rectangular source keeps
+# each axis distinguishable to the probe.
+_SHAPE_CANDIDATES_BY_OP = {
+    ir.get_op("tile.quant").name: ([64, 128], [64, 1]),
+}
+
 # Kwargs an operator requires before its deducer will produce any result at all. Values are chosen to
 # be neutral: they must not themselves depend on a tile operand's extent, or the probe would read the
 # kwarg's influence as the operand's.
@@ -57,6 +64,8 @@ _KWARGS: dict[str, dict] = {
     "tile.cmp": {"cmp_type": 0},
     "tile.gather_compare": {"cmp_mode": 0, "out_cols": 32},
     "tile.mrgsort_format2": {"exhausted": False},
+    # The multi-tile probe includes rsqrt scratch, which requires an explicit flag.
+    "tile.rsqrt": {"high_precision": True},
     "tile.scatter_mask": {"mask_pattern": 1},
     "tile.tmov_x2zz": {"group_axis": 1},
     "tile.tquant_mx_raw": {"group_axis": 1},
@@ -189,9 +198,19 @@ def _find_baseline(op_name, n_args, tile_idx):
     ``UNSEEDED_OPS``) crossed with a per-argument shape from ``_SHAPE_CANDIDATES``, which is what
     lets the row/col-expand families — whose second operand is a vector — reach a baseline.
     """
+    if op_name == ir.get_op("tile.dequant").name:
+        # Native TDEQUANT requires a signed integer source covering each
+        # 64-element vector and two FP32 per-row column coefficients.
+        args = [
+            _tile("src", [64, 64], DataType.INT8),
+            _tile("scale", [64, 1], DataType.FP32),
+            _tile("offset", [64, 1], DataType.FP32),
+        ]
+        return args, _deduce(op_name, args)
     ordered = sorted(tile_idx)
+    shape_candidates = _SHAPE_CANDIDATES_BY_OP.get(op_name, _SHAPE_CANDIDATES)
     for dtype in _DTYPES:
-        for shapes in itertools.product(_SHAPE_CANDIDATES, repeat=len(ordered)):
+        for shapes in itertools.product(shape_candidates, repeat=len(ordered)):
             per_arg = dict(zip(ordered, shapes, strict=True))
             for scalar_dtype in _DTYPES:
                 args = [

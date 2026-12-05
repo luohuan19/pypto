@@ -102,6 +102,12 @@ class UseAfterDefChecker : public IRVisitor {
     }
   }
 
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    for (const auto& dim : op->block_dims_) VisitExpr(dim);
+    for (const auto& arg : op->args_) VisitExpr(arg);
+    for (const auto& result : op->results_) AddDefinition(result.get());
+  }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op) return;
     // Evaluate RHS first (use site), then define LHS.
@@ -128,7 +134,7 @@ class UseAfterDefChecker : public IRVisitor {
       const size_t checkpoint = introduced_definitions_.size();
       AddDefinition(op->loop_var_.get());
       for (const auto& iter_arg : op->iter_args_) AddDefinition(iter_arg.get());
-      if (op->body_) VisitStmt(op->body_);
+      if (op->body_) VisitControlFlowBody(op->body_);
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
       return;
@@ -142,7 +148,7 @@ class UseAfterDefChecker : public IRVisitor {
       if (iter_arg) in_scope_.insert(iter_arg.get());
     }
 
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
 
     // Remove loop-scoped variables.
     if (op->loop_var_) in_scope_.erase(op->loop_var_.get());
@@ -178,7 +184,7 @@ class UseAfterDefChecker : public IRVisitor {
       const size_t checkpoint = introduced_definitions_.size();
       for (const auto& iter_arg : op->iter_args_) AddDefinition(iter_arg.get());
       if (op->condition_) VisitExpr(op->condition_);
-      if (op->body_) VisitStmt(op->body_);
+      if (op->body_) VisitControlFlowBody(op->body_);
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
       return;
@@ -192,7 +198,7 @@ class UseAfterDefChecker : public IRVisitor {
     }
 
     if (op->condition_) VisitExpr(op->condition_);
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
 
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) in_scope_.erase(iter_arg.get());
@@ -215,9 +221,9 @@ class UseAfterDefChecker : public IRVisitor {
 
     if (lexical_scopes_) {
       const size_t checkpoint = introduced_definitions_.size();
-      if (op->then_body_) VisitStmt(op->then_body_);
+      if (op->then_body_) VisitControlFlowBody(op->then_body_);
       RestoreLexicalScope(checkpoint);
-      if (op->else_body_.has_value() && *op->else_body_) VisitStmt(*op->else_body_);
+      if (op->HasElse() && op->else_body_) VisitControlFlowBody(op->else_body_);
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
       return;
@@ -225,12 +231,12 @@ class UseAfterDefChecker : public IRVisitor {
 
     auto saved_scope = in_scope_;
 
-    if (op->then_body_) VisitStmt(op->then_body_);
+    if (op->then_body_) VisitControlFlowBody(op->then_body_);
     auto then_scope = in_scope_;
 
     in_scope_ = saved_scope;
-    if (op->else_body_.has_value() && *op->else_body_) {
-      VisitStmt(*op->else_body_);
+    if (op->HasElse() && op->else_body_) {
+      VisitControlFlowBody(op->else_body_);
     }
     auto else_scope = in_scope_;
 

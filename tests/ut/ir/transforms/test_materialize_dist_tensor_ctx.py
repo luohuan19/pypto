@@ -39,7 +39,7 @@ def _collect_assign_stmts(stmt: ir.Stmt) -> list[ir.AssignStmt]:
             for child in s.stmts:
                 walk(child)
         if isinstance(s, ir.ForStmt):
-            walk(s.body)
+            walk(s.body.stmts)
         if isinstance(s, ir.ScopeStmt):
             walk(s.body)
 
@@ -67,7 +67,7 @@ def _collect_calls(stmt: ir.Stmt, op_name: str) -> list[ir.Call]:
             for child in s.stmts:
                 walk_eval(child)
         if isinstance(s, ir.ForStmt):
-            walk_eval(s.body)
+            walk_eval(s.body.stmts)
         if isinstance(s, ir.ScopeStmt):
             walk_eval(s.body)
 
@@ -538,9 +538,10 @@ def test_loop_carried_returned_distributed_tensors_reuse_contexts():
             )
             _tail_data = tail[0]
             _tail_signal = tail[1]
-            return value_out
+            return value
 
-    ir.assert_structural_equal(_apply(passes.convert_to_ssa()(Before)), Expected)
+    normalized = passes.normalize_return_order()(passes.convert_to_ssa()(Before))
+    ir.assert_structural_equal(_apply(normalized), Expected)
 
 
 def test_buffer_aliasing_view_inherits_source_context():

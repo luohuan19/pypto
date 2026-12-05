@@ -12,23 +12,21 @@ This document provides a complete reference of all IR node types, organized by c
 <param_direction> ::= "In" | "Out" | "InOut"
 <type_list>  ::= <type> { "," <type> }
 
-<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt> | <yield_stmt>
+<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt>
                | <eval_stmt> | <seq_stmts> | <scope_stmt>
                | <break_stmt> | <continue_stmt>
 
 <assign_stmt> ::= <var> "=" <expr>
-<if_stmt>    ::= "if" <expr> ":" <stmt_list> [ "else" ":" <stmt_list> ] [ "return" <var_list> ]
+<if_stmt>    ::= "if" <expr> ":" <control_flow_body> [ "else" ":" <control_flow_body> ] [ "return" <var_list> ]
 <for_stmt>   ::= "for" <var> [ "," "(" <iter_arg_list> ")" ] "in"
                  ( "range" | "pl.range" ) "(" <expr> "," <expr> "," <expr>
-                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <stmt_list>
-                 [ <return_assignments> ]
-<while_stmt> ::= "while" <expr> ":" <stmt_list>
+                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <control_flow_body>
+<while_stmt> ::= "while" <expr> ":" <control_flow_body>
                | "for" "(" <iter_arg_list> ")" "in" "pl.while_"
                  "(" "init_values" "=" "(" <expr_list> ")" ")" ":"
-                 "pl.cond" "(" <expr> ")" <stmt_list>
-                 [ <return_assignments> ]
+                 "pl.cond" "(" <expr> ")" <control_flow_body>
 
-<yield_stmt> ::= "yield" [ <var_list> ]
+<control_flow_body> ::= { <stmt> } [ <var_list> "=" "pl.yield_" "(" <expr_list> ")" ]
 <return_stmt> ::= "return" [ <var_list> ]
 <eval_stmt>  ::= <expr>
 <seq_stmts>  ::= <stmt> { ";" <stmt> }
@@ -201,7 +199,7 @@ field from the `Stmt` base class. See [Leading comments on statements](#leading-
 | Node Type | Fields | Description |
 | --------- | ------ | ----------- |
 | **AssignStmt** | `var_` (DefField), `value_` (UsualField) | Variable assignment |
-| **IfStmt** | `condition_`, `then_stmts_`, `else_stmts_`, `return_vars_` | Conditional branching |
+| **IfStmt** | `condition_`, `then_body_`, `else_body_`, `return_vars_` | Conditional branching |
 | **ForStmt** | `loop_var_` (DefField), `start_`, `stop_`, `step_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField), `kind_` | For loop with optional iteration args |
 | **WhileStmt** | `condition_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField) | While loop with condition and iteration args |
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, `None` = no split) | InCore region; outlined to `Function(InCore)` |
@@ -211,8 +209,9 @@ field from the `Stmt` base class. See [Leading comments on statements](#leading-
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, never `None`), `count_` (= 2) | Explicit AIV-split region (`pl.split_aiv`); nestable; lowered by `LowerAutoVectorSplit`, consumed by `ExpandMixedKernel` |
 | **GraphScopeStmt** | `name_hint_`, `body_` | Recordable orchestration region (`pl.graph`); `name_hint_` is required — it names the function `OutlineGraphScopes` outlines it into, and hence the runtime's graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator runtime region (`SIMPLER_SCOPE`); `manual_=true` selects manual dependency mode |
-| **YieldStmt** | `values_` | Yield values in loop iteration |
 | **EvalStmt** | `expr_` | Evaluate expression for side effects |
+| **SimtScopeStmt** | `block_dims_`, `body_` | Transient per-thread execution region; outlined before SSA |
+| **SimtLaunchStmt** | `callee_`, `block_dims_`, `args_`, `results_` (DefField), `result_param_indices_` | Launch a void SIMT helper and define updated storage versions; see [Scalar SIMT IR](11-simt.md) |
 | **SeqStmts** | `stmts_` | General statement sequence |
 | **BreakStmt** | *(none)* | Exit loop |
 | **ContinueStmt** | *(none)* | Skip to next loop iteration |
@@ -301,7 +300,10 @@ while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 **Properties:** `condition_` evaluated each iteration; supports SSA iter_args/return_vars; DSL uses `pl.cond()` as first statement.
 
 - Natural syntax without iter_args is converted to SSA by ConvertToSSA pass
-- Body must end with YieldStmt when iter_args are present, AND no YieldStmt may appear before the trailing position — the yield is the scope's terminator. The same rule applies to ForStmt/IfStmt with non-empty `return_vars_`. Enforced in SSA form by the `SSAVerify` verifier (see `99-verifier.md`, error code `MISPLACED_YIELD`).
+
+Each branch and loop owns a `ControlFlowBody` IR node. Its `stmts_` field always holds a flat `SeqStmts`, including for zero or one statement. The `yield_values_` expressions are evaluated after the statements and correspond positionally to `return_vars_`. Loop `iter_args_` have the same length. Constructors enforce these counts. An omitted else branch has an empty body.
+
+The parser records the source location of `pl.yield_()` in `yield_span_`. The printer emits the yield at the end of the owning branch or loop, outside any runtime scope or split_aiv block.
 
 ### ScopeStmt Details
 
@@ -389,7 +391,7 @@ runtime = ir.RuntimeScopeStmt(manual=True, name_hint="", body=body, span=span)
     mode**: the regions are authoritative for vector placement, and the
     `AivSplitValid` verifier rejects vector compute outside every region (write
     a `mode=None` region per full-width phase — see
-    [LowerAutoVectorSplit](../passes/23-lower_auto_vector_split.md)). A
+    [LowerAutoVectorSplit](../passes/25-lower_auto_vector_split.md)). A
     top-level `for aiv_id in pl.split_aiv(...)` is wrapped by the parser in an
     enclosing `InCoreScopeStmt` (so `OutlineIncoreScopes` can outline it), i.e.
     `InCoreScopeStmt{ body: SplitAivScopeStmt{...} }`.
@@ -530,6 +532,22 @@ func_orch = ir.Function("orchestrator", params, return_types, body, span, ir.Fun
 | `role_` | optional[Role] | Hierarchy role (auto-derived from `func_type_` for InCore/AIC/AIV/Group/Orchestration/Graph; see below) |
 | `attrs_` | list[(str, Any)] | Ordered free-form metadata, exposed as `UsualField` (participates in structural traversal) |
 
+### Call result types
+
+`ir.make_call_result_type(return_types, is_submit=False)` (C++:
+`MakeCallResultType`) packs declared return positions without inferring types
+or flattening tuple-valued results. Parser and lowering passes share it.
+
+| Declared results | Call type | Submit type |
+| ---------------- | --------- | ----------- |
+| `[]` | `UnknownType` | `Tuple[TaskId]` |
+| `[T]` | `T` | `Tuple[T, TaskId]` |
+| `[T1, T2]` | `Tuple[T1, T2]` | `Tuple[T1, T2, TaskId]` |
+| `[Tuple[T1, T2]]` | `Tuple[T1, T2]` | `Tuple[Tuple[T1, T2], TaskId]` |
+
+TaskId belongs to the launch; packing never modifies the callee signature.
+Return-type inference and symbolic shape substitution happen before packing.
+
 ### Function body representation
 
 `FunctionIRStage` is a typed, reflected field independent of `FunctionType`,
@@ -650,8 +668,11 @@ Consequences:
 | `AIV` | Vector core kernel (specialized InCore) |
 | `Group` | Co-scheduled group of AIC + AIV kernels |
 | `Spmd` | SPMD data-parallel dispatch wrapper |
-| `Inline` | Whole-body substitution at every call site; eliminated by `InlineFunctions` before any other pass |
-| `Graph` | Callable orchestration fragment, recorded once and replayed by the `host_build_graph` runtime |
+| `Inline` | Whole-body substitution at every call site; eliminated by `InlineFunctions` before SSA conversion |
+| `Graph` | Callable orchestration fragment, recorded and replayed by `host_build_graph` or inlined for `tensormap_and_ringbuffer` |
+| `SIMT` | Void device helper invoked only by `SimtLaunchStmt`; no runtime task metadata |
+| `VF` | Synchronous register device helper; Tile/Scalar parameters and Tile alias returns; no runtime task metadata |
+| `CCU` | Domain-registered native communication builtin declaration; referenced by AIV requests, not an AIC/AIV task |
 
 `IsInCoreType(type)` / `ir.is_incore_type(type)` returns `True` for `InCore`, `AIC`, and `AIV`.
 
@@ -692,7 +713,7 @@ Functions stored in sorted map for deterministic ordering. GlobalVar names must 
 | **Unary Ops** | 5 | Abs, Neg, Not, BitNot, Cast |
 | **Call/Access** | 2 | Call, TupleGetItemExpr |
 | **Operations** | 2 | Op, GlobalVar |
-| **Statements** | 17 | AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, YieldStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
+| **Statements** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
 | **Types** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
 | **Functions** | 2 | Function, Program |
 

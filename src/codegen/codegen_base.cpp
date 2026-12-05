@@ -11,7 +11,6 @@
 
 #include "pypto/codegen/codegen_base.h"
 
-#include <cstddef>
 #include <string>
 
 #include "pypto/core/dtype.h"
@@ -55,10 +54,28 @@ std::string CodegenBase::GenerateExprString(const ir::ExprPtr& expr) const {
     return "(" + GenerateExprString(mul->left_) + " * " + GenerateExprString(mul->right_) + ")";
   }
   if (auto floor_div = As<FloorDiv>(expr)) {
-    return "(" + GenerateExprString(floor_div->left_) + " / " + GenerateExprString(floor_div->right_) + ")";
+    auto scalar_type = As<ScalarType>(floor_div->GetType());
+    const std::string lhs = GenerateExprString(floor_div->left_);
+    const std::string rhs = GenerateExprString(floor_div->right_);
+    if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
+      // Pass each rendered expression once so nesting does not duplicate a subtree.
+      return "([](auto dividend, auto divisor) { const auto remainder = dividend % divisor; "
+             "return dividend / divisor - (remainder != 0 && (remainder < 0) != (divisor < 0)); }(" +
+             lhs + ", " + rhs + "))";
+    }
+    return "(" + lhs + " / " + rhs + ")";
   }
   if (auto floor_mod = As<FloorMod>(expr)) {
-    return "(" + GenerateExprString(floor_mod->left_) + " % " + GenerateExprString(floor_mod->right_) + ")";
+    auto scalar_type = As<ScalarType>(floor_mod->GetType());
+    const std::string lhs = GenerateExprString(floor_mod->left_);
+    const std::string rhs = GenerateExprString(floor_mod->right_);
+    if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
+      return "([](auto dividend, auto divisor) { const auto remainder = dividend % divisor; "
+             "return remainder != 0 && (remainder < 0) != (divisor < 0) ? remainder + divisor : remainder; "
+             "}(" +
+             lhs + ", " + rhs + "))";
+    }
+    return "(" + lhs + " % " + rhs + ")";
   }
   if (auto min_expr = As<Min>(expr)) {
     auto scalar_type = As<ScalarType>(min_expr->GetType());
@@ -93,6 +110,23 @@ std::string CodegenBase::GenerateExprString(const ir::ExprPtr& expr) const {
   }
   if (auto ge = As<Ge>(expr)) {
     return "(" + GenerateExprString(ge->left_) + " >= " + GenerateExprString(ge->right_) + ")";
+  }
+  // IR logical operators evaluate both operands. Normalize to bool before
+  // applying bitwise operators so C++ preserves eager evaluation and truth values.
+  if (auto logical_and = As<And>(expr)) {
+    return "static_cast<bool>(static_cast<bool>(" + GenerateExprString(logical_and->left_) +
+           ") & static_cast<bool>(" + GenerateExprString(logical_and->right_) + "))";
+  }
+  if (auto logical_or = As<Or>(expr)) {
+    return "static_cast<bool>(static_cast<bool>(" + GenerateExprString(logical_or->left_) +
+           ") | static_cast<bool>(" + GenerateExprString(logical_or->right_) + "))";
+  }
+  if (auto logical_xor = As<Xor>(expr)) {
+    return "(static_cast<bool>(" + GenerateExprString(logical_xor->left_) + ") != static_cast<bool>(" +
+           GenerateExprString(logical_xor->right_) + "))";
+  }
+  if (auto logical_not = As<Not>(expr)) {
+    return "(!" + GenerateExprString(logical_not->operand_) + ")";
   }
   if (auto const_float = As<ConstFloat>(expr)) {
     return std::to_string(const_float->value_);
@@ -130,20 +164,15 @@ std::string CodegenBase::GetRuntimeDataTypeString(const DataType& dtype) const {
   if (dtype == DataType::FP8E4M3FN) return "DataType::FP8E4M3FN";
   if (dtype == DataType::FP8E5M2) return "DataType::FP8E5M2";
   if (dtype == DataType::FP8E8M0) return "DataType::FP8E8M0";
-  if (dtype == DataType::FP4 || dtype == DataType::FP4E2M1X2) return "DataType::FP4E2M1";
+  if (dtype == DataType::FP4E2M1X2) return "DataType::FP4E2M1";
+  // The runtime lacks E1M2 and HiF8 enums. Their descriptors carry bytes
+  // while in-core pointers preserve the element types used by the Cube.
+  if (dtype == DataType::FP4E1M2X2 || dtype == DataType::HF8) return "DataType::UINT8";
   // INDEX is a semantic type in the IR; the runtime represents it as INT64
   if (dtype == DataType::INDEX) return "DataType::INT64";
   if (dtype == DataType::INT64) return "DataType::INT64";
   if (dtype == DataType::UINT64) return "DataType::UINT64";
   return "DataType::UNKNOWN";
-}
-
-std::string CodegenBase::GetRuntimeTensorShapeDim(const DataType& dtype, size_t axis, size_t ndim,
-                                                  const std::string& logical_dim_expr) const {
-  if (dtype != DataType::FP4 || axis + 1 != ndim) return logical_dim_expr;
-  return "([&]() -> uint32_t { const int64_t fp4_logical_dim = static_cast<int64_t>(" + logical_dim_expr +
-         "); always_assert(fp4_logical_dim > 0 && (fp4_logical_dim & 1u) == 0u); return "
-         "static_cast<uint32_t>(fp4_logical_dim / 2); }())";
 }
 
 }  // namespace codegen

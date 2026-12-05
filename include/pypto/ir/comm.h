@@ -34,6 +34,9 @@ namespace ir {
 // - kNone : plain remote store — overwrite the peer's destination slice.
 // - kAdd  : atomically add the source data into the peer's destination slice.
 //
+// CommEngine selects the implementation of communication operations. Async
+// transfers use URMA; allgather supports its default lowering and CCU.
+//
 // ReduceOp selects the reduction operator of pld.tensor.allreduce (and
 // future collective reductions):
 // - kSum  : element-wise sum across ranks.
@@ -59,6 +62,13 @@ enum class WaitCmp : int {
 enum class AtomicType : int {
   kNone = 0,
   kAdd = 1,
+};
+
+// Shared PyPTO IR tags. Each operation validates its supported engines.
+enum class CommEngine : int {
+  kDefault = 0,
+  kURMA = 1,
+  kCCU = 2,
 };
 
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
@@ -102,6 +112,22 @@ inline std::string AtomicTypeToString(AtomicType atomic) {
       return "Add";
     default:
       throw pypto::TypeError("Unknown AtomicType: " + std::to_string(static_cast<int>(atomic)));
+  }
+}
+
+// Convert CommEngine to the matching Python enum member name. Keep this in
+// sync with the `nb::enum_<CommEngine>` binding in
+// `python/bindings/modules/ir.cpp`.
+inline std::string CommEngineToString(CommEngine engine) {
+  switch (engine) {
+    case CommEngine::kDefault:
+      return "Default";
+    case CommEngine::kURMA:
+      return "URMA";
+    case CommEngine::kCCU:
+      return "CCU";
+    default:
+      throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }
 }
 

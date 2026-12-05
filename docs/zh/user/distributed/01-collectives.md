@@ -73,11 +73,16 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 - 默认为 `1`（单 block，即原有行为）。
 - 仅 mesh：`mode="ring"` 要求 `core_num == 1`。
-- 不得超过目标平台的 AIV 核数（910B 为 48，950 为 36）——该 launch 要求所有
+- 不得超过目标平台的 AIV 核数（910 为 48，950 为 36）——该 launch 要求所有
   block 同时准入，因此超额请求会在编译期被拒绝。
 - 显式 `signal` 需要每个 block 一条 lane：`[world_size(), stride]` 且
   `stride >= core_num`。rank-1 的 `[world_size()]` signal 只适用于 `core_num=1`。
-- InCore kernel 保持 `core_num=1`，改用外层 `pl.spmd(...)`。
+- InCore kernel 保持 `core_num=1`。InCore collective 只在一个 block 上运行：在多 block
+  的 `pl.spmd` launch（或 `core_num > 1` 的 `pl.spmd_submit`）中调用它会导致编译错误，
+  因为每个 block 都会重复执行整个 collective。若把它放在 `pl.spmd` 函数体中、kernel 调用旁边
+  （位于被 launch 的 kernel 之外），则无论宽度为何（包括 `1`）都会编译报错，因为 codegen
+  只发出内层调用。多核场景下，mesh `allreduce` 支持 HOST 通路的 `core_num`，
+  `all_to_all_v` 是 CHIP orchestration 形式；其余 InCore collective 没有多核通路。
 
 ### 变更
 
@@ -227,7 +232,7 @@ PyPTO 有三种方式运行集合通信——根据代码运行的位置以及�
 | barrier | — | `collectives/test_l3_tensor_barrier_intrinsic.py` | `test_l3_host_tensor_barrier.py` |
 | broadcast | `collectives/test_l3_broadcast.py` | `collectives/test_l3_tensor_broadcast_intrinsic.py` | `test_l3_host_tensor_broadcast.py` |
 | allgather | `collectives/test_l3_allgather.py` | `collectives/test_l3_tensor_allgather_intrinsic.py` | `test_l3_host_tensor_allgather.py` |
-| reduce_scatter | `collectives/test_l3_reduce_scatter.py` | `collectives/test_l3_tensor_reduce_scatter_intrinsic.py` | `test_l3_host_tensor_reduce_scatter.py` |
+| reduce_scatter | `collectives/test_l3_reduce_scatter.py` | `collectives/test_l3_tensor_reduce_scatter_intrinsic.py`、`collectives/test_l3_tensor_reduce_scatter_chunked.py`、`collectives/test_l3_tensor_reduce_scatter_runtime_size.py` | `test_l3_host_tensor_reduce_scatter.py` |
 | all_to_all | `collectives/test_l3_all_to_all.py` | `collectives/test_l3_tensor_all_to_all_intrinsic.py` | `test_l3_host_tensor_all_to_all.py` |
 
 ## 相关链接

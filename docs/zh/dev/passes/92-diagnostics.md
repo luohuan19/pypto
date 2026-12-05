@@ -24,6 +24,12 @@ Severity 与 phase 解耦：`Warning` 可以在 `PrePipeline` 触发，`PerfHint
 
 `PYPTO_LOG_LEVEL` release 默认值为 `INFO`，因此 `[perf_hint] N hints …` 摘要行（无 `ReportInstrument` 时为完整的 `[perf_hint PH…] …` 行）开箱可见。设置 `PYPTO_LOG_LEVEL=warn` 可在 stderr 上静音性能提示。上下文中存在 `ReportInstrument` 时，无论日志级别如何逐条详情仍写入 `perf_hints.log`（文件输出独立）；若无 `ReportInstrument` 则没有该文件，静音 stderr 会彻底丢弃性能提示。
 
+## 函数约定告警
+
+在 `PrePipeline` 阶段，`ParamDirectionOrder`（1005）检查张量参数顺序，
+`ReturnWritableContract`（1006）检查返回值数量与各槽位类型，`SubmitOmittedOut`（1007）指出实参不全的任务提交。
+三者均默认启用，严重级别为 `Warning`，可通过 `disabled_diagnostics` 分别关闭。详见[验证器参考](99-verifier.md#签名与任务提交告警)。
+
 ## 触发流程
 
 ```text
@@ -70,8 +76,8 @@ Register(DiagnosticCheck::MyCheck,
 
 `BackendHandler` 暴露：
 
-| 方法 | Ascend910B | Ascend950 |
-| ---- | ---------- | --------- |
+| 方法 | Ascend910 | Ascend950 |
+| ---- | --------- | --------- |
 | `GetGmAccessGranularityBytes()` | 512 | 128 |
 | `GetL2CacheLineBytes()` | 512 | 512 |
 | `GetRecommendedInnermostDimBytes()` | 512 | 128 |
@@ -96,7 +102,7 @@ Buffer lowering 之后，同一检查也处理 `buffer.load` 与 `buffer.store`�
 
 > **源 span 限制：** span 为流水线后 IR 文本位置（`<string>:line:col`），并非原始 DSL `pl.at` / 切片表达式，也未命名控制内层维度的 chunk 常量。回溯到用户源代码并命名内层维度常量需要将 DSL 源 span 通过 parser/IR 传递到 tile op 上——目前 `TileType`、`Call` op、`Span` 都未携带该元数据（issue #1305 第 2/3 项）。
 
-示例：stderr 摘要 + `perf_hints.log` 内容（`examples/intermediate/05_assemble.py`，Ascend910B）。注意前两行——op、span、dtype、最内层尺寸与内存空间完全相同，仅靠传输规模区分：
+示例：stderr 摘要 + `perf_hints.log` 内容（`examples/intermediate/05_assemble.py`，Ascend910）。注意前两行——op、span、dtype、最内层尺寸与内存空间完全相同，仅靠传输规模区分：
 
 ```text
 # stderr：

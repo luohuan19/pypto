@@ -14,6 +14,7 @@ using the explicit ``pl.tensor.X`` / ``pl.tile.X`` API — then asserts
 they produce structurally equal IR.
 """
 
+import importlib
 import os
 import pathlib
 import subprocess
@@ -1621,11 +1622,12 @@ class TestUnifiedOpsCrossPathKwargs:
         assert "int32" in msg  # names the accumulator it actually gets
         assert "pl.cast" in msg
 
-    def test_matmul_tensor_accepts_int32_out_dtype_on_int_operands(self):
+    @pytest.mark.parametrize("out_dtype", [None, DataType.INT32])
+    def test_matmul_tensor_uses_int32_out_dtype_on_int_operands(self, out_dtype):
         """INT32 is the one dtype an integer accumulator leaves L0C in unscaled."""
         lhs, rhs = _tensor("lhs", [32, 128], DataType.INT8), _tensor("rhs", [128, 64], DataType.INT8)
 
-        result_type = unified_ops.matmul(lhs, rhs, out_dtype=DataType.INT32).unwrap().type
+        result_type = unified_ops.matmul(lhs, rhs, out_dtype=out_dtype).unwrap().type
         assert isinstance(result_type, ir.TensorType)
         assert result_type.dtype == DataType.INT32
 
@@ -1680,14 +1682,35 @@ class TestUnifiedOpsCrossPathKwargs:
 
         ir.assert_structural_equal(unified.unwrap(), explicit.unwrap())
 
-    def test_rsqrt_tile_rejects_high_precision(self):
-        """tile.rsqrt selects precision by taking a scratch tile, not by a flag."""
-        with pytest.raises(TypeError) as exc_info:
+    def test_rsqrt_tile_high_precision_requires_tmp(self):
+        with pytest.raises(ValueError, match="high_precision=True requires a tmp"):
             unified_ops.rsqrt(_tile("t", [64, 64], DataType.FP32), high_precision=True)  # type: ignore[call-overload]
 
-        msg = str(exc_info.value)
-        assert "'high_precision'" in msg
-        assert "pl.tile.rsqrt(tile, tmp)" in msg
+    def test_rsqrt_tile_default_rejects_tmp(self):
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            unified_ops.rsqrt(t, high_precision=False, tmp=tmp)  # type: ignore[call-overload]
+
+    def test_rsqrt_tile_tmp_requires_explicit_high_precision(self):
+        """Both DSL entries must reject legacy scratch-only calls."""
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            pl.tile.rsqrt(t, tmp=tmp)  # type: ignore[call-overload]
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            unified_ops.rsqrt(t, tmp=tmp)  # type: ignore[call-overload]
+
+    def test_rsqrt_tile_explicit_high_precision(self):
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        unified = unified_ops.rsqrt(t, high_precision=True, tmp=tmp)
+        explicit = pl.tile.rsqrt(t, tmp=tmp, high_precision=True)
+        ir.assert_structural_equal(unified.unwrap(), explicit.unwrap())
+
+    def test_rsqrt_tensor_rejects_tmp(self):
+        with pytest.raises(TypeError, match="Tensor inputs must not pass tmp"):
+            unified_ops.rsqrt(_tensor("x", [64, 64]), tmp=_tile("tmp", [64, 64]))  # type: ignore[call-overload]
 
     def test_rsqrt_tile_default_still_lowers(self):
         t = _tile("t", [64, 64], DataType.FP32)
@@ -1822,18 +1845,46 @@ class TestUnifiedOpsCrossPathKwargs:
 # Run in a subprocess with the ``pypto`` package reached through a symlink.
 # ``argv[1]`` is the symlinked sys.path entry the import is expected to use.
 _SYMLINKED_IMPORT_PROBE = """\
+import importlib.util
+import os
 import sys
 import warnings
+
+link_root = sys.argv[1]
+extension_dir = sys.argv[2]
+
+# An inplace editable install fronts every ``pypto`` module with a meta-path
+# finder bound to the source checkout, so it outranks ``PYTHONPATH`` and the
+# import would silently bypass the symlink. Drop those finders, then import
+# the top-level package through the symlinked path explicitly; the compiled
+# extension (which lives beside the installed package, not in the source
+# tree) stays reachable through the package search locations.
+for finder in list(sys.meta_path):
+    module_name = type(finder).__module__
+    if module_name.startswith("_editable_skbc") or "ScikitBuild" in type(finder).__name__:
+        sys.meta_path.remove(finder)
+
+package_dir = os.path.join(link_root, "pypto")
+spec = importlib.util.spec_from_file_location(
+    "pypto",
+    os.path.join(package_dir, "__init__.py"),
+    submodule_search_locations=[package_dir, extension_dir],
+)
+assert spec is not None and spec.loader is not None, "could not build the symlinked package spec"
+pypto_module = importlib.util.module_from_spec(spec)
+sys.modules["pypto"] = pypto_module
+spec.loader.exec_module(pypto_module)
 
 import pypto
 from pypto import DataType, ir
 from pypto.language.op import unified_ops
 from pypto.language.typing import Tensor
 
-link_root = sys.argv[1]
-# Without this an installed copy or a stray PYTHONPATH would make the whole
-# check vacuous by importing through the real path.
+# Without this the whole check is vacuous: blame attribution needs the
+# package's ``co_filename`` and the sibling caller frames to share the
+# aliased spelling.
 assert pypto.__file__.startswith(link_root), f"import bypassed the symlink: {pypto.__file__}"
+assert unified_ops.__file__.startswith(link_root), unified_ops.__file__
 
 src = Tensor(expr=ir.Var("x", ir.TensorType([16, 32], DataType.FP32), ir.Span.unknown()))
 with warnings.catch_warnings(record=True) as caught:
@@ -2036,11 +2087,15 @@ class TestUnifiedSlicePadValue:
         link_root = tmp_path / "linked_python"
         link_root.symlink_to(package_root, target_is_directory=True)
 
+        core_file = importlib.import_module("pypto.pypto_core").__file__
+        assert core_file is not None
+        extension_dir = pathlib.Path(core_file).resolve().parent
+
         script = tmp_path / "user_kernel.py"
         script.write_text(_SYMLINKED_IMPORT_PROBE)
 
         result = subprocess.run(
-            [sys.executable, str(script), str(link_root)],
+            [sys.executable, str(script), str(link_root), str(extension_dir)],
             capture_output=True,
             text=True,
             env={**os.environ, "PYTHONPATH": str(link_root)},

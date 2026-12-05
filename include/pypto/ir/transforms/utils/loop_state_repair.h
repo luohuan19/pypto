@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_LOOP_STATE_REPAIR_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_LOOP_STATE_REPAIR_H_
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -21,7 +22,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 
 namespace pypto {
 namespace ir {
@@ -33,22 +33,22 @@ StmtPtr MakeBody(const std::vector<StmtPtr>& stmts, const Span& span);
 
 // --- Compound statement rebuild helpers ---
 
-StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const StmtPtr& new_body);
+StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const ControlFlowBodyPtr& new_body);
 
 StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const std::vector<IterArgPtr>& iter_args,
-                       const StmtPtr& new_body, const std::vector<VarPtr>& return_vars);
+                       const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars);
 
-StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const StmtPtr& new_body);
+StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const ControlFlowBodyPtr& new_body);
 
 StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const std::vector<IterArgPtr>& iter_args,
-                         const StmtPtr& new_body, const std::vector<VarPtr>& return_vars);
+                         const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars);
 
 StmtPtr RebuildIfStmt(const std::shared_ptr<const IfStmt>& s, const std::vector<StmtPtr>& new_then,
                       const std::optional<std::vector<StmtPtr>>& new_else_stmts);
 
 StmtPtr RebuildLoop(const std::shared_ptr<const ForStmt>& for_stmt,
                     const std::shared_ptr<const WhileStmt>& while_stmt,
-                    const std::vector<IterArgPtr>& iter_args, const StmtPtr& new_body,
+                    const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& new_body,
                     const std::vector<VarPtr>& return_vars);
 
 // --- IfStmt else-branch processing template ---
@@ -64,16 +64,19 @@ StmtPtr TransformLastStmt(const StmtPtr& stmt, Fn&& transform_fn);
 
 // --- Loop state repair functions ---
 
-std::vector<StmtPtr> StripDeadIterArgs(const std::vector<StmtPtr>& stmts);
+std::vector<StmtPtr> StripDeadIterArgs(const std::vector<StmtPtr>& stmts,
+                                       const std::vector<ExprPtr>& yields = {});
 
 void BuildDefMap(const std::vector<StmtPtr>& stmts, std::unordered_map<const Var*, StmtPtr>& def_map);
 
 /// Restore missing loop initializer definitions without duplicating visible
 /// producers. Parameters and pending cross-core remaps are already bound.
+/// validate_restore checks any missing definition before it is added to the split body.
 std::vector<StmtPtr> FixupIterArgInitValues(const std::vector<StmtPtr>& stmts,
                                             const std::unordered_map<const Var*, StmtPtr>& original_def_map,
                                             const std::vector<VarPtr>& params = {},
-                                            const std::unordered_set<const Var*>& extra_defined = {});
+                                            const std::unordered_set<const Var*>& extra_defined = {},
+                                            const std::function<void(const StmtPtr&)>& validate_restore = {});
 
 /// Rewrite each trailing yield value that names a Var no longer visible at that
 /// point to the carry backing its slot, so a producer pruned by an earlier split
@@ -104,19 +107,21 @@ std::vector<StmtPtr> FixupDanglingYieldValues(const std::vector<StmtPtr>& stmts,
 /// boundary tpop sources via `tpop_var_remap`).
 ///
 /// For each true-orphan return_var index, the index is dropped from
-/// `return_vars_` AND from the trailing YieldStmts in both branches.
+/// `return_vars_` AND from both branches’ yield values.
 /// Downstream references to the dropped return_var become dangling and are
 /// cleaned up by the rest of the FinalizeSplitCoreBody pipeline
 /// (StripDeadIterArgs, FixupDanglingYieldValues, EliminateDeadCode).
 std::vector<StmtPtr> StripDanglingIfReturnVars(const std::vector<StmtPtr>& stmts,
                                                const std::unordered_set<const Var*>& extra_defined = {});
 
-/// `params` are the split function's parameters, forwarded to
-/// `FixupDanglingYieldValues` — see its note on why the walk cannot find them.
+/// `params` are the split function's parameters, visible on entry to both
+/// dangling-yield repair and IfStmt return-value cleanup. Neither walk can
+/// discover these definitions from statements in the body.
 std::vector<StmtPtr> FinalizeSplitCoreBody(const std::vector<StmtPtr>& stmts,
                                            const std::unordered_map<const Var*, StmtPtr>& original_def_map,
                                            const std::unordered_set<const Var*>& extra_defined,
-                                           const std::vector<VarPtr>& params);
+                                           const std::vector<VarPtr>& params,
+                                           const std::function<void(const StmtPtr&)>& validate_restore = {});
 
 // ============================================================================
 // Template implementations (must be in header)
@@ -125,8 +130,8 @@ std::vector<StmtPtr> FinalizeSplitCoreBody(const std::vector<StmtPtr>& stmts,
 template <typename Fn>
 std::optional<std::vector<StmtPtr>> ProcessElseBranch(const std::shared_ptr<const IfStmt>& if_stmt,
                                                       Fn&& transform_fn) {
-  if (!if_stmt->else_body_.has_value()) return std::nullopt;
-  return transform_fn(transform_utils::FlattenToStmts(if_stmt->else_body_.value()));
+  if (!if_stmt->HasElse()) return std::nullopt;
+  return transform_fn(if_stmt->else_body_->stmts_->stmts_);
 }
 
 template <typename Fn>
@@ -142,7 +147,7 @@ StmtPtr TransformLastStmt(const StmtPtr& stmt, Fn&& transform_fn) {
   };
 
   if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    auto then_stmts = transform_utils::FlattenToStmts(if_stmt->then_body_);
+    auto then_stmts = if_stmt->then_body_->stmts_->stmts_;
     apply_to_back(then_stmts);
     auto else_stmts = ProcessElseBranch(if_stmt, [&](std::vector<StmtPtr> es) {
       apply_to_back(es);

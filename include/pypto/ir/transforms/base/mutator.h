@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_BASE_MUTATOR_H_
 
 #include <any>
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,9 +49,13 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
 
   // Override base class methods
   ExprPtr VisitExpr(const ExprPtr& expr) override;
+  virtual ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body);
   StmtPtr VisitStmt(const StmtPtr& stmt) override;
 
  protected:
+  /// Visit a variable where its binding is introduced. By default this uses expression dispatch.
+  virtual ExprPtr VisitVarDefinition(const VarPtr& var);
+
   // Leaf nodes - return as-is by default
   ExprPtr VisitExpr_(const VarPtr& op) override;
   ExprPtr VisitExpr_(const IterArgPtr& op) override;
@@ -99,7 +104,6 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   // Statement types
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override;
   StmtPtr VisitStmt_(const IfStmtPtr& op) override;
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override;
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override;
   StmtPtr VisitStmt_(const ForStmtPtr& op) override;
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override;
@@ -120,8 +124,11 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   StmtPtr VisitStmt_(const RuntimeScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const GraphScopeStmtPtr& op) override;
+  StmtPtr VisitStmt_(const RegScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override;
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override;
+  StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override;
+  StmtPtr VisitStmt_(const SimtScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const BreakStmtPtr& op) override;
   StmtPtr VisitStmt_(const ContinueStmtPtr& op) override;
   StmtPtr VisitStmt_(const InlineStmtPtr& op) override;
@@ -160,10 +167,31 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   /// replacement.
   std::unordered_map<const Expr*, ExprPtr> var_remap_;
 
-  /// Keys currently being resolved by ResolveVarRemapHit. Detects cycles in
-  /// caller-supplied substitution maps (e.g. {A→B, B→A}) and stops recursion
-  /// before a stack overflow.
-  std::unordered_set<const Expr*> remap_resolving_;
+  /// Keys currently being resolved by ResolveVarRemapHit, mapped to their
+  /// 1-based depth in `active_lowlink_`. Detects cycles in caller-supplied
+  /// substitution maps (e.g. {A→B, B→A}) and stops recursion before stack overflow.
+  std::unordered_map<const Expr*, std::size_t> remap_resolving_;
+
+  /// Active visits on a remap miss (Var/IterArg/MemRef/WindowBuffer), mapped
+  /// to their 1-based depth in `active_lowlink_`.
+  std::unordered_map<const Expr*, std::size_t> vars_rebuilding_;
+
+  /// Per-frame Tarjan lowlink stack shared across `remap_resolving_` and
+  /// `vars_rebuilding_`. A frame at depth `d` participates in a cycle iff its
+  /// lowlink is `<= d`, so a closed alias swap (a->b, b->a) nested inside a
+  /// variable rebuild does not invalidate the enclosing rebuild while any cycle
+  /// crossing `vars_rebuilding_` is diagnosed regardless of entry order.
+  std::vector<std::size_t> active_lowlink_;
+
+  /// Count of back edges observed in `remap_resolving_` or `vars_rebuilding_`,
+  /// used to skip path-compression writes in `ResolveVarRemapHit` when an
+  /// alias swap occurred below it.
+  std::size_t remap_cycles_ = 0;
+
+  /// Fresh variables minted by this mutator during remap-miss rebuilds. They
+  /// are terminal post-substitution results and must not be re-walked through
+  /// `ResolveVarRemapHit` (which would re-apply alias swaps on repeated uses).
+  std::unordered_set<const Expr*> rebuilt_vars_;
 };
 
 }  // namespace ir

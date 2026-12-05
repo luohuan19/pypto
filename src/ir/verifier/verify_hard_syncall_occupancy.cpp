@@ -47,7 +47,8 @@
 //     on any run whose device reports a different usable count — too few blocks
 //     when more cores are available, too many when fewer are (which the runtime
 //     rejects outright);
-//   - anything else (a host scalar, arithmetic) — not classifiable, not checked.
+//   - a closed resource expression — full occupancy must be proven for a hard barrier;
+//   - anything else (for example, an opaque host scalar) — not classifiable, not checked.
 //
 // Given a launch site's width and its direct callee kernel K:
 //   - K standalone AIV  + aiv_only  -> #VECTOR cores, queried by available_aiv_count
@@ -71,13 +72,13 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -88,61 +89,14 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/graph_replay_invariant.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
 namespace ir {
 
 namespace {
-
-// Collects every Call and Submit reachable within a single function body
-// (recursing through nested statements, but never into other functions).
-class CallSubmitCollector : public IRVisitor {
- public:
-  std::vector<CallPtr> calls;
-  std::vector<SubmitPtr> submits;
-
-  void VisitExpr_(const CallPtr& op) override {
-    if (op) calls.push_back(op);
-    IRVisitor::VisitExpr_(op);
-  }
-  void VisitExpr_(const SubmitPtr& op) override {
-    if (op) submits.push_back(op);
-    IRVisitor::VisitExpr_(op);
-  }
-};
-
-// Resolve the distinct functions directly called by `fn` (callees only — op
-// calls such as tile.load resolve to nullptr via GetFunction and are dropped).
-// Deduplicated so a callee invoked more than once is checked (and reported) once.
-// Handles both Call (scope-based launch) and Submit (spmd_submit), per
-// pass-submit-awareness.
-std::vector<FunctionPtr> DirectCallees(const FunctionPtr& fn, const ProgramPtr& program) {
-  CallSubmitCollector collector;
-  if (fn->body_) collector.VisitStmt(fn->body_);
-  std::vector<FunctionPtr> out;
-  std::unordered_set<const Function*> seen;
-  auto add = [&](const OpPtr& op) {
-    if (!op) return;
-    auto callee = program->GetFunction(op->name_);
-    if (callee && seen.insert(callee.get()).second) out.push_back(callee);
-  };
-  for (const auto& call : collector.calls) add(call->op_);
-  for (const auto& submit : collector.submits) add(submit->op_);
-  return out;
-}
-
-// True when dispatching `fn` launches the kernels its BODY calls, rather than
-// `fn` itself: an outlined Spmd wrapper (scope-based ``with pl.spmd(...)``), or
-// a Group whose body WAS a ``pl.cluster(): with pl.spmd(...)`` region
-// (kAttrSpmdUnwrapped). Everything else — including a mixed-kernel Group reached
-// by ``pl.spmd_submit(self.kernel, ..., core_num=N)`` — is itself the launched
-// kernel, so CheckLaunchedKernel applies its Group / AIC / AIV rules directly.
-bool IsLaunchWrapper(const FunctionPtr& fn) {
-  if (!fn) return false;
-  return fn->func_type_ == FunctionType::Spmd ||
-         (fn->func_type_ == FunctionType::Group && fn->GetAttr<bool>(kAttrSpmdUnwrapped, false));
-}
 
 struct HardSyncall {
   std::string core_type;
@@ -153,11 +107,12 @@ struct HardSyncall {
 // literal; the two query kinds name a `pl.system.available_*_count()` call,
 // which resolves on device to that core type's own count and therefore fills
 // it by construction; `Unknown` is anything else and is left unchecked.
-enum class LaunchWidthKind { Const, ClusterCount, AivCount, Unknown };
+enum class LaunchWidthKind { Const, ClusterCount, AivCount, ResourceExpression, Unknown };
 
 struct LaunchWidth {
   LaunchWidthKind kind = LaunchWidthKind::Unknown;
-  int64_t value = 0;  ///< Block count; only meaningful when kind == Const.
+  int64_t value = 0;                                  ///< Block count; only meaningful when kind == Const.
+  std::optional<int64_t> upper_bound = std::nullopt;  ///< For a computed width.
 };
 
 // The query op that resolves to a core type's own count, as DSL spelling.
@@ -249,6 +204,18 @@ std::string WrongQueryMessage(const std::string& detail, LaunchWidthKind used, L
 std::optional<std::string> OccupancyGateMessage(const LaunchWidth& width, LaunchWidthKind matching_query,
                                                 int64_t required, bool sync_start, const std::string& detail,
                                                 const std::string& requirement) {
+  if (width.kind == LaunchWidthKind::ResourceExpression) {
+    const std::string units = matching_query == LaunchWidthKind::AivCount ? "AIV cores" : "clusters";
+    std::string message = "hard pl.system.syncall" + detail + " requires all available " + units + ". ";
+    if (width.upper_bound && *width.upper_bound < required) {
+      message += "The launch is capped at " + std::to_string(*width.upper_bound) + ", but the target";
+    } else {
+      message += "The target";
+    }
+    return message + " supports up to " + std::to_string(required) + " " + units +
+           "; this computed launch width does not guarantee full occupancy. Use " +
+           QueryName(matching_query) + " or a soft barrier.";
+  }
   if (width.kind == LaunchWidthKind::Const) {
     if (width.value != required) return OccupancyMessage(detail, width.value, requirement);
   } else if (width.kind != matching_query) {
@@ -300,76 +267,34 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
       if (fn && fn->body_) query_defs.VisitStmt(fn->body_);
     }
 
-    // Memoize the per-function callee walk. ``LaunchedKernels`` is consulted
-    // once per launch SITE (not once per function as the pre-dispatch-carrier
-    // code was), and ``DirectCallees`` is a full body traversal — without a
-    // cache two dispatches to the same wrapper would each re-walk it, which is
-    // the nested-scan shape ``pass-complexity.md`` forbids. Both arguments are
-    // loop-invariant for the whole Verify() run, so the walk is pure and safe
-    // to cache; this keeps the verifier O(N) in IR size regardless of how many
-    // dispatches target the same callee.
-    std::unordered_map<const Function*, std::vector<FunctionPtr>> direct_callee_cache;
+    graph_replay::ResourceCountResolver widths;
     SyncallCache syncall_cache;
-    auto direct_callees_cached = [&](const FunctionPtr& f) -> const std::vector<FunctionPtr>& {
-      auto [it, inserted] = direct_callee_cache.try_emplace(f.get());
-      if (inserted) it->second = DirectCallees(f, program);
-      return it->second;
-    };
-    // Resolve a dispatch's effective launch spec exactly as orchestration
-    // codegen's EffectiveLaunchSpec does: the dispatch's own spec wins, and the
-    // callee's Function attr is only a fallback for a dispatch that carries
-    // none. Validating the Function attr independently would reject a program
-    // codegen compiles correctly — e.g. a legacy Spmd function with
-    // core_num=24 dispatched from a call carrying core_num=48, sync_start=True.
-    auto check_dispatch = [&](const OpPtr& op, const ExprPtr& own_core_num, bool own_sync_start) {
-      if (!op) return;
-      auto callee = program->GetFunction(op->name_);
-      ExprPtr core_num = own_core_num;
-      bool sync_start = own_sync_start;
-      if (!core_num && callee) {
-        core_num = callee->GetAttr<ExprPtr>(kAttrCoreNum, nullptr);
-        sync_start = callee->GetAttr<bool>(kAttrSyncStart, false);
+    ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
+      auto width = ClassifyWidth(site.core_num, query_defs);
+      // Replay invariance alone does not prove that a hard barrier has all
+      // participants. Apply the same occupancy proof to ordinary launches.
+      if (width.kind == LaunchWidthKind::Unknown) {
+        bool too_large = false;
+        auto closed = widths.Resolve(site.core_num, site.caller, site.launch_wrapper, &too_large);
+        if (closed || too_large) {
+          const auto range = graph_replay::GetSafeWidthRange(closed);
+          if (range && range->full_count) {
+            width.kind = *range->full_count == CoreType::VECTOR ? LaunchWidthKind::AivCount
+                                                                : LaunchWidthKind::ClusterCount;
+          } else if (const auto constant = closed ? arith::TryEvaluateIntConstant(closed) : std::nullopt) {
+            width = {LaunchWidthKind::Const, *constant};
+          } else {
+            width.kind = LaunchWidthKind::ResourceExpression;
+            if (range) width.upper_bound = range->max;
+          }
+        }
       }
-      if (!core_num) return;
-      // A legacy Function-level spec predates kAttrSpmdUnwrapped, so classify
-      // its callee the pre-carrier-move way: a Spmd wrapper or ANY Group
-      // launches its own callees. Gating on the marker would demote an old
-      // cluster-unwrapped Group to a mixed kernel and misjudge its occupancy.
-      const bool legacy_spec = !own_core_num && callee;
-      const bool descend = legacy_spec ? (callee->func_type_ == FunctionType::Spmd ||
-                                          callee->func_type_ == FunctionType::Group)
-                                       : IsLaunchWrapper(callee);
-      std::vector<FunctionPtr> kernels;
-      if (!callee) {
-        kernels = {};
-      } else if (descend) {
-        kernels = direct_callees_cached(callee);
-      } else {
-        kernels = {callee};
+      if (width.kind == LaunchWidthKind::Unknown) return;
+      for (const auto& callee : site.kernels) {
+        CheckLaunchedKernel(callee, width, site.sync_start, total_vector, total_cube, program, &syncall_cache,
+                            diagnostics);
       }
-      CheckLaunchSite(core_num, sync_start, kernels, total_vector, total_cube, program, query_defs,
-                      &syncall_cache, diagnostics);
-    };
-
-    for (const auto& [gv, fn] : program->functions_) {
-      if (!fn || !fn->body_) continue;
-
-      CallSubmitCollector collector;
-      collector.VisitStmt(fn->body_);
-
-      // Launch sites. A dispatch carries its spec as kAttrCoreNum /
-      // kAttrSyncStart Call attrs (an outlined ``with pl.spmd(...)``) or in the
-      // first-class Submit fields (``pl.spmd_submit``, or an ``as tid`` scope).
-      // A plain call / submit to a callee with no Function-level spec resolves
-      // to nothing and is skipped.
-      for (const auto& call : collector.calls) {
-        check_dispatch(call->op_, call->GetAttr<ExprPtr>(kAttrCoreNum, nullptr),
-                       call->GetAttr<bool>(kAttrSyncStart, false));
-      }
-      for (const auto& submit : collector.submits) {
-        check_dispatch(submit->op_, submit->core_num_.value_or(nullptr), submit->sync_start_);
-      }
-    }
+    });
   }
 
  private:
@@ -387,19 +312,6 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
       if (it != query_defs.var_to_query.end()) return {it->second, 0};
     }
     return {LaunchWidthKind::Unknown, 0};
-  }
-
-  static void CheckLaunchSite(const ExprPtr& core_num_expr, bool sync_start,
-                              const std::vector<FunctionPtr>& callees, int total_vector, int total_cube,
-                              const ProgramPtr& program, const LaunchQueryDefCollector& query_defs,
-                              SyncallCache* syncalls, std::vector<Diagnostic>& diagnostics) {
-    if (!core_num_expr) return;
-    const LaunchWidth width = ClassifyWidth(core_num_expr, query_defs);
-    if (width.kind == LaunchWidthKind::Unknown) return;  // opaque launch count — cannot check statically
-    for (const auto& callee : callees) {
-      CheckLaunchedKernel(callee, width, sync_start, total_vector, total_cube, program, syncalls,
-                          diagnostics);
-    }
   }
 
   static void CheckLaunchedKernel(const FunctionPtr& kernel, const LaunchWidth& width, bool sync_start,

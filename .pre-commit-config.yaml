@@ -27,6 +27,14 @@ repos:
           pass_filenames: false
           exclude: ^(3rdparty/|docs/zh/|README\.zh-CN\.md)
 
+        - id: check-ci-lint-workflow
+          name: check-ci-lint-workflow
+          entry: python tests/lint/generate_ci_lint.py
+          language: python
+          language_version: python3
+          pass_filenames: false
+          files: ^(\.github/workflows/ci(-full)?\.yml|tests/lint/generate_ci_lint\.py)$
+
         - id: check-docs-en-zh-parity
           name: check-docs-en-zh-parity
           entry: python tests/lint/check_docs_en_zh_parity.py
@@ -49,6 +57,15 @@ repos:
           language_version: python3
           pass_filenames: false
 
+        - id: check-docs-symbol-coverage-tests
+          name: check-docs-symbol-coverage-tests
+          entry: python -m pytest tests/lint/test_check_docs_symbol_coverage.py -q
+          language: python
+          language_version: python3
+          additional_dependencies: ["pytest>=8.4,<9.2"]
+          pass_filenames: false
+          files: ^(docs/(en|zh)/user/ops/01-catalog\.md|tests/lint/(check_docs_symbol_coverage|test_check_docs_symbol_coverage)\.py)$
+
         - id: check-no-broad-raises
           name: check-no-broad-raises
           entry: python tests/lint/check_no_broad_raises.py
@@ -66,6 +83,13 @@ repos:
         - id: check-emitter-check-classification
           name: check-emitter-check-classification
           entry: python tests/lint/check_emitter_check_classification.py
+          language: python
+          language_version: python3
+          pass_filenames: false
+
+        - id: check-backend-boundaries
+          name: check-backend-boundaries
+          entry: python tests/lint/check_backend_boundaries.py
           language: python
           language_version: python3
           pass_filenames: false

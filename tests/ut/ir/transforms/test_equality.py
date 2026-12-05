@@ -292,13 +292,13 @@ class TestReferenceEquality:
         y = ir.Var("y", ir.ScalarType(dtype), span)
 
         assign = ir.AssignStmt(x, y, span)
-        other_stmt = ir.YieldStmt([x], span)
+        other_stmt = ir.ControlFlowBody([], [x], span, span)
 
         # Different types, so not equal
         assert not ir.structural_equal(assign, other_stmt)
 
-    def test_yield_stmt_structural_equal(self):
-        """Test structural equality of YieldStmt nodes."""
+    def test_control_flow_body_structural_equal(self):
+        """Test structural equality of ControlFlowBody nodes."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x1 = ir.Var("x", ir.ScalarType(dtype), span)
@@ -306,49 +306,49 @@ class TestReferenceEquality:
         x2 = ir.Var("x", ir.ScalarType(dtype), span)
         y2 = ir.Var("y", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.YieldStmt([x1, y1], span)
-        yield_stmt2 = ir.YieldStmt([x2, y2], span)
+        body1 = ir.ControlFlowBody([], [x1, y1], span, span)
+        body2 = ir.ControlFlowBody([], [x2, y2], span, span)
 
         # Different variable pointers, so not equal without auto_mapping
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=False)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=False)
         # With auto_mapping, they should be equal
-        ir.assert_structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
+        ir.assert_structural_equal(body1, body2, enable_auto_mapping=True)
 
-    def test_yield_stmt_different_vars_not_equal(self):
-        """Test YieldStmt nodes with different vars are not equal."""
+    def test_control_flow_body_different_vars_not_equal(self):
+        """Test ControlFlowBody nodes with different vars are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
         y = ir.Var("y", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.YieldStmt([x, y], span)
-        yield_stmt2 = ir.YieldStmt([x, z], span)
+        body1 = ir.ControlFlowBody([], [x, y], span, span)
+        body2 = ir.ControlFlowBody([], [x, z], span, span)
 
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2)
+        assert not ir.structural_equal(body1, body2)
 
-    def test_yield_stmt_empty_vs_non_empty_not_equal(self):
-        """Test YieldStmt nodes with empty and non-empty value lists are not equal."""
+    def test_control_flow_body_empty_vs_non_empty_not_equal(self):
+        """Test ControlFlowBody nodes with empty and non-empty value lists are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.YieldStmt([], span)
-        yield_stmt2 = ir.YieldStmt([x], span)
+        body1 = ir.ControlFlowBody([], [], span, span)
+        body2 = ir.ControlFlowBody([], [x], span, span)
 
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2)
+        assert not ir.structural_equal(body1, body2)
 
-    def test_yield_stmt_different_from_base_stmt_not_equal(self):
-        """Test YieldStmt and different Stmt type are not equal."""
+    def test_control_flow_body_different_from_base_stmt_not_equal(self):
+        """Test ControlFlowBody and different Stmt type are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
         y = ir.Var("y", ir.ScalarType(dtype), span)
 
-        yield_stmt = ir.YieldStmt([x], span)
+        body = ir.ControlFlowBody([], [x], span, span)
         other_stmt = ir.AssignStmt(x, y, span)
 
-        assert not ir.structural_equal(yield_stmt, other_stmt)
+        assert not ir.structural_equal(body, other_stmt)
 
 
 class TestHashEqualityConsistency:
@@ -865,42 +865,42 @@ class TestAutoMapping:
         hash_without_auto2 = ir.structural_hash(assign2, enable_auto_mapping=False)
         assert hash_without_auto1 != hash_without_auto2
 
-    def test_auto_mapping_with_yield_stmt(self):
-        """Test auto mapping with YieldStmt."""
+    def test_auto_mapping_with_control_flow_body(self):
+        """Test auto mapping with ControlFlowBody."""
         # Build: yield x, y
         x1 = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         y1 = ir.Var("y", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt1 = ir.YieldStmt([x1, y1], ir.Span.unknown())
+        body1 = ir.ControlFlowBody([], [x1, y1], ir.Span.unknown(), ir.Span.unknown())
 
         # Build: yield a, b
         a = ir.Var("a", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         b = ir.Var("b", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt2 = ir.YieldStmt([a, b], ir.Span.unknown())
+        body2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
 
-        ir.assert_structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=False)
+        ir.assert_structural_equal(body1, body2, enable_auto_mapping=True)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=False)
 
-        hash_with_auto1 = ir.structural_hash(yield_stmt1, enable_auto_mapping=True)
-        hash_with_auto2 = ir.structural_hash(yield_stmt2, enable_auto_mapping=True)
+        hash_with_auto1 = ir.structural_hash(body1, enable_auto_mapping=True)
+        hash_with_auto2 = ir.structural_hash(body2, enable_auto_mapping=True)
         assert hash_with_auto1 == hash_with_auto2
 
-        hash_without_auto1 = ir.structural_hash(yield_stmt1, enable_auto_mapping=False)
-        hash_without_auto2 = ir.structural_hash(yield_stmt2, enable_auto_mapping=False)
+        hash_without_auto1 = ir.structural_hash(body1, enable_auto_mapping=False)
+        hash_without_auto2 = ir.structural_hash(body2, enable_auto_mapping=False)
         assert hash_without_auto1 != hash_without_auto2
 
-    def test_auto_mapping_yield_stmt_different_length(self):
-        """Test auto mapping with YieldStmt where list lengths differ."""
+    def test_auto_mapping_control_flow_body_different_length(self):
+        """Test auto mapping with ControlFlowBody where list lengths differ."""
         # Build: yield x
         x1 = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt1 = ir.YieldStmt([x1], ir.Span.unknown())
+        body1 = ir.ControlFlowBody([], [x1], ir.Span.unknown(), ir.Span.unknown())
 
         # Build: yield a, b
         a = ir.Var("a", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         b = ir.Var("b", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt2 = ir.YieldStmt([a, b], ir.Span.unknown())
+        body2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
 
         # Different lengths should not be equal
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=True)
 
 
 class TestAssertStructuralEqual:
@@ -919,7 +919,7 @@ class TestAssertStructuralEqual:
         c1 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         c2 = ir.ConstInt(2, DataType.INT64, ir.Span.unknown())
 
-        with pytest.raises(ValueError, match=r"value mismatch.*1 != 2"):
+        with pytest.raises(ValueError, match=r"value.*1, 0 fields.*2, 0 fields"):
             ir.assert_structural_equal(c1, c2)
 
     def test_assert_type_mismatch(self):
@@ -928,7 +928,7 @@ class TestAssertStructuralEqual:
         c = ir.ConstInt(1, DataType.INT64, span)
         v = ir.Var("x", ir.ScalarType(DataType.INT64), span)
 
-        with pytest.raises(ValueError, match="Node type mismatch.*ConstInt != Var"):
+        with pytest.raises(ValueError, match="root: ConstInt.*Var"):
             ir.assert_structural_equal(c, v)
 
     def test_assert_binary_expr_mismatch(self):
@@ -940,7 +940,7 @@ class TestAssertStructuralEqual:
         add_expr = ir.Add(x, y, DataType.INT64, span)
         sub_expr = ir.Sub(x, y, DataType.INT64, span)
 
-        with pytest.raises(ValueError, match="Node type mismatch.*Add != Sub"):
+        with pytest.raises(ValueError, match="root: Add.*Sub"):
             ir.assert_structural_equal(add_expr, sub_expr)
 
     def test_assert_nested_mismatch_with_path(self):
@@ -955,7 +955,7 @@ class TestAssertStructuralEqual:
         # x + 2
         expr2 = ir.Add(x, c2, DataType.INT64, span)
 
-        with pytest.raises(ValueError, match=r"value mismatch.*1 != 2") as exc_info:
+        with pytest.raises(ValueError, match=r"value.*1, 0 fields.*2, 0 fields") as exc_info:
             ir.assert_structural_equal(expr1, expr2, enable_auto_mapping=True)
 
         # Error path (first line) uses field names, not C++ type names
@@ -977,7 +977,7 @@ class TestAssertStructuralEqual:
         seq1 = ir.SeqStmts([stmt1], span)
         seq2 = ir.SeqStmts([stmt1, stmt2], span)
 
-        with pytest.raises(ValueError, match="Vector size mismatch.*1 items != 2 items"):
+        with pytest.raises(ValueError, match="root.stmts.*1 fields.*2 fields"):
             ir.assert_structural_equal(seq1, seq2, enable_auto_mapping=True)
 
     def test_assert_variable_mapping_conflict(self):
@@ -993,7 +993,7 @@ class TestAssertStructuralEqual:
         # y + z (cannot map x to both y and z)
         expr2 = ir.Add(y, z, dtype, span)
 
-        with pytest.raises(ValueError, match="Variable mapping inconsistent"):
+        with pytest.raises(ValueError, match="binding:"):
             ir.assert_structural_equal(expr1, expr2, enable_auto_mapping=True)
 
     def test_assert_dtype_mismatch(self):
@@ -1002,7 +1002,7 @@ class TestAssertStructuralEqual:
         c1 = ir.ConstInt(1, DataType.INT64, span)
         c2 = ir.ConstInt(1, DataType.INT32, span)
 
-        with pytest.raises(ValueError, match="ScalarType dtype mismatch.*int64 != int32"):
+        with pytest.raises(ValueError, match="dtype.*20.*19"):
             ir.assert_structural_equal(c1, c2)
 
     def test_assert_null_vs_nonnull(self):
@@ -1013,11 +1013,19 @@ class TestAssertStructuralEqual:
         y = ir.Var("y", ir.ScalarType(dtype), span)
 
         # If with else branch
-        if_stmt1 = ir.IfStmt(x, ir.AssignStmt(x, y, span), ir.AssignStmt(y, x, span), [], span)
+        if_stmt1 = ir.IfStmt(
+            x,
+            ir.ControlFlowBody([ir.EvalStmt(y, span)], [], span),
+            ir.ControlFlowBody([ir.EvalStmt(x, span)], [], span),
+            [],
+            span,
+        )
         # If without else branch
-        if_stmt2 = ir.IfStmt(x, ir.AssignStmt(x, y, span), None, [], span)
+        if_stmt2 = ir.IfStmt(
+            x, ir.ControlFlowBody([ir.EvalStmt(y, span)], [], span), ir.ControlFlowBody(span), [], span
+        )
 
-        with pytest.raises(ValueError, match="Optional field presence mismatch"):
+        with pytest.raises(ValueError, match="else_body.*stmts"):
             ir.assert_structural_equal(if_stmt1, if_stmt2, enable_auto_mapping=True)
 
     def test_assert_function_mismatch(self):
@@ -1028,12 +1036,12 @@ class TestAssertStructuralEqual:
         y = ir.Var("y", ir.ScalarType(dtype), span)
 
         body1 = ir.AssignStmt(x, y, span)
-        body2 = ir.YieldStmt([y], span)
+        body2 = ir.ReturnStmt([y], span)
 
         func1 = ir.Function("test", [x], [ir.ScalarType(dtype)], body1, span)
         func2 = ir.Function("test", [x], [ir.ScalarType(dtype)], body2, span)
 
-        with pytest.raises(ValueError, match="Node type mismatch.*AssignStmt != YieldStmt"):
+        with pytest.raises(ValueError, match="root.body: AssignStmt.*ReturnStmt"):
             ir.assert_structural_equal(func1, func2, enable_auto_mapping=True)
 
     def test_assert_type_mismatch_in_var(self):
@@ -1042,7 +1050,7 @@ class TestAssertStructuralEqual:
         x1 = ir.Var("x", ir.ScalarType(DataType.INT64), span)
         x2 = ir.Var("x", ir.ScalarType(DataType.INT32), span)
 
-        with pytest.raises(ValueError, match="ScalarType dtype mismatch.*int64 != int32"):
+        with pytest.raises(ValueError, match="dtype.*20.*19"):
             ir.assert_structural_equal(x1, x2, enable_auto_mapping=True)
 
     def test_assert_tensor_shape_mismatch(self):
@@ -1056,7 +1064,7 @@ class TestAssertStructuralEqual:
         type1 = ir.TensorType([c4, c8], DataType.FP32)  # 2D tensor
         type2 = ir.TensorType([c4], DataType.FP32)  # 1D tensor
 
-        with pytest.raises(ValueError, match="TensorType shape rank mismatch.*2 != 1"):
+        with pytest.raises(ValueError, match="root.shape.*2 fields.*1 fields"):
             ir.assert_structural_equal(type1, type2)
 
     def test_assert_with_auto_mapping_enabled(self):
@@ -1077,7 +1085,7 @@ class TestAssertStructuralEqual:
         ir.assert_structural_equal(expr1, expr2, enable_auto_mapping=True)
 
         # Should raise without auto_mapping
-        with pytest.raises(ValueError, match="Variable pointer mismatch"):
+        with pytest.raises(ValueError, match="binding: free_identity"):
             ir.assert_structural_equal(expr1, expr2, enable_auto_mapping=False)
 
     def test_assert_complex_nested_structure(self):
@@ -1092,18 +1100,22 @@ class TestAssertStructuralEqual:
 
         # Build: if x: y = y + 1
         then_body1 = ir.AssignStmt(y, ir.Add(y, c1, dtype, span), span)
-        if_stmt1 = ir.IfStmt(x, then_body1, None, [], span)
+        if_stmt1 = ir.IfStmt(
+            x, ir.ControlFlowBody([then_body1], [], span), ir.ControlFlowBody(span), [], span
+        )
 
         # Build: if x: y = y + 2  (different constant)
         then_body2 = ir.AssignStmt(y, ir.Add(y, c2, dtype, span), span)
-        if_stmt2 = ir.IfStmt(x, then_body2, None, [], span)
+        if_stmt2 = ir.IfStmt(
+            x, ir.ControlFlowBody([then_body2], [], span), ir.ControlFlowBody(span), [], span
+        )
 
-        with pytest.raises(ValueError, match=r"value mismatch.*1 != 2") as exc_info:
+        with pytest.raises(ValueError, match=r"value.*1, 0 fields.*2, 0 fields") as exc_info:
             ir.assert_structural_equal(if_stmt1, if_stmt2, enable_auto_mapping=True)
 
         # Verify error message contains path information
         error_msg = str(exc_info.value)
-        assert "Structural equality assertion failed" in error_msg
+        assert "Structural mismatch at root.then_body.stmts.stmts.[0].value.right.value" in error_msg
 
     def test_assert_equal_types(self):
         """Test assert_structural_equal with Type objects."""
@@ -1118,7 +1130,7 @@ class TestAssertStructuralEqual:
         dtype1 = ir.ScalarType(DataType.INT64)
         dtype2 = ir.ScalarType(DataType.FP32)
 
-        with pytest.raises(ValueError, match="ScalarType dtype mismatch.*int64 != fp32"):
+        with pytest.raises(ValueError, match="dtype.*20.*52"):
             ir.assert_structural_equal(dtype1, dtype2)
 
     def test_assert_tuple_type_size_mismatch(self):
@@ -1129,7 +1141,7 @@ class TestAssertStructuralEqual:
         tuple1 = ir.TupleType([t1, t2])
         tuple2 = ir.TupleType([t1])
 
-        with pytest.raises(ValueError, match="TupleType size mismatch.*2 != 1"):
+        with pytest.raises(ValueError, match="root.types.*2 fields.*1 fields"):
             ir.assert_structural_equal(tuple1, tuple2)
 
 
@@ -1196,8 +1208,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[1]" in path  # transparent folding: body[1] not body.stmts[1]
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.body.stmts.[1]" in path
         assert "Function" not in path
         assert "SeqStmts" not in path
         assert "AssignStmt" not in path
@@ -1224,7 +1236,7 @@ class TestAssertStructuralEqualPath:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            for_body1,
+            ir.ControlFlowBody(for_body1, [], span),
             [],
             span,
         )
@@ -1243,7 +1255,7 @@ class TestAssertStructuralEqualPath:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            for_body2,
+            ir.ControlFlowBody(for_body2, [], span),
             [],
             span,
         )
@@ -1251,8 +1263,10 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[0].body[1]" in path  # nested transparent folding
+        assert "Structural mismatch at root" in path
+        assert (
+            "root.functions.main.value.body.stmts.[0].body.stmts.stmts.[1]" in path
+        )  # nested transparent folding
         assert "Function" not in path
         assert "SeqStmts" not in path
         assert "ForStmt" not in path
@@ -1269,21 +1283,31 @@ class TestAssertStructuralEqualPath:
         cond = ir.Gt(i, ir.ConstInt(5, dtype, span), dtype, span)
         cond2 = ir.Gt(i2, ir.ConstInt(5, dtype, span), dtype, span)
 
-        if_stmt1 = ir.IfStmt(cond, ir.AssignStmt(x, ir.ConstInt(1, dtype, span), span), None, [], span)
+        if_stmt1 = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([ir.AssignStmt(x, ir.ConstInt(1, dtype, span), span)], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
         for_stmt1 = ir.ForStmt(
             i,
             ir.ConstInt(0, dtype, span),
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            if_stmt1,
+            ir.ControlFlowBody([if_stmt1], [], span),
             [],
             span,
         )
         prog1 = ir.Program([ir.Function("main", [], [], ir.SeqStmts([for_stmt1], span), span)], "test", span)
 
         if_stmt2 = ir.IfStmt(
-            cond2, ir.AssignStmt(x2, ir.ConstInt(2, dtype, span), span), None, [], span
+            cond2,
+            ir.ControlFlowBody([ir.AssignStmt(x2, ir.ConstInt(2, dtype, span), span)], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
         )  # differs
         for_stmt2 = ir.ForStmt(
             i2,
@@ -1291,7 +1315,7 @@ class TestAssertStructuralEqualPath:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            if_stmt2,
+            ir.ControlFlowBody([if_stmt2], [], span),
             [],
             span,
         )
@@ -1299,8 +1323,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[0].body.then_body" in path
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.body.stmts.[0].body.stmts.stmts.[0].then_body" in path
         assert "Function" not in path
         assert "SeqStmts" not in path
         assert "ForStmt" not in path
@@ -1342,8 +1366,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[0].var" in path  # mismatch in var_ field
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.body.stmts.[0].var" in path  # mismatch in var_ field
         assert "SeqStmts" not in path
         assert "AssignStmt" not in path
 
@@ -1365,8 +1389,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].params[0]" in path  # mismatch in first param
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.params.[0]" in path  # mismatch in first param
         assert "SeqStmts" not in path
         assert "Function" not in path
 
@@ -1380,8 +1404,8 @@ class TestAssertStructuralEqualPath:
 
         if_stmt1 = ir.IfStmt(
             cond,
-            ir.AssignStmt(x, ir.ConstInt(1, dtype, span), span),
-            ir.AssignStmt(x, ir.ConstInt(10, dtype, span), span),
+            ir.ControlFlowBody([ir.AssignStmt(x, ir.ConstInt(1, dtype, span), span)], [], span),
+            ir.ControlFlowBody([ir.AssignStmt(x, ir.ConstInt(10, dtype, span), span)], [], span),
             [],
             span,
         )
@@ -1389,8 +1413,8 @@ class TestAssertStructuralEqualPath:
 
         if_stmt2 = ir.IfStmt(
             cond,
-            ir.AssignStmt(x2, ir.ConstInt(1, dtype, span), span),
-            ir.AssignStmt(x2, ir.ConstInt(99, dtype, span), span),
+            ir.ControlFlowBody([ir.AssignStmt(x2, ir.ConstInt(1, dtype, span), span)], [], span),
+            ir.ControlFlowBody([ir.AssignStmt(x2, ir.ConstInt(99, dtype, span), span)], [], span),
             [],
             span,
         )  # else differs
@@ -1398,8 +1422,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[0].else_body" in path
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.body.stmts.[0].else_body" in path
         assert "SeqStmts" not in path
         assert "IfStmt" not in path
 
@@ -1417,7 +1441,7 @@ class TestAssertStructuralEqualPath:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body,
+            ir.ControlFlowBody([body], [], span),
             [],
             span,
         )
@@ -1429,7 +1453,7 @@ class TestAssertStructuralEqualPath:
             ir.ConstInt(20, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body,
+            ir.ControlFlowBody([body], [], span),
             [],
             span,
         )  # stop=20 differs
@@ -1437,8 +1461,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['main'].body[0].stop" in path
+        assert "Structural mismatch at root" in path
+        assert "root.functions.main.value.body.stmts.[0].stop" in path
         assert "SeqStmts" not in path
         assert "ForStmt" not in path
 
@@ -1466,8 +1490,8 @@ class TestAssertStructuralEqualPath:
 
         path = _get_mismatch_path(prog1, prog2)
 
-        assert "at:" in path
-        assert "['other'].body[0]" in path  # second function's mismatch
+        assert "Structural mismatch at root" in path
+        assert "root.functions.other.value.body.stmts.[0]" in path  # second function's mismatch
         assert "SeqStmts" not in path
         assert "Function" not in path
 
@@ -1587,7 +1611,7 @@ class TestSubNodeComparison:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body_stmt,
+            ir.ControlFlowBody([body_stmt], [], span),
             [],
             span,
         )
@@ -1597,7 +1621,7 @@ class TestSubNodeComparison:
             ir.ConstInt(20, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body_stmt,
+            ir.ControlFlowBody([body_stmt], [], span),
             [],
             span,
         )  # stop differs
@@ -1613,9 +1637,9 @@ class TestSubNodeComparison:
 
         path = _get_mismatch_path(for0, for1)
 
-        assert "at:" in path
+        assert "Structural mismatch at root" in path
         assert "stop" in path  # relative to ForStmt (no leading dot at root)
-        assert "['main']" not in path  # no program-level prefix
+        assert "root.functions.main.value" not in path  # no program-level prefix
 
     def test_compare_functions_from_same_program(self):
         """Compare two Function nodes - path is relative to Function: 'body[0]'"""
@@ -1634,10 +1658,10 @@ class TestSubNodeComparison:
 
         path = _get_mismatch_path(prog["main"], prog["helper"])
 
-        assert "at:" in path
-        assert "body[0]" in path  # Function.body field + transparent SeqStmts (no leading dot at root)
-        assert "['main']" not in path
-        assert "['helper']" not in path
+        assert "Structural mismatch at root" in path
+        assert "body.stmts.[0]" in path  # Function.body field + transparent SeqStmts (no leading dot at root)
+        assert "root.functions.main.value" not in path
+        assert "root.functions.helper.value" not in path
 
     def test_compare_seqstmts_from_two_functions(self):
         """Compare SeqStmts bodies - SeqStmts transparent → path: '[0]'"""
@@ -1658,9 +1682,9 @@ class TestSubNodeComparison:
         assert main is not None and helper is not None
         path = _get_mismatch_path(main.body, helper.body)
 
-        assert "at:" in path
+        assert "Structural mismatch at root" in path
         assert "[0]" in path  # SeqStmts transparent: index with no field prefix
-        assert "['main']" not in path
+        assert "root.functions.main.value" not in path
         assert "body" not in path  # SeqStmts field name suppressed
 
 
@@ -1764,6 +1788,85 @@ class TestWindowBufferIdentity:
         assert not ir.structural_equal(scope(False), scope(True), enable_auto_mapping=True)
         # ... and binding the same slot still matches.
         assert ir.structural_equal(scope(False), scope(False), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("shared_subtree", [False, True])
+def test_shared_nodes_do_not_bypass_variable_bijection(shared_subtree):
+    span = ir.Span.unknown()
+    scalar = ir.ScalarType(DataType.INT64)
+    x = ir.Var("x", scalar, span)
+    y = ir.Var("y", scalar, span)
+    lhs = ir.Add(x, x, DataType.INT64, span)
+    rhs = ir.Add(x, y, DataType.INT64, span)
+    if shared_subtree:
+        lhs, rhs = (
+            ir.Add(lhs, lhs, DataType.INT64, span),
+            ir.Add(ir.Add(y, y, DataType.INT64, span), lhs, DataType.INT64, span),
+        )
+    assert not ir.structural_equal(lhs, rhs, True)
+    assert not ir.structural_equal(rhs, lhs, True)
+    with pytest.raises(ValueError, match="binding:"):
+        ir.assert_structural_equal(lhs, rhs, True)
+
+
+def test_shared_use_must_respect_parameter_mapping():
+    span = ir.Span.unknown()
+    scalar = ir.ScalarType(DataType.INT64)
+    x = ir.Var("x", scalar, span)
+    y = ir.Var("y", scalar, span)
+    lhs = ir.Function("f", [x], [scalar], ir.ReturnStmt([x], span), span)
+    rhs = ir.Function("g", [y], [scalar], ir.ReturnStmt([x], span), span)
+    assert not ir.structural_equal(lhs, rhs)
+    assert not ir.structural_equal(rhs, lhs)
+
+
+@pytest.mark.parametrize("bind_right", [False, True])
+def test_cached_free_variable_equality_is_invalidated_on_either_binding_side(bind_right):
+    span = ir.Span.unknown()
+    x = ir.Var("x", ir.ScalarType(DataType.INT64), span)
+    y = ir.Var("y", x.type, span)
+    one = ir.ConstInt(1, DataType.INT64, span)
+    shared = ir.Add(x, x, DataType.INT64, span)
+    shared = ir.Add(shared, shared, DataType.INT64, span)
+
+    def sequence(bound):
+        return ir.SeqStmts(
+            [ir.EvalStmt(shared, span), ir.AssignStmt(bound, one, span), ir.EvalStmt(shared, span)],
+            span,
+        )
+
+    lhs, rhs = (sequence(y), sequence(x)) if bind_right else (sequence(x), sequence(y))
+    assert not ir.structural_equal(lhs, rhs)
+    with pytest.raises(ValueError, match="binding:"):
+        ir.assert_structural_equal(lhs, rhs)
+
+
+@pytest.mark.parametrize("free_variable", [False, True])
+def test_default_equality_reuses_shared_dags_across_unrelated_bindings(free_variable):
+    span = ir.Span.unknown()
+    leaf = (
+        ir.Var("capture", ir.ScalarType(DataType.INT64), span)
+        if free_variable
+        else ir.ConstInt(1, DataType.INT64, span)
+    )
+
+    def sequence(prefix):
+        shared = leaf
+        for _ in range(64):
+            shared = ir.Add(shared, shared, DataType.INT64, span)
+        stmts = []
+        for i in range(256):
+            fresh = ir.Var(f"{prefix}{i}", ir.ScalarType(DataType.INT64), span)
+            stmts += [
+                ir.AssignStmt(fresh, ir.ConstInt(1, DataType.INT64, span), span),
+                ir.EvalStmt(shared, span),
+            ]
+        return ir.SeqStmts(stmts, span)
+
+    lhs, rhs = sequence("a"), sequence("b")
+    assert ir.structural_equal(lhs, rhs)
+    ir.assert_structural_equal(lhs, rhs)
+    assert ir.structural_hash(lhs) == ir.structural_hash(rhs)
 
 
 if __name__ == "__main__":

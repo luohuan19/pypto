@@ -30,7 +30,7 @@ namespace pipeline_loop {
 /// replication), ``SkewCrossCorePipeline`` (cross-core prologue/steady/epilogue
 /// skew), and ``UnrollLoops`` (the throwing const-int accessor only).
 ///
-/// These are pure IR-construction helpers with no pass state. They were
+/// The cloning helpers are pure IR-construction helpers with no pass state. They were
 /// maintained as byte-identical private copies in each pass, which is how the
 /// #2002 cube-accumulator fix came to exist in one copy and not the other. The
 /// membership *taggers* are deliberately NOT here — see the note at the bottom
@@ -50,6 +50,10 @@ namespace pipeline_loop {
 /// @throws pypto::ValueError if @p expr is not a compile-time integer constant.
 int64_t GetConstIntValue(const ExprPtr& expr, const char* pass, const std::string& what);
 
+/// Reject explicit flags inside software-pipelined loops even when optional IR
+/// verification is disabled. Pipeline lowering passes call this before rewriting.
+void CheckExplicitFlagsOutsidePipeline(const StmtPtr& body);
+
 /// An ``INDEX``-typed ``ConstInt``.
 ExprPtr MakeConstIndex(int64_t value, const Span& span);
 
@@ -67,12 +71,8 @@ IterArgPtr MakeFreshIterArg(const IterArgPtr& original, const ExprPtr& init_valu
 /// Fresh Var mirroring `original` with a suffixed name (for intermediate return_vars).
 VarPtr MakeFreshVar(const VarPtr& original, const std::string& suffix);
 
-/// Split a body into (stmts_before_yield, yield_values). If the body ends with a
-/// terminal `YieldStmt` (either standalone or as the final stmt of a top-level
-/// `SeqStmts`), strip it and return its values. Otherwise return the body unchanged
-/// and an empty value list. Always pass through — callers that have no iter_args
-/// simply see an empty yield vector and treat `stmts` as the whole body.
-std::pair<StmtPtr, std::vector<ExprPtr>> SplitBodyYield(const StmtPtr& body);
+/// Return the statement sequence and yield operands of a pipeline body.
+std::pair<StmtPtr, std::vector<ExprPtr>> SplitBodyYield(const ControlFlowBodyPtr& body);
 
 /// Widen a vector of return_vars to expressions.
 std::vector<ExprPtr> ReturnVarsAsExprs(const std::vector<VarPtr>& vars);

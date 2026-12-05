@@ -20,9 +20,9 @@ import pypto.language as pl
 import pytest
 from pypto import ir
 from pypto.language.parser import source_lookup
-from pypto.language.parser.diagnostics import ParserTypeError
-from pypto.language.parser.diagnostics.exceptions import (
+from pypto.language.parser.diagnostics import (
     ParserSyntaxError,
+    ParserTypeError,
     UndefinedVariableError,
     UnsupportedFeatureError,
 )
@@ -380,7 +380,7 @@ class TestTensorReadParsing:
 
         # The read's index is the enclosing loop variable, not a copy or a constant
         for_stmt = next(s for s in _top_level_stmts(read_in_loop.body) if isinstance(s, ir.ForStmt))
-        read_stmt = next(s for s in _top_level_stmts(for_stmt.body) if isinstance(s, ir.AssignStmt))
+        read_stmt = next(s for s in _top_level_stmts(for_stmt.body.stmts) if isinstance(s, ir.AssignStmt))
         read_call = _call_of(read_stmt)
         assert read_call.op.name == ir.get_op("tensor.read").name
         indices = read_call.args[1]
@@ -922,7 +922,7 @@ class TestFunctionDecoratorSourceUnavailable:
         """Test that @pl.function gives a clear ParserSyntaxError when no source is available."""
         code = textwrap.dedent("""\
             import pypto.language as pl
-            from pypto.language.parser.diagnostics.exceptions import ParserSyntaxError
+            from pypto.language.parser.diagnostics import ParserSyntaxError
 
             try:
                 @pl.function
@@ -997,7 +997,7 @@ class TestProgramDecoratorSourceUnavailable:
         """Test that @pl.program gives a clear ParserSyntaxError when no source is available."""
         code = textwrap.dedent("""\
             import pypto.language as pl
-            from pypto.language.parser.diagnostics.exceptions import ParserSyntaxError
+            from pypto.language.parser.diagnostics import ParserSyntaxError
 
             try:
                 @pl.program

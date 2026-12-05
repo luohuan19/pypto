@@ -31,7 +31,7 @@ def test_void_call_can_execute_without_binding_a_value(void_call: ir.Call, span:
     assert not isinstance(stmt.expr.type, ir.UnknownType)
     func = ir.Function("execute", [], [], stmt, span)
     assert list(func.return_types) == []
-    assert list(ir.YieldStmt([], span).value) == []
+    assert list(ir.ControlFlowBody([], [], span, span).yield_values) == []
     assert list(ir.ReturnStmt([], span).value) == []
 
 
@@ -58,7 +58,9 @@ def test_void_cannot_be_assigned_even_to_unknown_type(void_call: ir.Call, span: 
         ir.AssignStmt(var, void_call, span)
 
 
-@pytest.mark.parametrize("statement", [ir.YieldStmt, ir.ReturnStmt])
+@pytest.mark.parametrize(
+    "statement", [lambda values, span: ir.ControlFlowBody([], values, span), ir.ReturnStmt]
+)
 def test_void_cannot_be_transferred_by_control_flow(statement, void_call: ir.Call, span: ir.Span):
     with pytest.raises(ValueError, match="VoidType"):
         statement([ir.ConstInt(1, DataType.INT64, span), void_call], span)
@@ -197,9 +199,9 @@ def test_void_cannot_be_wrapped_in_scalar_expressions(void_call: ir.Call, span: 
 
 
 def test_void_cannot_control_a_branch_or_loop(void_call: ir.Call, span: ir.Span):
-    body = ir.YieldStmt([], span)
+    body = ir.ControlFlowBody([], [], span, span)
     with pytest.raises(ValueError, match="IfStmt condition.*VoidType"):
-        ir.IfStmt(void_call, body, None, [], span)
+        ir.IfStmt(void_call, body, ir.ControlFlowBody(span), [], span)
     with pytest.raises(ValueError, match="WhileStmt condition.*VoidType"):
         ir.WhileStmt(void_call, [], body, [], span)
 
@@ -214,7 +216,9 @@ def test_void_cannot_be_a_for_loop_bound(position: int, void_call: ir.Call, span
     ]
     bounds[position] = void_call
     with pytest.raises(ValueError, match="ForStmt.*VoidType"):
-        ir.ForStmt(loop_var, bounds[0], bounds[1], bounds[2], [], ir.YieldStmt([], span), [], span)
+        ir.ForStmt(
+            loop_var, bounds[0], bounds[1], bounds[2], [], ir.ControlFlowBody([], [], span, span), [], span
+        )
 
 
 @pytest.mark.parametrize("field", ["argument", "dependency", "result"])
@@ -233,13 +237,14 @@ def _submit_with_metadata(field: str, metadata: dict[str, object], span: ir.Span
 
 
 @pytest.mark.parametrize("field", ["attrs", "kwargs"])
-@pytest.mark.parametrize("key", ["device", "core_num", "custom_expr"])
+@pytest.mark.parametrize("key", ["worker", "device", "core_num", "custom_expr"])
 @pytest.mark.parametrize("explicit_span", [False, True])
 def test_submit_metadata_rejects_void_at_construction(field, key, explicit_span, void_call):
     """Reject void metadata at Submit construction, before conversion to a Call view."""
     span = ir.Span("submit_test.py", 2, 1) if explicit_span else ir.Span.unknown()
     context = "Submit attribute" if field == "attrs" else "Submit keyword argument"
-    with pytest.raises(ValueError, match=f"{context} '{key}'.*VoidType") as error:
+    canonical_key = "worker" if field == "attrs" and key == "device" else key
+    with pytest.raises(ValueError, match=f"{context} '{canonical_key}'.*VoidType") as error:
         _submit_with_metadata(field, {key: void_call}, span)
     assert ("submit_test.py" if explicit_span else "void_test.py") in str(error.value)
 
@@ -264,7 +269,7 @@ def test_unknown_values_keep_their_existing_construction_contract(span: ir.Span)
     unknown = ir.Call(ir.Op("test.unresolved"), [], span)
     var = ir.Var("value", ir.UnknownType(), span)
     assert isinstance(ir.AssignStmt(var, unknown, span).value.type, ir.UnknownType)
-    assert len(ir.YieldStmt([unknown], span).value) == 1
+    assert len(ir.ControlFlowBody([], [unknown], span, span).yield_values) == 1
     assert len(ir.ReturnStmt([unknown], span).value) == 1
     assert isinstance(ir.Call(ir.Op("test.consumer"), [unknown], span).type, ir.UnknownType)
     assert isinstance(ir.MakeTuple([unknown], span).type, ir.TupleType)

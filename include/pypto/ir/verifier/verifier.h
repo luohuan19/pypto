@@ -19,6 +19,7 @@
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
 
 namespace pypto {
@@ -81,11 +82,19 @@ using PropertyVerifierPtr = std::shared_ptr<PropertyVerifier>;
  */
 PropertyVerifierPtr CreateSSAPropertyVerifier();
 
+/// Verify canonical SIMT helper and launch contracts.
+PropertyVerifierPtr CreateSimtValidPropertyVerifier();
+PropertyVerifierPtr CreateSimtOutputsMaterializedPropertyVerifier();
+PropertyVerifierPtr CreateSimtSpecializedPropertyVerifier();
+
 /**
  * @brief Factory function for creating type check property verifier
  * @return Shared pointer to TypeCheck PropertyVerifier
  */
 PropertyVerifierPtr CreateTypeCheckPropertyVerifier();
+
+/// Verify async handle provenance and tile GET completion on the domain-materialized program.
+PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier();
 
 /**
  * @brief Factory function for creating no nested call property verifier
@@ -102,13 +111,17 @@ PropertyVerifierPtr CreateAccToGmStoreValidPropertyVerifier();
 /**
  * @brief Factory for the Acc->Mat FIXPIPE-epilogue property verifier
  *
- * Checks that every ``tile.assemble`` carrying ``pre_quant`` / ``pre_relu`` is
- * an Acc-to-Mat writeback whose dtype pair the backend's fix-pipe supports. The
- * Acc->GM half of the same contract is ``AccToGmStoreValid``.
+ * Checks that scaled or activated extracts and assembles use an Acc-to-Mat
+ * writeback supported by the target. Per-column moves and extracts require
+ * Scaling memory on the target. The Acc->GM
+ * half of the same contract is ``AccToGmStoreValid``.
  *
  * @return Shared pointer to FixpipeEpilogueValid PropertyVerifier
  */
 PropertyVerifierPtr CreateFixpipeEpilogueValidPropertyVerifier();
+
+/// Return an error for a resolved FIXPIPE extract unsupported on this target, or an empty string.
+std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call);
 
 /**
  * @brief List the fix-pipe pre-quant destinations reachable from @p src_dtype
@@ -121,10 +134,12 @@ PropertyVerifierPtr CreateFixpipeEpilogueValidPropertyVerifier();
  * @param handler Backend whose table is consulted
  * @param src_dtype Accumulator element type
  * @param dest Which writeback is being described
+ * @param packed_control Whether the operand supplies a packed hardware control word
  * @return Slash-separated dtype names, or "none" when the source reaches nothing
  */
 std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest);
+                                           backend::BackendHandler::FixpipeDest dest,
+                                           bool packed_control = false);
 
 /**
  * @brief Factory for the Acc compact-mode property verifier
@@ -192,8 +207,8 @@ PropertyVerifierPtr CreateInParamWrittenWarningVerifier();
 /**
  * @brief Factory for the final accumulator/store phase-pairing verifier
  *
- * Checks the bidirectional unit-flag contract between ``tile.gemv``,
- * ``tile.gemv_acc`` and ``tile.gemv_bias`` calls carrying
+ * Checks the bidirectional unit-flag contract between supported matrix
+ * multiplication calls (including MX GEMM and GEMV) carrying
  * ``acc_phase=pl.AccPhase.Final`` and
  * ``tile.store(..., st_phase=pl.STPhase.Final)``. A final producer must be
  * consumed exactly once, using that exact SSA value (or a plain SSA alias), in
@@ -414,6 +429,8 @@ PropertyVerifierPtr CreateArrayNotEscapedPropertyVerifier();
  * @return Shared pointer to NoNestedInCore PropertyVerifier
  */
 PropertyVerifierPtr CreateNoNestedIncorePropertyVerifier();
+PropertyVerifierPtr CreateRegScopePropertyVerifier();
+PropertyVerifierPtr CreateHardwareLoopContractPropertyVerifier();
 
 /**
  * @brief Factory function for creating InOutUseValid property verifier
@@ -508,6 +525,9 @@ PropertyVerifierPtr CreateIterArgCarryClassifiedPropertyVerifier();
  * @return Shared pointer to RuntimeScopesMaterialized PropertyVerifier
  */
 PropertyVerifierPtr CreateRuntimeScopesMaterializedPropertyVerifier();
+
+PropertyVerifierPtr CreateClosedTypeSymbolsPropertyVerifier();
+PropertyVerifierPtr CreateRuntimeScopeLifetimeValidPropertyVerifier();
 
 /**
  * @brief Create a verifier for the GraphBoundaryLegalized property
@@ -615,7 +635,10 @@ PropertyVerifierPtr CreateTensorViewCanonicalPropertyVerifier(bool require_mater
  * (a) every scope's ``slots_`` is non-empty (an empty domain would emit
  * ``window_size=0`` and the runtime would reject it); (b) every slot is
  * non-null; (c) each ``WindowBuffer`` appears as a slot in at most one
- * scope program-wide. ``DistributedCodegen`` relies on this shared_ptr-identity
+ * scope program-wide; (d) every ``DistributedTensorType`` carrying a
+ * ``window_buffer_`` has a dense byte size no larger than that slot's logical size.
+ * Host operation support is checked by the corresponding codegen handlers.
+ * ``DistributedCodegen`` relies on this shared_ptr-identity
  * uniqueness to route each Submit's per-arg ``device_ctx`` handle to the
  * correct domain; a duplicate slot would misroute communication traffic at
  * runtime. The ``MaterializeCommDomainScopes`` pass enforces this invariant by

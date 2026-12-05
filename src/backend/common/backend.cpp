@@ -23,13 +23,15 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <typeindex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/910B/backend_910b.h"
+#include "pypto/backend/910/backend_910.h"
 #include "pypto/backend/950/backend_950.h"
 #include "pypto/backend/common/backend_registry.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/memory_allocator_policy.h"
 
 // clang-format off
@@ -37,36 +39,61 @@
 // clang-format on
 
 #include "pypto/backend/common/soc.h"
+#include "pypto/core/any_cast.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace backend {
 
+const std::vector<const Backend*>& GetBuiltInBackends() {
+  static const std::vector<const Backend*> backends{&Backend910::Instance(), &Backend950::Instance()};
+  return backends;
+}
+
 const Backend* GetBackendInstance(BackendType type) {
   switch (type) {
-    case BackendType::Ascend910B:
-      return &Backend910B::Instance();
+    case BackendType::Ascend910:
+      return &Backend910::Instance();
     case BackendType::Ascend950:
       return &Backend950::Instance();
     default:
-      CHECK(false) << "GetBackendInstance: unexpected BackendType (must be Ascend910B or Ascend950)";
+      CHECK(false) << "GetBackendInstance: unexpected BackendType (must be Ascend910 or Ascend950)";
       return nullptr;  // unreachable
   }
 }
 
 std::string BackendTypeToString(BackendType type) {
   switch (type) {
-    case BackendType::Ascend910B:
-      return "Ascend910B";
+    case BackendType::Ascend910:
+      return "Ascend910";
     case BackendType::Ascend950:
       return "Ascend950";
   }
   return "Unknown";
+}
+
+void Backend::RegisterExtensionRaw(std::type_index key, const void* ext, const char* type_name) {
+  CHECK(ext != nullptr) << "Cannot register a null backend extension: " << DemangleTypeName(type_name);
+  const bool inserted = extensions_.emplace(key, ext).second;
+  CHECK(inserted) << "Backend extension already registered: " << DemangleTypeName(type_name);
+}
+
+const void* Backend::GetExtensionRaw(std::type_index key) const {
+  const auto it = extensions_.find(key);
+  return it == extensions_.end() ? nullptr : it->second;
+}
+
+const void* Backend::RequireExtensionRaw(std::type_index key, const char* type_name) const {
+  const void* ext = GetExtensionRaw(key);
+  CHECK(ext != nullptr) << "Backend " << GetTypeName() << " (" << GetArchFamily() << ") requires extension "
+                        << DemangleTypeName(type_name);
+  return ext;
 }
 
 // Forward declaration of registry
@@ -421,11 +448,50 @@ BackendOpRegistryEntry Backend::RegisterOp(const std::string& op_name) {
 
 void Backend::FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                                      std::optional<BackendPipeInferFunc> infer_pipe_func,
-                                     std::optional<BackendTileLayoutSpec> tile_layout_spec) {
+                                     std::optional<BackendTileLayoutSpec> tile_layout_spec,
+                                     std::optional<BackendOpValidateFunc> validate_func,
+                                     std::optional<BackendScratchPlanFunc> scratch_plan_func,
+                                     std::optional<BackendOpSupportFunc> check_support_func,
+                                     std::optional<BackendOpAliasRuleFunc> alias_rule_func) {
   CHECK(backend_op_registry_.find(op_name) == backend_op_registry_.end())
       << "Operator '" << op_name << "' is already registered in this backend";
   backend_op_registry_[op_name] =
-      BackendOpInfo{std::move(func), std::move(infer_pipe_func), std::move(tile_layout_spec)};
+      BackendOpInfo{std::move(func),           std::move(infer_pipe_func),   std::move(tile_layout_spec),
+                    std::move(validate_func),  std::move(scratch_plan_func), std::move(check_support_func),
+                    std::move(alias_rule_func)};
+}
+
+OpSupportResult Backend::CheckOpSupport(const std::string& op_name) const {
+  if (!GetOpInfo(op_name)) {
+    return {OpSupportStatus::Unsupported, op_name + " is not supported on backend '" + GetTypeName() + "'"};
+  }
+  return {OpSupportStatus::Supported, ""};
+}
+
+OpSupportResult Backend::CheckOpSupport(const ir::CallPtr& call) const {
+  if (!call || !call->op_) return {OpSupportStatus::Unknown, "call has no operator"};
+  const auto* info = GetOpInfo(call->op_->name_);
+  if (!info) {
+    return {OpSupportStatus::Unsupported,
+            call->op_->name_ + " is not supported on backend '" + GetTypeName() + "'"};
+  }
+  if (info->check_support_func) return (*info->check_support_func)(call);
+  return {OpSupportStatus::Supported, ""};
+}
+
+std::optional<OpAliasRule> Backend::GetOpAliasRule(const ir::CallPtr& call) const {
+  if (!call || !call->op_) return std::nullopt;
+  const auto* info = GetOpInfo(call->op_->name_);
+  if (info && info->alias_rule_func) return (*info->alias_rule_func)(call);
+  return std::nullopt;
+}
+
+std::optional<OpScratchPlan> Backend::PlanOpScratch(const std::string& op_name,
+                                                    const OpScratchRequest& request) const {
+  const auto* info = GetOpInfo(op_name);
+  CHECK(info != nullptr) << "Operator '" << op_name << "' is not registered in this backend";
+  if (!info->scratch_plan_func) return std::nullopt;
+  return (*info->scratch_plan_func)(request);
 }
 
 const Backend::BackendOpInfo* Backend::GetOpInfo(const std::string& op_name) const {
@@ -483,7 +549,7 @@ std::optional<ir::MemorySpace> UniquePipeMemorySpace(std::vector<ir::MemorySpace
 bool IsL0Memory(ir::MemorySpace space) {
   return space == ir::MemorySpace::Left || space == ir::MemorySpace::Right || space == ir::MemorySpace::Acc ||
          space == ir::MemorySpace::Bias || space == ir::MemorySpace::LeftScale ||
-         space == ir::MemorySpace::RightScale;
+         space == ir::MemorySpace::RightScale || space == ir::MemorySpace::Scaling;
 }
 
 bool HasDirectMemoryRoute(const Backend& backend, ir::MemorySpace source, ir::MemorySpace destination) {
@@ -511,6 +577,7 @@ std::optional<ir::PipeType> InferTransferPipe(const Backend& backend, ir::Memory
        destination == ir::MemorySpace::Vec)) {
     return Pipe::FIX;
   }
+  if (source == ir::MemorySpace::Mat && destination == ir::MemorySpace::Scaling) return Pipe::FIX;
   if (source == ir::MemorySpace::Mat && IsL0Memory(destination)) return Pipe::MTE1;
   // A5's memory graph contains Vec->Mat; A2/A3's does not. PTOAS lowers
   // the A5 V2C insertion route on MTE3.
@@ -524,6 +591,23 @@ std::optional<ir::PipeType> InferCommonPtoPipe(const Backend& backend, const ir:
   std::vector<ir::MemorySpace> result_spaces;
   CollectPipeMemorySpaces(call->GetType(), &result_spaces);
   const std::optional<ir::MemorySpace> result_space = UniquePipeMemorySpace(std::move(result_spaces));
+
+  if (const auto scale = ir::GetFixpipeScaleOperand(call)) {
+    // Scaling supplies control words; only the accumulator is transferred.
+    const bool peer = ir::IsOp(call, "tile.tpush_to_aiv_direct");
+    const auto destination =
+        peer ? ir::MemorySpace::Vec
+             : (ir::IsOp(call, "tile.store") ? ir::MemorySpace::DDR : ir::MemorySpace::Mat);
+    const auto actual_destination = peer ? GetTypeMemorySpace(call->args_[1]->GetType()) : result_space;
+    const size_t acc_index = ir::IsOp(call, "tile.assemble") ? 1 : 0;
+    if (actual_destination != destination ||
+        GetTypeMemorySpace(call->args_[acc_index]->GetType()) != ir::MemorySpace::Acc ||
+        GetTypeMemorySpace(scale->GetType()) != ir::MemorySpace::Scaling ||
+        !HasDirectMemoryRoute(backend, ir::MemorySpace::Mat, ir::MemorySpace::Scaling)) {
+      return std::nullopt;
+    }
+    return InferTransferPipe(backend, ir::MemorySpace::Acc, destination);
+  }
 
   std::vector<ir::MemorySpace> input_spaces;
   for (const ir::ExprPtr& argument : call->args_) {
@@ -633,6 +717,31 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::f_infer_pipe(BackendPipeInferFun
   return *this;
 }
 
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_validate(BackendOpValidateFunc func) {
+  CHECK(!validate_func_ && func) << "Expected one nonempty validator for op '" << op_name_ << "'";
+  validate_func_ = std::move(func);
+  return *this;
+}
+
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_check_support(BackendOpSupportFunc func) {
+  CHECK(!check_support_func_ && func)
+      << "Expected one nonempty check support callback for op '" << op_name_ << "'";
+  check_support_func_ = std::move(func);
+  return *this;
+}
+
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_alias_rule(BackendOpAliasRuleFunc func) {
+  CHECK(!alias_rule_func_ && func) << "Expected one nonempty alias rule callback for op '" << op_name_ << "'";
+  alias_rule_func_ = std::move(func);
+  return *this;
+}
+
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_plan_scratch(BackendScratchPlanFunc func) {
+  CHECK(!scratch_plan_func_ && func) << "Expected one nonempty scratch planner for op '" << op_name_ << "'";
+  scratch_plan_func_ = std::move(func);
+  return *this;
+}
+
 BackendOpRegistryEntry& BackendOpRegistryEntry::set_input_layout(size_t input_index, ir::TileLayout layout) {
   if (!tile_layout_spec_.has_value()) {
     tile_layout_spec_.emplace();
@@ -655,7 +764,9 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::set_output_layout(ir::TileLayout
 BackendOpRegistryEntry::~BackendOpRegistryEntry() {
   if (backend_ && codegen_func_.has_value()) {
     backend_->FinalizeOpRegistration(op_name_, std::move(*codegen_func_), std::move(infer_pipe_func_),
-                                     std::move(tile_layout_spec_));
+                                     std::move(tile_layout_spec_), std::move(validate_func_),
+                                     std::move(scratch_plan_func_), std::move(check_support_func_),
+                                     std::move(alias_rule_func_));
   }
 }
 

@@ -17,11 +17,10 @@ lower → canonicalize chain against Expected programs written as plain
 demoted by CanonicalizeIOOrder).
 """
 
-import re
-
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.pypto_core import DataType
 
 
 def _run_pass(program: ir.Program) -> ir.Program:
@@ -37,6 +36,65 @@ def _run_pass(program: ir.Program) -> ir.Program:
 
 class TestLowerPipelineMechanics:
     """Before/Expected pairs verifying the cloning + outer-stride rewriting logic."""
+
+    def test_outer_iter_arg_survives_main_and_tail_clones(self):
+        """Both replicated stages and the remainder capture the enclosing state (#3130)."""
+
+        @pl.program
+        class Before:
+            @pl.function(strict_ssa=True)
+            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    for chunk in pl.pipeline(3, stage=2):
+                        _value: pl.Scalar[pl.INDEX] = old + chunk
+                    _result = pl.yield_(old + 16)
+                return x
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    for chunk in pl.range(0, 2, 2):
+                        _value: pl.Scalar[pl.INDEX] = old + chunk
+                        _value_1: pl.Scalar[pl.INDEX] = old + (chunk + 1)
+                    _value_2: pl.Scalar[pl.INDEX] = old + 2
+                    _result = pl.yield_(old + 16)
+                return x
+
+        after = _run_pass(Before)
+        ir.assert_structural_equal(after, Expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SSAForm)
+        assert not passes.PropertyVerifierRegistry.verify(props, after)
+
+    def test_outer_iter_arg_survives_dynamic_pipeline(self):
+        """Runtime trip counts also clone captures into the conditional tail."""
+
+        @pl.program
+        class Before:
+            @pl.function(strict_ssa=True)
+            def main(self, n: pl.Scalar[pl.INDEX]):
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    for chunk in pl.pipeline(n, stage=2):
+                        _value: pl.Scalar[pl.INDEX] = old + chunk
+                    _result = pl.yield_(old + 16)
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, n: pl.Scalar[pl.INDEX]):
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    main_end: pl.Scalar[pl.INDEX] = 0 + (n - 0) // 2 * 2
+                    for chunk in pl.range(0, main_end, 2):
+                        _value: pl.Scalar[pl.INDEX] = old + chunk
+                        _value_1: pl.Scalar[pl.INDEX] = old + (chunk + 1)
+                    rem: pl.Scalar[pl.INDEX] = n - main_end
+                    if rem == 1:
+                        _value_2: pl.Scalar[pl.INDEX] = old + main_end
+                    _result = pl.yield_(old + 16)
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
 
     def test_clean_divide_produces_replicated_outer_loop(self):
         """trip=8, factor=4 → outer range(0, 8, 4) with 4 clones, no remainder."""
@@ -286,7 +344,7 @@ class TestLowerPipelineMechanics:
 
     def test_iter_args_dynamic_cascade_threads_through_every_level(self):
         """Dynamic cascade: every IfStmt carries return_vars matching the iter_arg
-        types, every branch ends with a YieldStmt, and the innermost else yields
+        types, every branch has matching yield values, and the innermost else yields
         the main-loop return_var so ``rem == 0`` is a no-op fall-through."""
 
         @pl.program
@@ -510,7 +568,7 @@ class TestLowerPipelineMechanics:
         cascade is a nested if/else (k = factor-1 .. 1, built innermost-first);
         each branch's tail clones seed iter-arg ``a`` from the main-loop
         return_var ``r_main`` and thread sequentially; every IfStmt carries
-        return_vars and ends with a YieldStmt, and the innermost else yields
+        return_vars and has matching branch yields, and the innermost else yields
         ``r_main`` for the ``rem == 0`` fall-through."""
 
         @pl.program
@@ -584,7 +642,10 @@ class TestAccumulatorMembership:
     (e.g. ``tile.extract(..., target_memory=Acc)``) is a real per-stage buffer and
     stays tagged."""
 
-    def test_pipelined_accumulator_is_not_tagged(self):
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS, passes.MemoryPlanner.DSA_RP]
+    )
+    def test_pipelined_accumulator_is_not_tagged(self, planner, pass_verification_instruments):
         """A ``tile.matmul`` accumulator inside a ``pl.pipeline`` loop stays
         untagged after lowering, while its operands — and a non-cube Acc producer
         (``tile.extract`` into Acc) — get distinct-stage membership. The tagger is
@@ -619,38 +680,169 @@ class TestAccumulatorMembership:
                     r = pl.yield_(nxt)
                 return r
 
-        After = passes.lower_pipeline_loops()(Before)
-        lines = ir.python_print(After).splitlines()
+        with passes.PassContext(pass_verification_instruments, memory_planner=planner):
+            After = passes.lower_pipeline_loops()(Before)
 
+        class TileCalls(ir.IRVisitor):
+            def __init__(self):
+                super().__init__()
+                self.calls: list[tuple[ir.TileType, ir.Call]] = []
+
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                if isinstance(op.var.type, ir.TileType) and isinstance(op.value, ir.Call):
+                    self.calls.append((op.var.type, op.value))
+                super().visit_assign_stmt(op)
+
+        collector = TileCalls()
+        collector.visit_program(After)
+        tracks_origins = planner == passes.MemoryPlanner.PYPTO
+        assert any("pipeline_origins" in call.attrs for _, call in collector.calls) is tracks_origins
+
+        # Inspect attrs directly: formatted calls may split their attrs onto later lines.
         # stage=2 replicates the body into 2 clones. Neither clone's Acc matmul
-        # carries pipeline_membership.
-        acc_matmuls = [ln for ln in lines if "Mem.Acc" in ln and "tile.matmul" in ln]
-        assert len(acc_matmuls) == 2, (
-            f"expected 2 replicated Acc matmuls, got {len(acc_matmuls)}: {acc_matmuls}"
-        )
-        for ln in acc_matmuls:
-            assert "pipeline_membership" not in ln, (
-                f"cube accumulator must not carry pipeline_membership (cube serializes MADs): {ln.strip()}"
+        # carries membership, but origins still identify Acc capacity pressure.
+        acc_matmuls = [
+            call
+            for tile, call in collector.calls
+            if tile.memory_space == ir.MemorySpace.Acc and call.op.name == ir.get_op("tile.matmul").name
+        ]
+        assert len(acc_matmuls) == 2, f"expected 2 replicated Acc matmuls, got {len(acc_matmuls)}"
+        for call in acc_matmuls:
+            assert "pipeline_membership" not in call.attrs, (
+                f"cube accumulator must not carry pipeline_membership (cube serializes MADs): {call.attrs}"
             )
+            assert ("pipeline_origins" in call.attrs) is tracks_origins
 
         # A non-cube Acc producer (Mat->Acc extract) is data movement, not a
         # serialized MAD, so it stays tagged like any operand.
-        acc_extracts = [ln for ln in lines if "Mem.Acc" in ln and "tile.extract" in ln]
+        acc_extracts = [
+            call
+            for tile, call in collector.calls
+            if tile.memory_space == ir.MemorySpace.Acc and call.op.name == ir.get_op("tile.extract").name
+        ]
         assert len(acc_extracts) == 2, f"expected 2 replicated Acc extracts, got {len(acc_extracts)}"
-        for ln in acc_extracts:
-            assert "pipeline_membership" in ln, (
-                f"a non-cube Acc producer (tile.extract) must keep membership: {ln.strip()}"
+        for call in acc_extracts:
+            assert "pipeline_membership" in call.attrs, (
+                f"a non-cube Acc producer (tile.extract) must keep membership: {call.attrs}"
             )
 
         # The operand moves are tagged with distinct-stage membership ("0:0" / "0:1").
-        operand_moves = [ln for ln in lines if "tile.move" in ln]
+        operand_moves = [call for _, call in collector.calls if call.op.name == ir.get_op("tile.move").name]
         assert len(operand_moves) == 4, f"expected 4 replicated operand moves, got {len(operand_moves)}"
-        stages = sorted(
-            m.group(1) for ln in operand_moves if (m := re.search(r'pipeline_membership":\s*"([^"]*)"', ln))
-        )
+        stages = sorted(call.attrs["pipeline_membership"] for call in operand_moves)
         assert stages == ["0:0", "0:0", "0:1", "0:1"], (
             f"pipelined operands must carry distinct-stage membership, got {stages}"
         )
+
+
+_MATMUL_ACC_OPS = frozenset({ir.get_op("tensor.matmul_acc").name, ir.get_op("tile.matmul_acc").name})
+
+
+class _CollectMatmulAccPredicates(ir.IRVisitor):
+    """Collect every `matmul_acc` `init_cond` in traversal order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.predicates: list[ir.Expr] = []
+
+    def visit_call(self, op: ir.Call) -> None:
+        if op.op.name in _MATMUL_ACC_OPS:
+            self.predicates.append(op.args[3])
+        super().visit_call(op)
+
+
+class _ReplaceMatmulAccPredicates(ir.IRMutator):
+    """Replace every `matmul_acc` `init_cond` with the next entry of `predicates`."""
+
+    def __init__(self, predicates: list[ir.Expr]) -> None:
+        super().__init__()
+        self._predicates = predicates
+        self.index = 0
+
+    def visit_call(self, op: ir.Call) -> ir.Expr:
+        new = super().visit_call(op)
+        assert isinstance(new, ir.Call)
+        if new.op.name in _MATMUL_ACC_OPS:
+            args = list(new.args)
+            args[3] = self._predicates[self.index]
+            self.index += 1
+            return ir.Call(new.op, args, new.kwargs, new.type, new.span)
+        return new
+
+
+def _seed_predicates_after_simplify(start: int, stop: int, step: int):
+    """Lower a stage=2 `pl.pipeline` whose body seeds an accumulator with `init_cond=(i == 0)`,
+    then run `Simplify`; return `(lowered, after)`.
+
+    The accumulator is carried through `init_values=` / `pl.yield_` because the input must
+    already be SSA, and the operands are sliced outside the loop so the loop variable
+    appears only in the predicate.
+    """
+
+    @pl.program
+    class Before:
+        @pl.function(strict_ssa=True)
+        def main(
+            self,
+            x: pl.Tensor[[16, 64], pl.BF16],
+            w: pl.Tensor[[2, 64, 64], pl.BF16],
+            out: pl.Out[pl.Tensor[[1, 16, 64], pl.FP32]],
+        ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
+            seed = pl.tensor.create([1, 16, 64], pl.FP32)
+            a_fixed = pl.tensor.slice(x, [16, 64], [0, 0])
+            w_fixed = pl.tensor.slice(w, [1, 64, 64], [0, 0, 0])
+            for i, (acc,) in pl.pipeline(start, stop, step, stage=2, init_values=(seed,)):
+                nxt = pl.matmul_acc(acc, a_fixed, w_fixed, b_trans=True, init_cond=(i == 0))
+                r = pl.yield_(nxt)
+            return pl.tensor.assemble(out, r, [0, 0, 0])
+
+    lowered = passes.lower_pipeline_loops()(Before)
+    return lowered, passes.simplify()(lowered)
+
+
+def _assert_replica_one_predicate(lowered, after, expected_replica_one: ir.Expr) -> None:
+    """Assert the complete IR: Simplify may change replica 1's predicate and nothing else."""
+    collector = _CollectMatmulAccPredicates()
+    collector.visit_program(lowered)
+    assert len(collector.predicates) == 2, (
+        f"stage=2 must replicate the seed site twice, got {len(collector.predicates)}"
+    )
+
+    mutator = _ReplaceMatmulAccPredicates([collector.predicates[0], expected_replica_one])
+    expected = mutator.visit_program(lowered)
+    assert mutator.index == 2, f"expected 2 matmul_acc calls, replaced {mutator.index}"
+    ir.assert_structural_equal(after, expected)
+
+
+class TestReplicaSeedPredicateFoldsInSimplify:
+    """Replication rewrites replica 1's seed test `i == 0` into `i + step == 0`. Simplify
+    must fold it to `False` when the loop range makes zero unreachable, and keep it when
+    zero is reachable. Replica 0 always keeps its runtime test: it seeds the accumulator.
+    """
+
+    def test_unreachable_zero_folds_the_replica_predicate(self):
+        # start=0, step=2: replica 1 indexes {2, 6, 10}, never zero.
+        lowered, after = _seed_predicates_after_simplify(0, 12, 2)
+        _assert_replica_one_predicate(lowered, after, ir.ConstBool(False, ir.Span.unknown()))
+
+    def test_reachable_zero_keeps_the_replica_predicate(self):
+        # start=-2, step=2: replica 1 indexes {0, 4}. Folding would make the first K
+        # block accumulate onto an uninitialised accumulator instead of overwriting it.
+        lowered, after = _seed_predicates_after_simplify(-2, 6, 2)
+
+        collector = _CollectMatmulAccPredicates()
+        collector.visit_program(lowered)
+        rewritten = collector.predicates[1]
+        assert isinstance(rewritten, ir.Eq), rewritten
+        shifted = rewritten.left
+        assert isinstance(shifted, ir.Add), shifted
+        expected = ir.Eq(
+            shifted.left,
+            ir.ConstInt(-2, DataType.INDEX, rewritten.span),
+            DataType.BOOL,
+            rewritten.span,
+        )
+        _assert_replica_one_predicate(lowered, after, expected)
 
 
 if __name__ == "__main__":

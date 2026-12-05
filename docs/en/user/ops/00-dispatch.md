@@ -37,12 +37,28 @@ still correct if the surrounding code later descends to tile level.
 | `pl.tensor.*` | `Tensor` (DDR) | The compiler |
 | `pl.tile.*` | `Tile` (on-chip) | You |
 
-Two further namespaces are not levels but families:
+Three further namespaces are not levels but families:
 
 | Namespace | Contents |
 | --------- | -------- |
 | `pl.system.*` | Cross-core transfer, pipes, device geometry queries, synchronization |
 | `pl.array.*` | On-core array create / read / update |
+| `pld.*` | Cross-rank collectives, window buffers, P2P transfers, rank/signal queries |
+
+`pld` is chosen by **what the data does, not where it lives**: it is the namespace for
+distributed operations. Cross-rank transfers and collectives are `pld`, as are the
+window/rank/context primitives that support them even when a particular call stays
+local (`pld.window`, `pld.rank`); everything outside that distributed surface is `pl`.
+The namespace split mirrors `pl` — `pld.tile.*` on tile operands inside an InCore
+function, `pld.tensor.*` on whole tensors (orchestration or an InCore composite
+collective), and `pld.system.*` for rank/signal primitives.
+
+Eight operators have direct aliases under `pld`: `world_size`, `num_workers`,
+`alloc_window_buffer`, `window`, `get_comm_ctx`, `rank`, `nranks`, and `remote_load`.
+`pld.remote_store` dispatches on its source operand: a tensor selects
+`pld.tensor.remote_store` and a tile selects `pld.tile.remote_store`. All other
+`pld` operators use their 3-segment spelling. See
+[Distributed Programming](../distributed/index.md) for the distributed model.
 
 ```python
 c = pl.add(a, b)          # dispatches on the type of a and b
@@ -112,4 +128,4 @@ Where an operator takes a scalar in a position the dispatcher cannot infer, the 
 - [Catalog](01-catalog.md) — what exists in each namespace.
 - [Memory and Data Movement](../language/03-memory.md) — why the tile-only movement operators are shaped as they are.
 - [Programming Model](../03-programming-model.md#quickstart-the-three-levels-in-one-program) — the same computation written at both levels.
-- [ConvertTensorToTileOps](../../dev/passes/11-convert_tensor_to_tile_ops.md) — the pass that turns the first into the second.
+- [ConvertTensorToTileOps](../../dev/passes/13-convert_tensor_to_tile_ops.md) — the pass that turns the first into the second.

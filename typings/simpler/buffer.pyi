@@ -31,6 +31,15 @@ from _task_interface import (
 from _task_interface import (
     Tensor as Tensor,
 )
+from _task_interface import (
+    TensorTransfer as TensorTransfer,
+)
+
+class BufferLocation:
+    @property
+    def device_id(self) -> int: ...
+    @property
+    def address_space(self) -> AddressSpace: ...
 
 class Buffer:
     """Owner-side registry object for one shared backing."""
@@ -47,6 +56,10 @@ class Buffer:
     unlinked: bool
     base: int
 
+    @classmethod
+    def wrap(
+        cls, *, address: int, nbytes: int, location: BufferLocation, access: AccessMode = ...
+    ) -> Buffer: ...
     def freeze_descriptor(self) -> None: ...
     def to_descriptor(self) -> BufferDescriptor: ...
     def tensor(
@@ -69,12 +82,35 @@ def wrap_fork_inherited(
     access: AccessMode = ...,
     backend_kind: BackendKind = ...,
 ) -> Buffer: ...
+def create_host_shared_buffer(
+    nbytes: int,
+    owner_instance_id: bytes,
+    buffer_id: int,
+    owner_worker_path: str = ...,
+    generation: int = ...,
+    access: AccessMode = ...,
+) -> Buffer: ...
+def wrap_device_malloc(
+    device_ptr: int,
+    nbytes: int,
+    owner_instance_id: bytes,
+    buffer_id: int,
+    owner_worker_path: str = ...,
+    generation: int = ...,
+    access: AccessMode = ...,
+    owner_worker_id: int = ...,
+) -> Buffer: ...
 
 __all__ = [
     "AccessMode",
+    "AddressSpace",
     "BackendKind",
     "Buffer",
+    "BufferLocation",
     "Tensor",
+    "TensorTransfer",
+    "create_host_shared_buffer",
     "mint_owner_instance_id",
+    "wrap_device_malloc",
     "wrap_fork_inherited",
 ]

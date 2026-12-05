@@ -36,8 +36,9 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+#include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
@@ -63,6 +64,7 @@ class TileStorageVisitor : public IRVisitor {
 
   void VisitFunction(const FunctionPtr& function) override {
     function_name_ = function->name_;
+    tuples_ = BufferTupleResults(function->body_);
     IRVisitor::VisitFunction(function);
   }
 
@@ -82,7 +84,7 @@ class TileStorageVisitor : public IRVisitor {
     VisitExpr(loop->start_);
     VisitExpr(loop->stop_);
     VisitExpr(loop->step_);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     for (const auto& [key, value] : loop->attrs_) {
       (void)key;
       ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
@@ -92,7 +94,7 @@ class TileStorageVisitor : public IRVisitor {
   void VisitStmt_(const WhileStmtPtr& loop) override {
     CheckLoop(loop->iter_args_, loop->return_vars_, loop->body_, loop->span_);
     VisitExpr(loop->condition_);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -101,24 +103,34 @@ class TileStorageVisitor : public IRVisitor {
       if (auto tile = CheckTile(result)) targets.push_back(tile);
     }
     CheckDestinations(targets, branch->span_, /*allow_identical=*/true);
-    for (const auto& body : {std::optional<StmtPtr>(branch->then_body_), branch->else_body_}) {
-      const auto yield = body ? transform_utils::GetLastYieldStmt(*body) : nullptr;
+    for (const auto& body : {branch->then_body_, branch->else_body_}) {
+      const auto yield = body ? body : nullptr;
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
         auto target = CheckTile(branch->return_vars_[i]);
         if (!target) continue;
-        auto source = yield && i < yield->value_.size() ? CheckTile(yield->value_[i]) : nullptr;
+        auto source = yield && i < yield->yield_values_.size() ? CheckTile(yield->yield_values_[i]) : nullptr;
         if (!SameWindow(source, target)) {
           Error("Every tile branch arm must yield its declared storage", branch->span_);
         }
       }
     }
     VisitExpr(branch->condition_);
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    VisitControlFlowBody(branch->then_body_);
+    if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
   }
 
   void VisitStmt_(const AssignStmtPtr& statement) override {
     auto call = As<Call>(statement->value_);
+    if (const auto result = tuples_.Get(statement->var_)) {
+      std::vector<TileTypePtr> simultaneous;
+      for (const auto& value : {call->args_[0], call->args_[2]}) {
+        if (const auto type = CheckTile(value)) simultaneous.push_back(type);
+      }
+      for (const auto& output : result->outputs) {
+        if (const auto type = CheckTile(output)) simultaneous.push_back(type);
+      }
+      CheckDestinations(simultaneous, statement->span_, false);
+    }
     if (physical_ && IsOp(call, "tile.move") && !call->args_.empty()) {
       auto source = CheckTile(call->args_[0]);
       auto target = CheckTile(statement->var_);
@@ -141,7 +153,12 @@ class TileStorageVisitor : public IRVisitor {
   TileTypePtr CheckTile(const ExprPtr& value) {
     if (!value) return nullptr;
     if (As<TupleType>(value->GetType()) && ContainsTile(value->GetType())) {
-      Error("Tile storage in tuple values must be flattened before storage legalization", value->span_);
+      if (!tuples_.Get(AsVarLike(value))) {
+        Error(
+            "Tile storage in tuple values must be flattened before storage legalization or have complete "
+            "canonical result bindings",
+            value->span_);
+      }
       return nullptr;
     }
     auto tile = As<TileType>(value->GetType());
@@ -173,8 +190,8 @@ class TileStorageVisitor : public IRVisitor {
   }
 
   void CheckLoop(const std::vector<IterArgPtr>& arguments, const std::vector<VarPtr>& results,
-                 const StmtPtr& body, const Span& span) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+                 const ControlFlowBodyPtr& body, const Span& span) {
+    const auto& yield = body;
     for (const auto& result : results) CheckTile(result);
     std::vector<TileTypePtr> targets;
     for (size_t i = 0; i < arguments.size(); ++i) {
@@ -183,7 +200,7 @@ class TileStorageVisitor : public IRVisitor {
       if (!target) continue;
       targets.push_back(target);
       auto initial = CheckTile(arguments[i]->initValue_);
-      auto yielded = yield && i < yield->value_.size() ? CheckTile(yield->value_[i]) : nullptr;
+      auto yielded = yield && i < yield->yield_values_.size() ? CheckTile(yield->yield_values_[i]) : nullptr;
       auto result = i < results.size() ? CheckTile(results[i]) : nullptr;
       if (!SameWindow(initial, target) || !SameWindow(yielded, target) || !SameWindow(result, target)) {
         Error("Tile loop initializer, iter_arg, yield and result must share canonical storage", span);
@@ -246,6 +263,7 @@ class TileStorageVisitor : public IRVisitor {
 
   std::vector<Diagnostic>& diagnostics_;
   bool physical_;
+  BufferTupleResults tuples_;
   std::string function_name_;
   std::unordered_set<const Var*> checked_;
   std::unordered_map<const Type*, bool> contains_tile_;
@@ -260,6 +278,7 @@ class TileStoragePropertyVerifier : public PropertyVerifier {
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     for (const auto& [name, function] : program->functions_) {
       (void)name;
+      if (physical_ && function->GetAttr<bool>(kAttrPtoasPlanMemory, false)) continue;
       if (IsInCoreType(function->func_type_) && IsBufferIRSelected(function) &&
           function->ir_stage_ != FunctionIRStage::Buffer) {
         TileStorageVisitor(diagnostics, physical_).VisitFunction(function);

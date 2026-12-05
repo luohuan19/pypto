@@ -239,6 +239,16 @@ class TestCommDomainScopeStmtSerialization:
         body = ir.SeqStmts([], ir.Span.unknown())
         return ir.CommDomainScopeStmt(devices, slots, "g0", body=body, span=ir.Span.unknown())
 
+    def test_engines_round_trip_and_affect_identity(self):
+        span = ir.Span.unknown()
+        body = ir.SeqStmts([], span)
+        scope = ir.CommDomainScopeStmt([0], [], "g", body=body, span=span, engines=["urma"])
+        restored = cast(ir.CommDomainScopeStmt, ir.deserialize(ir.serialize(scope)))
+        assert list(restored.engines) == ["urma"]
+        ir.assert_structural_equal(scope, restored)
+        plain = ir.CommDomainScopeStmt([0], [], "g", body=body, span=span)
+        assert not ir.structural_equal(scope, plain)
+
     def test_serialize_comm_domain_scope_subset_devices(self):
         """A subset ``devices`` list with one slot round-trips: the int64 list
         and the WindowBuffer slot survive the dispatch + reflection path."""
@@ -520,7 +530,13 @@ class TestStatementSerialization:
         then_body = ir.AssignStmt(z, x, ir.Span.unknown())
         else_body = ir.AssignStmt(z, y, ir.Span.unknown())
 
-        if_stmt = ir.IfStmt(cond, then_body, else_body, [], ir.Span.unknown())
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([then_body], [], ir.Span.unknown()),
+            ir.ControlFlowBody([else_body], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(if_stmt)
         restored = ir.deserialize(data)
@@ -537,7 +553,13 @@ class TestStatementSerialization:
         then_body = ir.AssignStmt(z, x, ir.Span.unknown())
 
         # IfStmt with nullopt else_body (using constructor that only takes then_body)
-        if_stmt = ir.IfStmt(cond, then_body, None, [], ir.Span.unknown())
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([then_body], [], ir.Span.unknown()),
+            ir.ControlFlowBody(ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(if_stmt)
         restored = ir.deserialize(data)
@@ -546,8 +568,8 @@ class TestStatementSerialization:
         # Check structural equality
         ir.assert_structural_equal(if_stmt, restored, enable_auto_mapping=True)
 
-        # Verify that else_body is None in the restored version
-        assert restored_if_stmt.else_body is None
+        # The omitted else branch stays empty after deserialization.
+        assert not restored_if_stmt.has_else()
 
     def test_serialize_for_stmt(self):
         """Test serialization of ForStmt."""
@@ -560,7 +582,9 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -585,7 +609,16 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [iter_arg1, iter_arg2], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [iter_arg1, iter_arg2],
+            ir.ControlFlowBody([body], [iter_arg1, iter_arg2], ir.Span.unknown()),
+            [ir.Var("out1", x.type, x.span), ir.Var("out2", x.type, x.span)],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -609,7 +642,9 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -626,7 +661,7 @@ class TestStatementSerialization:
         carried = ir.IterArg("carried", ir.ScalarType(dtype), initial, span)
         result = ir.Var("result", ir.ScalarType(dtype), span)
         condition = ir.Lt(carried, limit, DataType.BOOL, span)
-        body = ir.YieldStmt([ir.Add(carried, ir.ConstInt(1, dtype, span), dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(carried, ir.ConstInt(1, dtype, span), dtype, span)], span, span)
         loop = ir.WhileStmt(condition, [carried], body, [result], span)
 
         restored = ir.deserialize(ir.serialize(loop))
@@ -634,22 +669,22 @@ class TestStatementSerialization:
         ir.assert_structural_equal(loop, restored, enable_auto_mapping=True)
         assert isinstance(restored.condition, ir.Lt)
         assert restored.condition.left is restored.iter_args[0]
-        assert isinstance(restored.body, ir.YieldStmt)
-        increment = restored.body.value[0]
+        assert isinstance(restored.body, ir.ControlFlowBody)
+        increment = restored.body.yield_values[0]
         assert isinstance(increment, ir.Add)
         assert increment.left is restored.iter_args[0]
 
-    def test_serialize_yield_stmt(self):
-        """Test serialization of YieldStmt."""
+    def test_serialize_control_flow_body(self):
+        """Test serialization of ControlFlowBody."""
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         y = ir.Var("y", ir.ScalarType(DataType.INT64), ir.Span.unknown())
 
-        yield_stmt = ir.YieldStmt([x, y], ir.Span.unknown())
+        body = ir.ControlFlowBody([], [x, y], ir.Span.unknown(), ir.Span.unknown())
 
-        data = ir.serialize(yield_stmt)
+        data = ir.serialize(body)
         restored = ir.deserialize(data)
 
-        ir.assert_structural_equal(yield_stmt, restored, enable_auto_mapping=True)
+        ir.assert_structural_equal(body, restored, enable_auto_mapping=True)
 
     def test_serialize_return_stmt(self):
         """Test serialization of ReturnStmt."""
@@ -754,7 +789,7 @@ class TestFunctionSerialization:
         body = ir.SeqStmts(
             [
                 ir.AssignStmt(result, ir.Add(x, y, DataType.INT64, ir.Span.unknown()), ir.Span.unknown()),
-                ir.YieldStmt([result], ir.Span.unknown()),
+                ir.ReturnStmt([result], ir.Span.unknown()),
             ],
             ir.Span.unknown(),
         )
@@ -802,7 +837,7 @@ class TestFunctionSerialization:
         """Test serialization of Program."""
         # Create a simple function
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        body = ir.YieldStmt([x], ir.Span.unknown())
+        body = ir.ReturnStmt([x], ir.Span.unknown())
 
         func = ir.Function(
             "identity", [x], [ir.ScalarType(DataType.INT64)], body, ir.Span.unknown(), ir.FunctionType.InCore
@@ -915,8 +950,8 @@ class TestEdgeCases:
 
     def test_serialize_empty_collections(self):
         """Test serialization with empty collections."""
-        # YieldStmt with empty value list
-        yield_empty = ir.YieldStmt([], ir.Span.unknown())
+        # ControlFlowBody with empty value list
+        yield_empty = ir.ControlFlowBody([], [], ir.Span.unknown(), ir.Span.unknown())
         data = ir.serialize(yield_empty)
         restored = ir.deserialize(data)
         ir.assert_structural_equal(yield_empty, restored, enable_auto_mapping=True)
@@ -940,7 +975,9 @@ class TestEdgeCases:
         stop = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         body = ir.AssignStmt(i, start, ir.Span.unknown())
-        for_stmt_empty = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt_empty = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
         data = ir.serialize(for_stmt_empty)
         restored = ir.deserialize(data)
         ir.assert_structural_equal(for_stmt_empty, restored)
@@ -973,6 +1010,24 @@ class TestEdgeCases:
 class TestRobustness:
     """Tests for error handling and robustness."""
 
+    @pytest.mark.parametrize("field", ["blayout", "slayout"])
+    def test_deserialize_invalid_tile_layout_preserves_field_error(self, field):
+        """Shared enum conversion must preserve each view field's ValueError contract."""
+        tile_type = ir.TileType(
+            [16, 32],
+            DataType.FP32,
+            tile_view=ir.TileView(blayout=ir.TileLayout.row_major, slayout=ir.TileLayout.row_major),
+        )
+        payload = ir.serialize(ir.Var("tile", tile_type, ir.Span.unknown()))
+
+        # Replace one same-length MessagePack string, keeping the other layout valid.
+        layout_field = field.encode() + b"\xa9row_major"
+        assert payload.count(layout_field) == 1
+        invalid_payload = payload.replace(layout_field, field.encode() + b"\xa9bogus_123")
+
+        with pytest.raises(ValueError, match=f"Unknown TileLayout for {field}: bogus_123"):
+            ir.deserialize(invalid_payload)
+
     def test_deserialize_invalid_data(self):
         """Test that deserializing invalid data raises an error."""
         invalid_data = b"invalid msgpack data"
@@ -985,9 +1040,62 @@ class TestRobustness:
         with pytest.raises(ValueError):
             ir.deserialize_from_file("/nonexistent/path/file.msgpack")
 
+    @pytest.mark.parametrize(
+        "make_type",
+        [
+            pytest.param(lambda: ir.ScalarType(DataType.FP32), id="scalar"),
+            pytest.param(lambda: ir.TensorType([3, 7], DataType.FP32), id="tensor"),
+            pytest.param(lambda: ir.DistributedTensorType([3, 7], DataType.FP32), id="distributed"),
+            pytest.param(lambda: ir.TileType([3, 7], DataType.FP32), id="tile"),
+            pytest.param(lambda: ir.ArrayType(DataType.INT32, 7), id="array"),
+            pytest.param(lambda: ir.BufferType([3, 8], DataType.FP32, ir.MemorySpace.Vec), id="buffer"),
+            pytest.param(lambda: ir.RegType(64, DataType.FP32, ir.RegKind.VecReg), id="register"),
+        ],
+    )
+    def test_deserialize_rejects_retired_logical_fp4_descriptor(self, make_type):
+        """The old nibble-unit wire code cannot silently become a byte-carrier type."""
+        value_type = make_type()
+        value = ir.Var("value", value_type, ir.Span.unknown())
+        payload = ir.serialize(value)
+        dtype_field = b"\xa5dtype" + bytes([value_type.dtype.code()])
+        assert payload.count(dtype_field) == 1
+        retired_payload = payload.replace(dtype_field, b"\xa5dtype\x30")
+
+        with pytest.raises(ValueError, match="logical FP4 dtype code 0x30 is no longer supported"):
+            ir.deserialize(retired_payload)
+
+    def test_deserialize_rejects_retired_logical_fp4_kwarg(self):
+        """A dtype kwarg must obey the same wire contract as a type descriptor."""
+        call = ir.Call(
+            ir.Op("test_dtype_kwarg"),
+            [],
+            {"dtype": DataType.FP4E2M1X2},
+            ir.ScalarType(DataType.INT32),
+            ir.Span.unknown(),
+        )
+        payload = ir.serialize(call)
+        code_field = b"\xa4code" + bytes([DataType.FP4E2M1X2.code()])
+        assert payload.count(code_field) == 1
+        retired_payload = payload.replace(code_field, b"\xa4code\x30")
+
+        with pytest.raises(ValueError, match="logical FP4 dtype code 0x30 is no longer supported"):
+            ir.deserialize(retired_payload)
+
 
 class TestTypeSerialization:
     """Tests for type serialization, especially optional fields."""
+
+    @pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+    @pytest.mark.parametrize("type_cls", [ir.TensorType, ir.TileType])
+    def test_packed_fp4_round_trip_preserves_format_and_carrier_shape(self, dtype, type_cls):
+        """Odd byte-carrier extents survive without nibble-unit conversion."""
+        restored = _round_trip_type(type_cls([3, 7], dtype))
+        assert isinstance(restored, (ir.TensorType, ir.TileType))
+        assert restored.dtype == dtype
+        assert len(restored.shape) == 2
+        for actual, expected in zip(restored.shape, [3, 7]):
+            assert isinstance(actual, ir.ConstInt)
+            assert actual.value == expected
 
     def test_tiletype_memory_space_survives_round_trip(self):
         """TileType memory_space is preserved through serialize/deserialize."""
@@ -1290,7 +1398,7 @@ class TestLeadingCommentsRoundTrip:
             else:
                 out.append(list(stmt.leading_comments))
                 if isinstance(stmt, ir.ForStmt):
-                    out.extend(_collect(stmt.body))
+                    out.extend(_collect(stmt.body.stmts))
             return out
 
         func = list(restored.functions.values())[0]

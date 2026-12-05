@@ -38,7 +38,7 @@ namespace var_collectors {
 ///   var_defs         — variables defined by statements (unordered).
 ///   var_uses         — variables referenced in expressions (unordered).
 ///   var_defs_ordered — same as var_defs but in DFS pre-order.
-///   var_assign_defs  — subset of var_defs: only AssignStmt::var_.
+///   var_assign_defs  — straight-line definitions: AssignStmt::var_ and SimtLaunchStmt::results_.
 ///
 /// Definition order within each statement follows CollectVarDefsInOrder
 /// convention: loop_var → return_vars → iter_args → recurse body.
@@ -76,6 +76,16 @@ class VarDefUseCollector : public IRVisitor {
     VisitExpr(op->value_);
   }
 
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    for (const auto& result : op->results_) {
+      var_defs.insert(result.get());
+      var_defs_ordered.push_back(result.get());
+      var_assign_defs.insert(result.get());
+    }
+    for (const auto& dim : op->block_dims_) VisitExpr(dim);
+    for (const auto& arg : op->args_) VisitExpr(arg);
+  }
+
   void VisitStmt_(const ForStmtPtr& op) override {
     // Defs: loop_var → return_vars → iter_args (matches DFS pre-order convention)
     var_defs.insert(op->loop_var_.get());
@@ -93,7 +103,7 @@ class VarDefUseCollector : public IRVisitor {
     VisitExpr(op->start_);
     VisitExpr(op->stop_);
     VisitExpr(op->step_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -108,7 +118,7 @@ class VarDefUseCollector : public IRVisitor {
       if (ia->initValue_) VisitExpr(ia->initValue_);
     }
     VisitExpr(op->condition_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -117,8 +127,8 @@ class VarDefUseCollector : public IRVisitor {
       var_defs_ordered.push_back(rv.get());
     }
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
-    if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
   }
 };
 
@@ -136,6 +146,8 @@ inline std::unordered_set<const Var*> CollectStmtDefinedVars(const StmtPtr& stmt
   std::unordered_set<const Var*> defs;
   if (auto assign = As<AssignStmt>(stmt)) {
     defs.insert(assign->var_.get());
+  } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
+    for (const auto& result : launch->results_) defs.insert(result.get());
   } else if (auto for_stmt = As<ForStmt>(stmt)) {
     for (const auto& ret : for_stmt->return_vars_) {
       defs.insert(ret.get());
@@ -197,6 +209,9 @@ inline void VisitTypeExprFields(IRVisitor& visitor, const TypePtr& type) {
       visit_exprs(tv.stride);
       if (tv.start_offset) visitor.VisitExpr(tv.start_offset);
     }
+  } else if (auto shaped = As<ShapedType>(type)) {
+    visit_memref(shaped->memref_);
+    visit_exprs(shaped->shape_);
   } else if (auto tuple_type = As<TupleType>(type)) {
     for (const auto& elem : tuple_type->types_) {
       VisitTypeExprFields(visitor, elem);

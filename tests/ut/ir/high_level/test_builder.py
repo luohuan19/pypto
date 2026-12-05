@@ -12,6 +12,7 @@
 import pytest
 from pypto import DataType, ir
 from pypto.ir import IRBuilder
+from pypto.pypto_core.ir import IRBuilder as NativeIRBuilder
 
 
 class TestIRBuilderFunction:
@@ -167,8 +168,7 @@ class TestIRBuilderForLoop:
 
                 # Body: sum = sum + i
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
-                yield_stmt = ir.YieldStmt([add_expr], ir.Span.unknown())
-                ib.emit(yield_stmt)
+                ib.set_yield([add_expr], ir.Span.unknown())
             ib.return_stmt(sum_final)
         func = f.get_result()
 
@@ -181,7 +181,7 @@ class TestIRBuilderForLoop:
         # The error will be raised when exiting the for_loop context
         # Note: Error handling with context managers can be complex, so we just
         # check that RuntimeError is raised
-        with pytest.raises(RuntimeError):
+        with pytest.raises(ValueError, match="equal lengths"):
             with ib.function("mismatch_func") as f:
                 f.return_type(ir.ScalarType(DataType.INT64))
 
@@ -236,8 +236,7 @@ class TestIRBuilderWhileLoop:
                 # Body: x = x + 1
                 one = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
                 add_expr = ir.Add(x_iter, one, DataType.INT64, ir.Span.unknown())
-                yield_stmt = ir.YieldStmt([add_expr], ir.Span.unknown())
-                ib.emit(yield_stmt)
+                ib.set_yield([add_expr], ir.Span.unknown())
 
             ib.return_stmt(x_final)
 
@@ -255,7 +254,7 @@ class TestIRBuilderWhileLoop:
         """Test that mismatched iter_args and return_vars raises error."""
         ib = IRBuilder()
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(ValueError, match="equal lengths"):
             with ib.function("mismatch_func") as f:
                 f.return_type(ir.ScalarType(DataType.INT64))
 
@@ -285,8 +284,7 @@ class TestIRBuilderWhileLoop:
                 # Body: x = x + 1
                 one = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
                 add_expr = ir.Add(x_iter, one, DataType.INT64, ir.Span.unknown())
-                yield_stmt = ir.YieldStmt([add_expr], ir.Span.unknown())
-                ib.emit(yield_stmt)
+                ib.set_yield([add_expr], ir.Span.unknown())
 
             # Access output after loop
             x_result = loop.output()
@@ -322,7 +320,7 @@ class TestIRBuilderIfStmt:
         assert func is not None
         assert isinstance(func.body, ir.IfStmt)
         assert func.body.condition is not None
-        assert func.body.else_body is None
+        assert not func.body.has_else()
 
     def test_if_else_stmt(self):
         """Test building an if-else statement."""
@@ -362,7 +360,7 @@ class TestIRBuilderIfStmt:
                     break
             assert if_stmt is not None
 
-        assert if_stmt.else_body is not None
+        assert if_stmt.has_else()
 
 
 class TestIRBuilderReturnStmt:
@@ -703,6 +701,7 @@ class TestIRBuilderIterArgAndReturnVar:
                 # Must have matching return_var
                 _ = loop.return_var("sum_final")
 
+                ib.set_yield([sum_iter], sum_iter.span)
                 assert sum_iter.name_hint == "sum"
                 assert isinstance(sum_iter.type, ir.ScalarType)
                 # Integer literal 0 defaults to DEFAULT_CONST_INT = INDEX
@@ -727,6 +726,7 @@ class TestIRBuilderIterArgAndReturnVar:
                 # Must have matching return_var
                 _ = loop.return_var("sum_final")
 
+                ib.set_yield([sum_iter], sum_iter.span)
                 assert sum_iter.name_hint == "sum"
                 assert isinstance(sum_iter.type, ir.ScalarType)
                 assert sum_iter.type.dtype == DataType.INDEX
@@ -759,10 +759,11 @@ class TestIRBuilderIterArgAndReturnVar:
             i = ib.var("i", ir.ScalarType(DataType.INT64))
 
             with ib.for_loop(i, 0, 10, 1) as loop:
-                _ = loop.iter_arg("sum", 0)
+                sum_iter = loop.iter_arg("sum", 0)
                 # Type should be inferred from corresponding iter_arg
                 sum_final = loop.return_var("sum_final")
 
+                ib.set_yield([sum_iter], sum_iter.span)
                 assert sum_final.name_hint == "sum_final"
                 assert isinstance(sum_final.type, ir.ScalarType)
                 assert sum_final.type.dtype == DataType.INDEX
@@ -781,12 +782,13 @@ class TestIRBuilderIterArgAndReturnVar:
 
             with ib.for_loop(i, 0, 10, 1) as loop:
                 # Multiple iter_args with different types
-                _ = loop.iter_arg("sum", 0)  # INT64
-                _ = loop.iter_arg("count", 1)  # INT64
+                sum_iter = loop.iter_arg("sum", 0)  # INT64
+                count_iter = loop.iter_arg("count", 1)  # INT64
 
                 # Return vars should match iter_args by index
                 sum_final = loop.return_var("sum_final")  # Should be INT64
                 count_final = loop.return_var("count_final")  # Should be INT64
+                ib.set_yield([sum_iter, count_iter], sum_iter.span)
 
                 assert isinstance(sum_final.type, ir.ScalarType)
                 assert isinstance(count_final.type, ir.ScalarType)
@@ -806,11 +808,12 @@ class TestIRBuilderIterArgAndReturnVar:
             i = ib.var("i", ir.ScalarType(DataType.INT64))
 
             with ib.for_loop(i, 0, 10, 1) as loop:
-                _ = loop.iter_arg("sum", 0)
+                sum_iter = loop.iter_arg("sum", 0)
                 # Provide explicit type that matches iter_arg type
                 explicit_type = ir.ScalarType(DataType.INDEX)
                 sum_final = loop.return_var("sum_final", type=explicit_type)
 
+                ib.set_yield([sum_iter], sum_iter.span)
                 assert isinstance(sum_final.type, ir.ScalarType)
                 assert sum_final.type.dtype == DataType.INDEX
 
@@ -838,11 +841,11 @@ class TestIRBuilderIfReturnVar:
                 if_builder.return_var("result", ir.ScalarType(DataType.INT64))
 
                 # Then branch: yield 1
-                ib.emit(ir.YieldStmt([one], ir.Span.unknown()))
+                ib.set_yield([one], ir.Span.unknown())
 
                 # Else branch: yield 0
                 if_builder.else_()
-                ib.emit(ir.YieldStmt([zero], ir.Span.unknown()))
+                ib.set_yield([zero], ir.Span.unknown())
 
         func = f.get_result()
         assert func is not None
@@ -870,11 +873,11 @@ class TestIRBuilderIfReturnVar:
                 if_builder.return_var("result2", ir.ScalarType(DataType.INT64))
 
                 # Then branch: yield two values
-                ib.emit(ir.YieldStmt([one, two], ir.Span.unknown()))
+                ib.set_yield([one, two], ir.Span.unknown())
 
                 # Else branch: yield two values
                 if_builder.else_()
-                ib.emit(ir.YieldStmt([zero, zero], ir.Span.unknown()))
+                ib.set_yield([zero, zero], ir.Span.unknown())
 
         func = f.get_result()
         assert func is not None
@@ -902,7 +905,7 @@ class TestIRBuilderForLoopOutput:
 
                 # Loop body
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
-                ib.emit(ir.YieldStmt([add_expr], ir.Span.unknown()))
+                ib.set_yield([add_expr], ir.Span.unknown())
 
             # Get the output return variable
             result = loop.output()
@@ -937,7 +940,7 @@ class TestIRBuilderForLoopOutput:
                 # Loop body
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
                 mul_expr = ir.Mul(prod_iter, i, DataType.INT64, ir.Span.unknown())
-                ib.emit(ir.YieldStmt([add_expr, mul_expr], ir.Span.unknown()))
+                ib.set_yield([add_expr, mul_expr], ir.Span.unknown())
 
             # Get individual outputs
             result1 = loop.output(0)
@@ -976,7 +979,7 @@ class TestIRBuilderForLoopOutput:
                 # Loop body
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
                 mul_expr = ir.Mul(prod_iter, i, DataType.INT64, ir.Span.unknown())
-                ib.emit(ir.YieldStmt([add_expr, mul_expr], ir.Span.unknown()))
+                ib.set_yield([add_expr, mul_expr], ir.Span.unknown())
 
             # Get all outputs at once
             results = loop.outputs()
@@ -1015,7 +1018,7 @@ class TestIRBuilderForLoopOutput:
                 # Loop body
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
                 mul_expr = ir.Mul(prod_iter, i, DataType.INT64, ir.Span.unknown())
-                ib.emit(ir.YieldStmt([add_expr, mul_expr], ir.Span.unknown()))
+                ib.set_yield([add_expr, mul_expr], ir.Span.unknown())
 
             # Default index should be 0
             default_output = loop.output()
@@ -1043,7 +1046,7 @@ class TestIRBuilderForLoopOutput:
 
                 # Loop body
                 add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
-                ib.emit(ir.YieldStmt([add_expr], ir.Span.unknown()))
+                ib.set_yield([add_expr], ir.Span.unknown())
 
             # Try to access index out of range
             with pytest.raises(IndexError, match="Return variable index 1 out of range"):
@@ -1071,9 +1074,9 @@ class TestIRBuilderIfOutput:
             with ib.if_stmt(condition) as if_builder:
                 if_builder.return_var("result", ir.ScalarType(DataType.INT64))
 
-                ib.emit(ir.YieldStmt([one], ir.Span.unknown()))
+                ib.set_yield([one], ir.Span.unknown())
                 if_builder.else_()
-                ib.emit(ir.YieldStmt([zero], ir.Span.unknown()))
+                ib.set_yield([zero], ir.Span.unknown())
 
             # Get the output return variable
             result = if_builder.output()
@@ -1103,9 +1106,9 @@ class TestIRBuilderIfOutput:
                 if_builder.return_var("result1", ir.ScalarType(DataType.INT64))
                 if_builder.return_var("result2", ir.ScalarType(DataType.INT64))
 
-                ib.emit(ir.YieldStmt([one, two], ir.Span.unknown()))
+                ib.set_yield([one, two], ir.Span.unknown())
                 if_builder.else_()
-                ib.emit(ir.YieldStmt([zero, zero], ir.Span.unknown()))
+                ib.set_yield([zero, zero], ir.Span.unknown())
 
             # Get individual outputs
             result1 = if_builder.output(0)
@@ -1139,9 +1142,9 @@ class TestIRBuilderIfOutput:
                 if_builder.return_var("result1", ir.ScalarType(DataType.INT64))
                 if_builder.return_var("result2", ir.ScalarType(DataType.INT64))
 
-                ib.emit(ir.YieldStmt([one, two], ir.Span.unknown()))
+                ib.set_yield([one, two], ir.Span.unknown())
                 if_builder.else_()
-                ib.emit(ir.YieldStmt([zero, zero], ir.Span.unknown()))
+                ib.set_yield([zero, zero], ir.Span.unknown())
 
             # Get all outputs at once
             results = if_builder.outputs()
@@ -1375,7 +1378,7 @@ class TestIRBuilderBreakContinue:
         func = f.get_result()
         assert func is not None
         assert isinstance(func.body, ir.ForStmt)
-        assert isinstance(func.body.body, ir.BreakStmt)
+        assert isinstance(func.body.body.stmts[0], ir.BreakStmt)
 
     def test_continue_in_for_loop(self):
         """Test building a continue statement inside a for loop."""
@@ -1391,7 +1394,7 @@ class TestIRBuilderBreakContinue:
         func = f.get_result()
         assert func is not None
         assert isinstance(func.body, ir.ForStmt)
-        assert isinstance(func.body.body, ir.ContinueStmt)
+        assert isinstance(func.body.body.stmts[0], ir.ContinueStmt)
 
     def test_break_in_while_loop(self):
         """Test building a break statement inside a while loop."""
@@ -1407,7 +1410,7 @@ class TestIRBuilderBreakContinue:
         func = f.get_result()
         assert func is not None
         assert isinstance(func.body, ir.WhileStmt)
-        assert isinstance(func.body.body, ir.BreakStmt)
+        assert isinstance(func.body.body.stmts[0], ir.BreakStmt)
 
     def test_break_with_explicit_span(self):
         """Test break statement with explicit span."""
@@ -1423,9 +1426,9 @@ class TestIRBuilderBreakContinue:
 
         func = f.get_result()
         assert isinstance(func.body, ir.ForStmt)
-        assert isinstance(func.body.body, ir.BreakStmt)
-        assert func.body.body.span.filename == "test.py"
-        assert func.body.body.span.begin_line == 42
+        assert isinstance(func.body.body.stmts[0], ir.BreakStmt)
+        assert func.body.body.stmts[0].span.filename == "test.py"
+        assert func.body.body.stmts[0].span.begin_line == 42
 
     def test_continue_with_explicit_span(self):
         """Test continue statement with explicit span."""
@@ -1441,9 +1444,9 @@ class TestIRBuilderBreakContinue:
 
         func = f.get_result()
         assert isinstance(func.body, ir.ForStmt)
-        assert isinstance(func.body.body, ir.ContinueStmt)
-        assert func.body.body.span.filename == "test.py"
-        assert func.body.body.span.begin_line == 99
+        assert isinstance(func.body.body.stmts[0], ir.ContinueStmt)
+        assert func.body.body.stmts[0].span.filename == "test.py"
+        assert func.body.body.stmts[0].span.begin_line == 99
 
     def test_break_prints_correctly(self):
         """Test that break statement prints correctly via as_python()."""
@@ -1474,6 +1477,117 @@ class TestIRBuilderBreakContinue:
         func = f.get_result()
         printed = func.as_python()
         assert "continue" in printed
+
+
+class TestIRBuilderScopeMirrorDiscipline:
+    """The Python scope mirror must stay truthful across a failing close.
+
+    ``begin_scope`` appends to the mirror only on C++ success; ``end_scope``
+    must pop only on C++ success too — otherwise a rejected close (nothing
+    open, or a mismatched context on top) leaves the mirror claiming a scope
+    closed while the native builder still has it open.
+    """
+
+    def test_end_scope_with_nothing_open_raises(self):
+        ib = IRBuilder()
+        with pytest.raises(ValueError, match="not inside a scope"):
+            ib.end_scope()
+        assert ib.innermost_scope_kind() is None
+
+    def test_mismatched_end_scope_leaves_mirror_unchanged(self):
+        """A close rejected by the native builder (a for-loop context is on
+        top, not a scope) must not pop the Python-side mirror."""
+        ib = IRBuilder()
+        with ib.function("f"):
+            ib.begin_scope(ir.ScopeKind.InCore)
+            i = ib.var("i", ir.ScalarType(DataType.INT32))
+            ib.begin_for_loop(i, 0, 4, 1)
+
+            with pytest.raises(ValueError, match="not inside a scope"):
+                ib.end_scope()
+            # the mirror still reports the open InCore scope
+            assert ib.innermost_scope_kind() == ir.ScopeKind.InCore
+            assert ib.is_inside_scope(ir.ScopeKind.InCore)
+
+            # unwinding in the correct order still succeeds
+            ib.end_for_loop()
+            ib.end_scope()
+            assert ib.innermost_scope_kind() is None
+
+    def test_comm_domain_scope_updates_mirror(self):
+        ib = IRBuilder()
+        span = ir.Span("test.py", 1, 1)
+
+        with ib.function("f"):
+            with ib.comm_domain_scope([], [], "comm", span):
+                assert ib.innermost_scope_kind() == ir.ScopeKind.CommDomain
+                assert ib.is_inside_scope(ir.ScopeKind.CommDomain)
+            assert ib.innermost_scope_kind() is None
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_begin_scope_rejects_program_parent(self, native):
+        ib = NativeIRBuilder() if native else IRBuilder()
+        span = ir.Span("test.py", 1, 1)
+        ib.begin_program("P", span)
+        with pytest.raises(ValueError, match="program context"):
+            ib.begin_scope(ir.ScopeKind.InCore, span)
+        if isinstance(ib, IRBuilder):
+            assert ib.innermost_scope_kind() is None
+        assert ib.end_program(span).name == "P"
+
+    @pytest.mark.parametrize("native", [False, True])
+    @pytest.mark.parametrize("region", ["for", "while", "if"])
+    def test_begin_control_flow_rejects_program_parent(self, native, region):
+        ib = NativeIRBuilder() if native else IRBuilder()
+        span = ir.Span("test.py", 1, 1)
+        ib.begin_program("P", span)
+        if region == "for":
+            loop_var = ib.var("i", ir.ScalarType(DataType.INDEX), span)
+            zero = ir.ConstInt(0, DataType.INDEX, span)
+
+        with pytest.raises(ValueError, match="program context"):
+            if region == "for":
+                ib.begin_for_loop(loop_var, zero, zero, zero, span)
+            elif region == "while":
+                ib.begin_while_loop(ir.ConstBool(True, span), span)
+            else:
+                ib.begin_if(ir.ConstBool(True, span), span)
+        assert ib.end_program(span).name == "P"
+
+    @pytest.mark.parametrize("native", [False, True])
+    @pytest.mark.parametrize("inner_context", ["function", "if", "scope"])
+    def test_end_program_rejects_open_context(self, native, inner_context):
+        # Both public surfaces must reject a non-program stack top without
+        # consuming it, so the caller can unwind and retry in LIFO order.
+        ib = NativeIRBuilder() if native else IRBuilder()
+        span = ir.Span("test.py", 1, 1)
+        ib.begin_program("P", span)
+        ib.begin_function("f", span)
+        if inner_context == "if":
+            ib.begin_if(ir.ConstBool(True, span), span)
+        elif inner_context == "scope":
+            ib.begin_scope(ir.ScopeKind.InCore, span)
+
+        with pytest.raises(ValueError, match="directly in program context"):
+            ib.end_program(span)
+
+        if inner_context == "if":
+            ib.end_if(span)
+        elif inner_context == "scope":
+            ib.end_scope(span)
+        ib.end_function(span)
+        assert ib.end_program(span).name == "P"
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_begin_program_rejects_open_function(self, native):
+        ib = NativeIRBuilder() if native else IRBuilder()
+        span = ir.Span("test.py", 1, 1)
+        ib.begin_function("f", span)
+        with pytest.raises(ValueError, match="empty builder context"):
+            ib.begin_program("P", span)
+        assert ib.end_function(span).name == "f"
+        ib.begin_program("P", span)
+        assert ib.end_program(span).name == "P"
 
 
 if __name__ == "__main__":

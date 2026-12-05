@@ -23,7 +23,7 @@ from pypto.runtime import RunConfig
 
 def _compile(program, auto_deps):
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     pm = PassManager.get_strategy(OptimizationStrategy.Default, analyze_auto_scopes_for_deps=auto_deps)
     result = pm.run_passes(program)
     return result, _generate_orch_code(result)
@@ -187,7 +187,7 @@ def test_codegen_rejects_dynamic_launch_when_legalization_was_omitted():
             return out
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     program = passes.normalize_return_order()(passes.convert_to_ssa()(Program))
     with pytest.raises(pypto.InternalError, match="Run LegalizeSpmdLaunches"):
         _generate_orch_code(program)
@@ -356,7 +356,11 @@ def test_dynamic_spmd_branch_writebacks_preserve_preallocated_buffer(platform, t
     assert not diagnostics, [diagnostic.message for diagnostic in diagnostics]
     code = (compiled.output_dir / "orchestration" / "branch_buffer_identity.cpp").read_text()
     assert code.count(".launch_spec.set_block_num(") == 2
-    assert code.count("} else {") == 2
+    # Both submissions guard the dynamic block count. The first joins the
+    # preallocated context on both paths; the consumer has no outgoing phi.
+    assert code.count("if ((0 < n_dim))") == 2
+    assert code.count("} else {") == 1
+    assert len(re.findall(r"\b(context\w*) = context;", code)) == 2
     assert list(compiled.output_dir.rglob("*.pto"))
 
 

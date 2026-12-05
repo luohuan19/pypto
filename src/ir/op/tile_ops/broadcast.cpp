@@ -78,12 +78,16 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name << " requires second argument's last dimension to be 1, but got "
       << FormatShape(row_shape);
 
-  // Second-to-last dimension (rows) must match
+  // A block-aligned coefficient tile can have extra physical rows; the
+  // instruction iterates over the matrix's valid rows.
+  const auto tile_valid = GetValidShape(tile_type);
   auto tile_rows_const = As<ConstInt>(tile_shape[tile_shape.size() - 2]);
   auto row_rows_const = As<ConstInt>(row_shape[row_shape.size() - 2]);
 
-  if (tile_rows_const && row_rows_const) {
-    CHECK(tile_rows_const->value_ == row_rows_const->value_)
+  if (tile_rows_const && row_rows_const && tile_rows_const->value_ != row_rows_const->value_) {
+    const auto row_valid = GetValidShape(row_type);
+    CHECK(ProveValidExtentEqual(tile_valid[tile_valid.size() - 2], row_valid[row_valid.size() - 2]) ==
+          ProofResult::kTrue)
         << "The operator " << op_name
         << " requires matching row dimensions, but got tile rows=" << tile_rows_const->value_
         << " and row_vec rows=" << row_rows_const->value_;
@@ -97,7 +101,7 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
   // Output has the same shape as the main tile, inheriting pad and blayout from src0.
   // Broadcast ops preserve the main tile's valid_shape (issue #1450; same class as #1370 for unary ops).
   TileView tile_view;
-  tile_view.valid_shape = GetValidShape(tile_type);
+  tile_view.valid_shape = tile_valid;
   InheritTileViewLayout(tile_view, tile_type);
   return std::make_shared<TileType>(tile_shape, *result_dtype, std::nullopt, tile_view);
 }
@@ -266,6 +270,7 @@ REGISTER_OP("tile.row_expand")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand");
@@ -283,6 +288,7 @@ REGISTER_OP("tile.row_expand_sub")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_sub");
@@ -300,6 +306,7 @@ REGISTER_OP("tile.row_expand_div")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_div");
@@ -317,6 +324,7 @@ REGISTER_OP("tile.row_expand_mul")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_mul");
@@ -356,6 +364,7 @@ REGISTER_OP("tile.row_expand_max")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_max");
@@ -373,6 +382,7 @@ REGISTER_OP("tile.row_expand_min")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_min");
@@ -390,6 +400,7 @@ REGISTER_OP("tile.row_expand_expdif")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_expdif");
@@ -406,6 +417,7 @@ REGISTER_OP("tile.col_expand")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand");
@@ -423,6 +435,7 @@ REGISTER_OP("tile.col_expand_mul")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_mul");
@@ -440,6 +453,7 @@ REGISTER_OP("tile.col_expand_add")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_add");
@@ -457,6 +471,7 @@ REGISTER_OP("tile.col_expand_div")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_div");
@@ -474,6 +489,7 @@ REGISTER_OP("tile.col_expand_sub")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_sub");
@@ -491,6 +507,7 @@ REGISTER_OP("tile.col_expand_max")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_max");
@@ -508,6 +525,7 @@ REGISTER_OP("tile.col_expand_min")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_min");
@@ -525,6 +543,7 @@ REGISTER_OP("tile.col_expand_expdif")
     // The broadcast vector (arg 1) is re-read for every output row/col, so the
     // output must not alias its buffer (it would clobber the vector mid-op).
     .forbid_output_alias(1)
+    .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileColExpandType(args, kwargs, "tile.col_expand_expdif");

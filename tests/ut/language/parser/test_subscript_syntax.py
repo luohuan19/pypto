@@ -15,8 +15,8 @@ from typing import cast
 import pypto.language as pl
 import pytest
 from pypto import ir
+from pypto.language.diagnostics import UnsupportedFeatureError
 from pypto.language.parser.diagnostics import ParserTypeError
-from pypto.language.parser.diagnostics.exceptions import UnsupportedFeatureError
 
 _OP_TILE_SLICE = ir.get_op("tile.slice").name
 
@@ -435,7 +435,7 @@ class TestTupleSubscript:
         assert len(for_stmt.iter_args) == 1
         assert len(for_stmt.return_vars) == 1
 
-        loop_body = for_stmt.body
+        loop_body = for_stmt.body.stmts
         assert isinstance(loop_body, ir.SeqStmts)
         slice_call = next(
             s.value for s in loop_body.stmts if isinstance(s, ir.AssignStmt) and isinstance(s.value, ir.Call)

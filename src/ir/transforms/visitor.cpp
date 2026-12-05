@@ -86,7 +86,7 @@ void IRVisitor::VisitExpr_(const CallPtr& op) {
     VisitExpr(op->args_[i]);
   }
   // Reference-typed attrs name Vars defined elsewhere in the IR — ``deps=[tid]``,
-  // ``dumps=[t]`` / ``pl.dump_tag``, ``device=``, an SPMD ``core_num``. They are
+  // ``dumps=[t]`` / ``pl.dump_tag``, ``worker=``, an SPMD ``core_num``. They are
   // real uses: without visiting them a scalar assigned only to size a launch
   // looks dead, gets eliminated, and leaves the attr dangling. Dispatch on the
   // stored type (see ``ForEachAttrExpr``) so a key nobody thought to enumerate
@@ -128,7 +128,7 @@ void IRVisitor::VisitExpr_(const SubmitPtr& op) {
   // must walk them too so unused-var / def-use / SSA-liveness analyses do not
   // silently drop a Var referenced only through an attr. Type-dispatched, so
   // this arm no longer diverges from the Call arm the way the old key lists did
-  // (``kAttrDevice`` was walked on a Call but not here).
+  // (the legacy device-placement attr was walked on a Call but not here).
   for (const auto& [k, v] : op->attrs_) {
     ForEachAttrExpr(v, [this](const ExprPtr& e) { VisitExpr(e); });
   }
@@ -209,22 +209,17 @@ void IRVisitor::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->condition_, op->span_) << "IfStmt has null condition";
   VisitExpr(op->condition_);
   INTERNAL_CHECK_SPAN(op->then_body_, op->span_) << "IfStmt has null then_body";
-  VisitStmt(op->then_body_);
-  if (op->else_body_.has_value()) {
-    INTERNAL_CHECK_SPAN(*op->else_body_, op->span_) << "IfStmt has null else_body";
-    VisitStmt(*op->else_body_);
-  }
+  VisitControlFlowBody(op->then_body_);
+  VisitControlFlowBody(op->else_body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "IfStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
   }
 }
 
-void IRVisitor::VisitStmt_(const YieldStmtPtr& op) {
-  for (size_t i = 0; i < op->value_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->value_[i], op->span_) << "YieldStmt has null value at index " << i;
-    VisitExpr(op->value_[i]);
-  }
+void IRVisitor::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  VisitStmt(body->stmts_);
+  for (const auto& value : body->yield_values_) VisitExpr(value);
 }
 
 void IRVisitor::VisitStmt_(const ReturnStmtPtr& op) {
@@ -248,7 +243,7 @@ void IRVisitor::VisitStmt_(const ForStmtPtr& op) {
     VisitExpr(op->iter_args_[i]);
   }
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "ForStmt has null body";
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "ForStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
@@ -263,7 +258,7 @@ void IRVisitor::VisitStmt_(const WhileStmtPtr& op) {
     VisitExpr(op->iter_args_[i]);
   }
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "WhileStmt has null body";
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "WhileStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
@@ -303,6 +298,13 @@ void IRVisitor::VisitStmt_(const ClusterScopeStmtPtr& op) {
 
 void IRVisitor::VisitStmt_(const GraphScopeStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "GraphScopeStmt has null body";
+  // A ``pl.dump_tag`` / ``dumps=`` puts ``kAttrDumpVars`` on this scope too.
+  VisitScopeAttrs(op);
+  VisitStmt(op->body_);
+}
+
+void IRVisitor::VisitStmt_(const RegScopeStmtPtr& op) {
+  INTERNAL_CHECK_SPAN(op->body_, op->span_) << "RegScopeStmt has null body";
   // A ``pl.dump_tag`` / ``dumps=`` puts ``kAttrDumpVars`` on this scope too.
   VisitScopeAttrs(op);
   VisitStmt(op->body_);
@@ -364,6 +366,18 @@ void IRVisitor::VisitStmt_(const BreakStmtPtr& op) {}
 void IRVisitor::VisitStmt_(const ContinueStmtPtr& op) {}
 
 void IRVisitor::VisitStmt_(const InlineStmtPtr& op) {}
+
+void IRVisitor::VisitStmt_(const SimtScopeStmtPtr& op) {
+  for (const auto& var : op->private_scalars_) VisitExpr(var);
+  for (const auto& dim : op->block_dims_) VisitExpr(dim);
+  VisitStmt(op->body_);
+}
+
+void IRVisitor::VisitStmt_(const SimtLaunchStmtPtr& op) {
+  for (const auto& dim : op->block_dims_) VisitExpr(dim);
+  for (const auto& arg : op->args_) VisitExpr(arg);
+  for (const auto& result : op->results_) VisitExpr(result);
+}
 
 void IRVisitor::VisitStmt_(const StmtPtr& op) {}
 
