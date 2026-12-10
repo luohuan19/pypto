@@ -90,6 +90,34 @@ void CheckSignalDistributedTensor(const DistributedTensorTypePtr& signal_type, c
       << op_name << " signal must be a rank-1 DistributedTensor, got rank " << signal_type->shape_.size();
 }
 
+/// Signal + `core_num` contract shared by every HOST builtin whose kernel
+/// partitions work across `block_idx`/`block_num` the way `#2160`'s mesh
+/// AllReduce does (RFC #2521 lane K's block-indexed signal-lane pattern,
+/// generalized beyond allreduce by plan 85/B6b): signal is INT32, rank-1
+/// `[world_size]` (only valid when `core_num == 1`, one shared lane) or
+/// rank-2 `[world_size, signal_stride]` with `signal_stride >= core_num` (one
+/// lane per block). Originally inlined in `DeduceBuiltinTensorAllReduceType`;
+/// factored out so a collective gaining multicore reuses it instead of
+/// re-deriving it (`core-development.md` DRY).
+void CheckMulticoreCollectiveSignal(const DistributedTensorTypePtr& signal_type, int64_t core_num,
+                                    const std::string& op_name) {
+  CHECK(signal_type) << op_name << " signal must be a DistributedTensor";
+  CHECK(signal_type->dtype_ == DataType::INT32)
+      << op_name << " signal dtype must be INT32, got " << signal_type->dtype_.ToString();
+  CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
+      << op_name << " signal must be rank-1 [world_size] or rank-2 [world_size, signal_stride], got rank "
+      << signal_type->shape_.size();
+  CHECK(signal_type->shape_.size() == 2 || core_num == 1)
+      << op_name << " rank-1 signal is valid only when core_num=1, got core_num=" << core_num;
+  if (signal_type->shape_.size() == 2) {
+    auto second_extent = As<ConstInt>(signal_type->shape_[1]);
+    CHECK(second_extent) << op_name << " rank-2 signal shape[1] must be a compile-time constant";
+    CHECK(second_extent->value_ >= core_num)
+        << op_name << " rank-2 signal shape[1] (" << second_extent->value_ << ") must be at least core_num ("
+        << core_num << ")";
+  }
+}
+
 // ============================================================================
 // builtin.tensor.allreduce
 // ============================================================================
@@ -106,24 +134,9 @@ TypePtr DeduceBuiltinTensorAllReduceType(const std::vector<ExprPtr>& args,
   auto src_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK(src_type) << kOpName << " src must be a DistributedTensor, got " << args[0]->GetType()->TypeName();
   auto signal_type = As<DistributedTensorType>(args[1]->GetType());
-  CHECK(signal_type) << kOpName << " signal must be a DistributedTensor, got "
-                     << args[1]->GetType()->TypeName();
-  CHECK(signal_type->dtype_ == DataType::INT32)
-      << kOpName << " signal dtype must be INT32, got " << signal_type->dtype_.ToString();
-  CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
-      << kOpName << " signal must be rank-1 [world_size] or rank-2 [world_size, signal_stride], got rank "
-      << signal_type->shape_.size();
   auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
   CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
-  CHECK(signal_type->shape_.size() == 2 || core_num == 1)
-      << kOpName << " rank-1 signal is valid only when core_num=1, got core_num=" << core_num;
-  if (signal_type->shape_.size() == 2) {
-    auto second_extent = As<ConstInt>(signal_type->shape_[1]);
-    CHECK(second_extent) << kOpName << " rank-2 signal shape[1] must be a compile-time constant";
-    CHECK(second_extent->value_ >= core_num)
-        << kOpName << " rank-2 signal shape[1] (" << second_extent->value_ << ") must be at least core_num ("
-        << core_num << ")";
-  }
+  CheckMulticoreCollectiveSignal(signal_type, core_num, kOpName);
 
   auto op_value = GetRequiredKwarg<int>(kwargs, "op", kOpName);
   auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
@@ -293,6 +306,9 @@ TypePtr DeduceTensorBroadcastType(const std::vector<ExprPtr>& args,
   auto root_value = GetRequiredKwarg<int>(kwargs, "root", "pld.tensor.broadcast");
   CHECK(root_value >= 0) << "pld.tensor.broadcast root rank must be non-negative, got " << root_value;
 
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
+  CHECK(core_num > 0) << "pld.tensor.broadcast core_num must be positive, got " << core_num;
+
   // Result type: same as target (in-place rebind — every rank's slot now
   // holds root's data).
   return args[0]->GetType();
@@ -306,13 +322,16 @@ REGISTER_OP("pld.tensor.broadcast")
         "`target` is a window-bound DistributedTensor (each rank writes its own data before the "
         "call; root's data is read and replicated by all non-root ranks). `signal` is a "
         "window-bound INT32 matrix used as the cross-rank barrier. `root` (int kwarg) selects "
-        "the source rank. InCore path: lowered to notify-all/wait-all + remote_load from root "
-        "by LowerCompositeOps. HOST builtin path: lowered to builtin.tensor.broadcast per chip "
-        "by LowerHostTensorCollectives.")
+        "the source rank. `core_num` (int kwarg, default 1) is the number of AIV blocks used by "
+        "a HOST builtin broadcast (RFC #2521 plan 85/B6b, mirroring allreduce's #2160 multicore); "
+        "InCore calls must keep this at 1. InCore path: lowered to notify-all/wait-all + "
+        "remote_load from root by LowerCompositeOps. HOST builtin path: lowered to "
+        "builtin.tensor.broadcast per chip by LowerHostTensorCollectives.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
     .set_attr<int>("root")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     // Composite collective — target is read on the root and written on every rank; signal is notify+wait.
     .set_arg_effect(0, ArgEffect::ReadWrite)
@@ -343,7 +362,12 @@ void CheckDimAgreesIfStatic(const ExprPtr& lhs, const ExprPtr& rhs, const std::s
 
 TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  (void)kwargs;
+  const auto engine =
+      static_cast<CommEngine>(GetKwargOr<int>(kwargs, "engine", static_cast<int>(CommEngine::kDefault)));
+  CHECK(engine == CommEngine::kDefault || IsCcuEngine(engine))
+      << "pld.tensor.allgather engine must be CommEngine.Default, CommEngine.CCU_SCHED or CommEngine.CCU_MS, "
+         "got "
+      << static_cast<int>(engine);
   CHECK(args.size() == 3) << "pld.tensor.allgather requires exactly 3 args (input, target, signal), but got "
                           << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
@@ -435,6 +459,7 @@ REGISTER_OP("pld.tensor.allgather")
                   "window (HOST) (Input)")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] — gathered result in-place (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
+    .set_attr<int>("engine")
     .no_memory_spec()
     // notify+wait.
     // Composite collective — the data destination is overwritten, not updated:
@@ -625,8 +650,9 @@ void CheckAllToAllVCoreNumType(const ExprPtr& core_num, const char* op_name) {
   }
 }
 
-TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
-                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
+TypePtr DeduceTensorAllToAllVTypeImpl(const std::vector<ExprPtr>& args,
+                                      const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                      bool indexed) {
   // core_num is the 6th *operand*, never a kwarg. The op used to declare it as
   // `.set_attr<int>("core_num")`; a caller passing it that way would be silently
   // ignored here while lowering read the operand, and the printer would emit
@@ -639,9 +665,9 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
                                 "argument; pass it as the 6th positional operand "
                                 "(int | Scalar[INDEX])";
   }
-  CHECK(args.size() == 6) << "pld.tensor.all_to_all_v requires 6 args "
-                             "(input, target, signal, send_counts, recv_counts, core_num), but got "
-                          << args.size();
+  CHECK(args.size() == (indexed ? 7 : 6))
+      << (indexed ? "indexed_all_to_all_v requires 7 operands, got " : "all_to_all_v requires 6 args, got ")
+      << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
     CHECK(args[i]) << "pld.tensor.all_to_all_v positional argument #" << i << " must not be null";
   }
@@ -657,7 +683,7 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
   // The InCore composite rail requires a compile-time core_num == 1;
   // LowerCompositeOps enforces that, so this deducer only rejects a
   // statically-provable non-positive value no rail could ever honour.
-  CheckAllToAllVCoreNumType(args[5], "pld.tensor.all_to_all_v");
+  CheckAllToAllVCoreNumType(args.back(), "pld.tensor.all_to_all_v");
 
   // input: flattened send buffer [NR*MAX_RECV, SIZE] — Tensor or DistributedTensor
   // (same Tensor-like contract as symmetric all_to_all / send_counts).
@@ -677,8 +703,10 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
       << " dims";
   // Dim 0 (NR*MAX_RECV): must agree when both are static; dim 1 (SIZE) is a
   // literal, so use a strict structural check (same pattern as symmetric all_to_all).
-  CheckDimAgreesIfStatic(target_type->shape_[0], input_type->shape_[0], "pld.tensor.all_to_all_v", "target",
-                         "input");
+  if (!indexed) {
+    CheckDimAgreesIfStatic(target_type->shape_[0], input_type->shape_[0], "pld.tensor.all_to_all_v", "target",
+                           "input");
+  }
   CHECK(AreExprsEqual(target_type->shape_[1], input_type->shape_[1]))
       << "pld.tensor.all_to_all_v target SIZE must equal input SIZE";
   CHECK(target_type->dtype_ == input_type->dtype_)
@@ -752,6 +780,38 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
       << "pld.tensor.all_to_all_v signal dim 0 (" << signal_dim0->value_ << ") must divide target dim 0 ("
       << target_dim0->value_ << ")";
 
+  if (indexed) {
+    CheckSupportedAllToAllVBuiltinVariant(input_type->dtype_, "indexed_all_to_all_v");
+    auto index_type = AsTensorTypeLike(args[5]->GetType());
+    CHECK(index_type && index_type->dtype_ == DataType::INT32 && index_type->shape_.size() == 2)
+        << "indexed_all_to_all_v index must be INT32 [P, C]";
+    auto p = As<ConstInt>(index_type->shape_[0]);
+    auto c = As<ConstInt>(index_type->shape_[1]);
+    auto n = As<ConstInt>(input_type->shape_[0]);
+    auto h = As<ConstInt>(input_type->shape_[1]);
+    CHECK(p && c && p->value_ == signal_dim0->value_ && c->value_ > 0 && c->value_ <= INT32_MAX &&
+          c->value_ == target_dim0->value_ / signal_dim0->value_)
+        << "indexed_all_to_all_v index must have static shape [P, target.rows / P], C in [1, INT32_MAX]";
+    CHECK(n && n->value_ > 0 && n->value_ <= INT32_MAX && h && h->value_ > 0 &&
+          h->value_ <= static_cast<int64_t>(UINT32_MAX / input_type->dtype_.GetByte()))
+        << "indexed_all_to_all_v requires static positive input [Nmax, H], Nmax <= INT32_MAX and row bytes "
+           "<= UINT32_MAX";
+    CheckStaticContiguousPayload(index_type, "index");
+    for (size_t i = 0; i < 5; ++i) {
+      CHECK(args[5].get() != args[i].get()) << "indexed_all_to_all_v index must not alias another operand";
+    }
+    // Barrier updates and receive-count stores must not overwrite send counts
+    // or each other. Provenance of distinct L2 parameters remains caller-owned.
+    constexpr const char* kControlNames[] = {"signal", "send_counts", "recv_counts"};
+    for (size_t i = 2; i < 5; ++i) {
+      for (size_t j = i + 1; j < 5; ++j) {
+        CHECK_SPAN(args[i].get() != args[j].get(), args[j]->span_)
+            << "indexed_all_to_all_v " << kControlNames[i - 2] << " and " << kControlNames[j - 2]
+            << " must be distinct buffers";
+      }
+    }
+  }
+
   // send_counts: per-destination row counts, read at runtime by the lowering
   // (``tensor.read``) and used for two distinct things — it sizes the TPUT
   // transfer extent (so only the payload crosses the wire, not the full
@@ -785,14 +845,18 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
   // skip the unwritten holes at the tail of each source's MAX_RECV slot.  The
   // hand-written builtin kernel fills it by pulling ONE scalar word per peer
   // from that peer's own ``send_counts`` window (non-cacheable ld_dev read,
-  // clamped reader-side); only the builtin rails avoid cross-rank writes into
-  // ``recv_counts``.  The InCore composite rail is unchanged by this
-  // redesign: it still publishes ``clamp(send_counts[dest], 0, MAX_RECV)``
-  // with ``pld.system.notify`` (Set) into every peer's
-  // ``recv_counts[my_rank, 0]``, i.e. a cross-rank write.
-  auto recv_type = As<DistributedTensorType>(args[4]->GetType());
-  CHECK(recv_type) << "pld.tensor.all_to_all_v recv_counts must be a DistributedTensor (window-bound), got "
-                   << args[4]->GetType()->TypeName();
+  // clamped reader-side). The InCore composite rail atomically resets each
+  // receiver's own counts, rendezvous-barriers, then publishes the clamped
+  // count with AtomicAdd into every peer's recv_counts[my_rank, 0]. A second
+  // barrier completes the exchange. Using atomics for both phases prevents
+  // cache-line write-back from clobbering adjacent count or signal cells.
+  // The indexed L2 kernel only writes receive counts locally, so it can
+  // accept an ordinary Tensor.
+  auto recv_type = AsTensorTypeLike(args[4]->GetType());
+  CHECK(recv_type && (indexed || As<DistributedTensorType>(args[4]->GetType())))
+      << (indexed ? "indexed_all_to_all_v recv_counts must be a Tensor or DistributedTensor, got "
+                  : "pld.tensor.all_to_all_v recv_counts must be a DistributedTensor (window-bound), got ")
+      << args[4]->GetType()->TypeName();
   CHECK(recv_type->dtype_ == DataType::INT32)
       << "pld.tensor.all_to_all_v recv_counts must have INT32 element type, got dtype "
       << recv_type->dtype_.ToString();
@@ -820,6 +884,16 @@ TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
   return target_type;
 }
 
+TypePtr DeduceTensorAllToAllVType(const std::vector<ExprPtr>& args,
+                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  return DeduceTensorAllToAllVTypeImpl(args, kwargs, false);
+}
+
+TypePtr DeduceIndexedAllToAllVType(const std::vector<ExprPtr>& args,
+                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  return DeduceTensorAllToAllVTypeImpl(args, kwargs, true);
+}
+
 }  // namespace
 
 REGISTER_OP("pld.tensor.all_to_all_v")
@@ -841,8 +915,9 @@ REGISTER_OP("pld.tensor.all_to_all_v")
         "rest: the hand-written builtin kernel pulls ONE scalar word per peer from "
         "that peer's own ``send_counts`` window after BARRIER A (a non-cacheable "
         "read) and clamps the value reader-side, while the InCore composite rail "
-        "publishes the clamped count into peer ``dest``'s ``recv_counts[my_rank, 0]`` "
-        "via ``pld.system.notify`` (Set).  "
+        "atomically resets receiver-owned counts, rendezvous-barriers, then publishes "
+        "the clamped count into peer ``dest``'s ``recv_counts[my_rank, 0]`` via "
+        "``pld.system.notify`` (AtomicAdd) before a completion barrier.  "
         "Returns the target window so the caller can read back via "
         "``tile.load`` — same pattern as the symmetric "
         "``pld.tensor.all_to_all`` intrinsic.")
@@ -853,8 +928,9 @@ REGISTER_OP("pld.tensor.all_to_all_v")
                   "Window-bound DistributedTensor [NR*MAX_RECV, SIZE] — staging area for exchange (InOut)")
     .add_argument("signal",
                   "Window-bound INT32 DistributedTensor [NR, 1] used as a credit-based cross-rank "
-                  "barrier (InOut); reusable across sequential calls (zero-initialise once; do not "
-                  "reset); calls inside for/while loops are not supported yet")
+                  "barrier (InOut); reusable across sequential calls and rank-uniform InCore "
+                  "for/while loops (zero-initialise once; do not reset). HOST orchestrators reject "
+                  "such loops because loop-carried comm-domain window lifetime management is not modeled")
     .add_argument("send_counts",
                   "INT32 Tensor [NR] or [NR, 1] — rows to send to each destination, read at "
                   "runtime and clamped to MAX_RECV (Input). On the HOST/CHIP builtin rails it "
@@ -877,7 +953,9 @@ REGISTER_OP("pld.tensor.all_to_all_v")
     // both: written by the notify phase and read by the wait phase.
     .set_arg_effect(1, ArgEffect::Write)
     .set_arg_effect(2, ArgEffect::ReadWrite)
-    .set_arg_effect(4, ArgEffect::Write)
+    // The InCore reset reads and atomically updates each receive count before
+    // publication, even though the final value overwrites its incoming value.
+    .set_arg_effect(4, ArgEffect::ReadWrite)
     .f_deduce_type(DeduceTensorAllToAllVType);
 
 // ============================================================================
@@ -913,6 +991,9 @@ TypePtr DeduceTensorReduceScatterType(const std::vector<ExprPtr>& args,
   CHECK(op_value >= static_cast<int>(ReduceOp::kSum) && op_value <= static_cast<int>(ReduceOp::kProd))
       << "pld.tensor.reduce_scatter op must be ReduceOp.Sum, Max, Min, or Prod (got int " << op_value << ")";
 
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
+  CHECK(core_num > 0) << "pld.tensor.reduce_scatter core_num must be positive, got " << core_num;
+
   // Result type: same as target (in-place rebind — rank r's row now holds
   // the reduced chunk r).
   return args[0]->GetType();
@@ -926,14 +1007,17 @@ REGISTER_OP("pld.tensor.reduce_scatter")
         "rank receives one reduced chunk. `target` has shape [NR, SIZE] — each rank stages "
         "all NR chunks before the call. After the call, rank r's row [r, 0:SIZE] holds the "
         "reduced value of chunk r. `signal` is a window-bound INT32 matrix for the cross-rank "
-        "barrier. `op` selects the reduction operator (Sum, Max, Min, Prod). "
-        "InCore path: lowered to a 5-phase decomposition by LowerCompositeOps. "
+        "barrier. `op` selects the reduction operator (Sum, Max, Min, Prod). `core_num` (int "
+        "kwarg, default 1) is the number of AIV blocks used by a HOST builtin reduce_scatter "
+        "(RFC #2521 plan 85/B6b, mirroring allreduce's #2160 multicore); InCore calls must keep "
+        "this at 1. InCore path: lowered to a 5-phase decomposition by LowerCompositeOps. "
         "HOST builtin path: lowered to builtin.tensor.reduce_scatter per chip by "
         "LowerHostTensorCollectives.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
     .set_attr<int>("op")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     // Composite collective — same five-phase shape as allreduce.
     .set_arg_effect(0, ArgEffect::ReadWrite)
@@ -989,7 +1073,9 @@ TypePtr DeduceBuiltinTensorBroadcastType(const std::vector<ExprPtr>& args,
   auto target_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK(target_type) << kOpName << " target must be a DistributedTensor, got "
                      << args[0]->GetType()->TypeName();
-  CheckSignalDistributedTensor(As<DistributedTensorType>(args[1]->GetType()), kOpName);
+  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
+  CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
+  CheckMulticoreCollectiveSignal(As<DistributedTensorType>(args[1]->GetType()), core_num, kOpName);
   auto root_value = GetRequiredKwarg<int>(kwargs, "root", kOpName);
   CHECK(root_value >= 0) << kOpName << " root rank must be non-negative, got " << root_value;
   auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
@@ -1009,6 +1095,7 @@ REGISTER_OP("builtin.tensor.broadcast")
     .add_argument("signal", "Window-bound INT32 DistributedTensor signal buffer")
     .set_attr<int>("root")
     .set_attr<DataType>("dtype")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     .set_internal_only(true)
     .set_template_dir(":pypto.runtime.builtins.collectives.broadcast")
@@ -1038,7 +1125,9 @@ TypePtr DeduceBuiltinTensorReduceScatterType(const std::vector<ExprPtr>& args,
                      << args[0]->GetType()->TypeName();
   CHECK(target_type->shape_.size() == 2)
       << kOpName << " target must be 2D [NR, SIZE], got " << target_type->shape_.size() << " dims";
-  CheckSignalDistributedTensor(As<DistributedTensorType>(args[1]->GetType()), kOpName);
+  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
+  CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
+  CheckMulticoreCollectiveSignal(As<DistributedTensorType>(args[1]->GetType()), core_num, kOpName);
   auto op_value = GetRequiredKwarg<int>(kwargs, "op", kOpName);
   auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
   CHECK(dtype == target_type->dtype_)
@@ -1057,6 +1146,7 @@ REGISTER_OP("builtin.tensor.reduce_scatter")
     .add_argument("signal", "Window-bound INT32 DistributedTensor signal buffer")
     .set_attr<int>("op")
     .set_attr<DataType>("dtype")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     .set_internal_only(true)
     .set_template_dir(":pypto.runtime.builtins.collectives.reduce_scatter")
@@ -1420,6 +1510,23 @@ REGISTER_OP("builtin.tensor.all_to_all_v")
     .set_arg_effect(2, ArgEffect::ReadWrite)
     .set_arg_effect(4, ArgEffect::Write)
     .f_deduce_type(DeduceBuiltinTensorAllToAllVType);
+
+REGISTER_OP("pld.tensor.indexed_all_to_all_v")
+    .set_description("A5 URMA indexed row exchange, L2 only; valid counts and indices required.")
+    .set_op_category("DistributedOp")
+    .add_argument("input", "Original packed rows [Nmax,H]")
+    .add_argument("target", "Receive window [P*C,H], partitioned by source")
+    .add_argument("signal", "INT32 barrier window [P,S], zero-initialize once")
+    .add_argument("send_counts", "INT32 window [P] or [P,1], counts in [0,C]")
+    .add_argument("recv_counts", "INT32 local receive counts [P,1]")
+    .add_argument("index", "Local INT32 [P,C], valid prefixes select input rows")
+    .add_argument("core_num", "Requested positive AIV count; AIVs beyond P help self copies")
+    .set_template_dir(":pypto.runtime.builtins.collectives.indexed_all_to_all_v")
+    .no_memory_spec()
+    .set_arg_effect(1, ArgEffect::Write)
+    .set_arg_effect(2, ArgEffect::ReadWrite)
+    .set_arg_effect(4, ArgEffect::Write)
+    .f_deduce_type(DeduceIndexedAllToAllVType);
 
 }  // namespace ir
 }  // namespace pypto

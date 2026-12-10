@@ -13,6 +13,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +37,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/narrow_loop_carry.h"
+#include "pypto/ir/transforms/utils/ssa_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
@@ -79,14 +81,21 @@ class TypeCollector : public IRVisitor {
   }
 
  protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    types[op->var_.get()] = GetAuthoritativeAssignmentType(op->var_->GetType(), op->value_);
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    for (const auto& result : op->results_) types[result.get()] = result->GetType();
   }
-  void VisitStmt_(const ForStmtPtr& op) override { VisitStmt(op->body_); }
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitStmt(op->body_); }
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    auto lhs_type = op->var_->GetType();
+    if (types.count(op->var_.get()) && GetTypeMemRef(lhs_type)) {
+      lhs_type = CloneTypeWithMemRef(lhs_type, std::nullopt);
+    }
+    types[op->var_.get()] = GetAuthoritativeAssignmentType(lhs_type, op->value_);
+  }
+  void VisitStmt_(const ForStmtPtr& op) override { VisitControlFlowBody(op->body_); }
+  void VisitStmt_(const WhileStmtPtr& op) override { VisitControlFlowBody(op->body_); }
   void VisitStmt_(const IfStmtPtr& op) override {
-    VisitStmt(op->then_body_);
-    if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
   }
   void VisitStmt_(const SeqStmtsPtr& op) override {
     for (const auto& s : op->stmts_) VisitStmt(s);
@@ -102,6 +111,7 @@ class UseCollector : public IRVisitor {
   void CollectExpr(const ExprPtr& expr) {
     if (expr) VisitExpr(expr);
   }
+  void CollectScopeAttrs(const ScopeStmtPtr& scope) { VisitScopeAttrs(scope); }
 
  protected:
   void VisitVarLike_(const VarPtr& op) override {
@@ -121,11 +131,48 @@ class UseCollector : public IRVisitor {
 // Returns raw Var* pointers (pointer identity = variable identity).
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Only assignments guaranteed to execute can kill a later use. In particular,
+// a loop's explicit results are defined even when its body runs zero times.
+// Accumulate straight-line regions into one set: copying each nested region's
+// definitions into its parent would repeatedly walk the same descendants.
+static void CollectDefiniteDefs(const StmtPtr& stmt, std::unordered_set<const Var*>& defs) {
+  if (auto op = As<SeqStmts>(stmt)) {
+    for (const auto& child : op->stmts_) CollectDefiniteDefs(child, defs);
+    return;
+  }
+  if (auto op = As<ScopeStmt>(stmt)) {
+    CollectDefiniteDefs(op->body_, defs);
+    return;
+  }
+
+  defs.merge(var_collectors::CollectStmtDefinedVars(stmt));
+  if (auto op = As<IfStmt>(stmt); op && op->HasElse()) {
+    // Implicit rebindings are definite only when both branches define them.
+    // Intersect by scanning the smaller summary; union-only regions above
+    // never materialize or copy a separate set.
+    std::unordered_set<const Var*> then_defs;
+    std::unordered_set<const Var*> else_defs;
+    CollectDefiniteDefs(op->then_body_->stmts_, then_defs);
+    CollectDefiniteDefs(op->else_body_->stmts_, else_defs);
+    if (then_defs.size() > else_defs.size()) then_defs.swap(else_defs);
+    std::copy_if(then_defs.begin(), then_defs.end(), std::inserter(defs, defs.end()),
+                 [&else_defs](const Var* var) { return else_defs.count(var) != 0; });
+  }
+}
+
 // Forward declaration for mutual recursion
-static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr>& stmts);
+static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr>& stmts,
+                                                       const std::vector<ExprPtr>& yields = {});
 
 static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
   if (!stmt) return {};
+
+  if (auto op = As<SimtLaunchStmt>(stmt)) {
+    UseCollector uc;
+    for (const auto& dim : op->block_dims_) uc.CollectExpr(dim);
+    for (const auto& arg : op->args_) uc.CollectExpr(arg);
+    return uc.used;
+  }
 
   if (auto op = As<AssignStmt>(stmt)) {
     UseCollector uc;
@@ -142,11 +189,7 @@ static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
     for (const auto& v : op->value_) uc.CollectExpr(v);
     return uc.used;
   }
-  if (auto op = As<YieldStmt>(stmt)) {
-    UseCollector uc;
-    for (const auto& v : op->value_) uc.CollectExpr(v);
-    return uc.used;
-  }
+
   if (auto op = As<SeqStmts>(stmt)) {
     return ComputeSeqLiveIn(op->stmts_);
   }
@@ -156,7 +199,7 @@ static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
     uc.CollectExpr(op->stop_);
     uc.CollectExpr(op->step_);
     for (const auto& ia : op->iter_args_) uc.CollectExpr(ia->initValue_);
-    auto body_li = ComputeStmtLiveIn(op->body_);
+    auto body_li = ComputeSeqLiveIn(op->body_->stmts_->stmts_, op->body_->yield_values_);
     body_li.erase(op->loop_var_.get());
     for (const auto& ia : op->iter_args_) body_li.erase(ia.get());
     uc.used.insert(body_li.begin(), body_li.end());
@@ -166,7 +209,7 @@ static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
     UseCollector uc;
     uc.CollectExpr(op->condition_);
     for (const auto& ia : op->iter_args_) uc.CollectExpr(ia->initValue_);
-    auto body_li = ComputeStmtLiveIn(op->body_);
+    auto body_li = ComputeSeqLiveIn(op->body_->stmts_->stmts_, op->body_->yield_values_);
     for (const auto& ia : op->iter_args_) body_li.erase(ia.get());
     uc.used.insert(body_li.begin(), body_li.end());
     return uc.used;
@@ -174,30 +217,29 @@ static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
   if (auto op = As<IfStmt>(stmt)) {
     UseCollector uc;
     uc.CollectExpr(op->condition_);
-    auto then_li = ComputeStmtLiveIn(op->then_body_);
+    auto then_li = ComputeSeqLiveIn(op->then_body_->stmts_->stmts_, op->then_body_->yield_values_);
     uc.used.insert(then_li.begin(), then_li.end());
-    if (op->else_body_.has_value()) {
-      auto else_li = ComputeStmtLiveIn(*op->else_body_);
+    if (op->HasElse()) {
+      auto else_li = ComputeSeqLiveIn(op->else_body_->stmts_->stmts_, op->else_body_->yield_values_);
       uc.used.insert(else_li.begin(), else_li.end());
     }
     return uc.used;
   }
   if (auto op = As<ScopeStmt>(stmt)) {
     auto body_li = ComputeStmtLiveIn(op->body_);
-    // SpmdScopeStmt::core_num_ is a direct ExprPtr field evaluated in the
-    // enclosing scope — its uses are live-in there, same as
-    // ForStmt::start_/stop_/step_ above.
-    if (auto spmd = As<SpmdScopeStmt>(stmt)) {
-      UseCollector uc;
-      uc.CollectExpr(spmd->core_num_);
-      body_li.insert(uc.used.begin(), uc.used.end());
-    }
+    // Scope attrs are resolved at entry, before any writes in the body.
+    UseCollector uc;
+    uc.CollectScopeAttrs(op);
+    // SpmdScopeStmt::core_num_ is likewise evaluated in the enclosing scope.
+    if (auto spmd = As<SpmdScopeStmt>(stmt)) uc.CollectExpr(spmd->core_num_);
+    body_li.insert(uc.used.begin(), uc.used.end());
     return body_li;
   }
   return {};
 }
 
-static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr>& stmts) {
+static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr>& stmts,
+                                                       const std::vector<ExprPtr>& yields) {
   std::unordered_set<const Var*> defined;
   std::unordered_set<const Var*> live_in;
   for (const auto& s : stmts) {
@@ -205,9 +247,12 @@ static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr
     for (const auto& v : stmt_li) {  // NOLINT: set insertion is order-independent
       if (!defined.count(v)) live_in.insert(v);
     }
-    var_collectors::VarDefUseCollector stmt_collector;
-    stmt_collector.VisitStmt(s);
-    defined.insert(stmt_collector.var_assign_defs.begin(), stmt_collector.var_assign_defs.end());
+    CollectDefiniteDefs(s, defined);
+  }
+  UseCollector uc;
+  for (const auto& value : yields) uc.CollectExpr(value);
+  for (const auto* var : uc.used) {
+    if (!defined.count(var)) live_in.insert(var);
   }
   return live_in;
 }
@@ -217,8 +262,8 @@ static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr
 //
 // Algorithm:
 //   1. Version each variable on every assignment (x → x_0, x_1, …)
-//   2. Insert IterArg/YieldStmt/return_var for loop-carried values
-//   3. Insert return_vars + YieldStmt phi nodes for IfStmt merges
+//   2. Insert IterArg/yield operand/return_var for loop-carried values
+//   3. Insert return_vars and branch yield operands for IfStmt merges
 //   4. Promote escaping variables (defined inside loops, used after)
 //
 // Variable identity uses raw Var pointers.  The parser/frontend guarantees
@@ -319,18 +364,10 @@ class SSAConverter {
 
   ExprPtr SubstExpr(const ExprPtr& e) { return e ? ExprSubstituter(*this).VisitExpr(e) : e; }
 
-  /// Substitute Var references stored in Call attrs. Currently covers:
-  ///   * ``kAttrManualDepEdges`` — ``std::vector<VarPtr>`` (dep edges)
-  ///   * ``kAttrDumpVars`` — ``std::vector<VarPtr>`` (selective dump
-  ///     targets from ``pl.dump_tag`` / ``dumps=``)
-  ///   * every ``IsExprValuedCallAttr`` key — ``ExprPtr`` (the host-orch
-  ///     dispatch ``device=`` selector, typically a loop induction Var that SSA
-  ///     must version; the SPMD ``core_num`` launch width). Routed through the
-  ///     shared predicate so a new Expr-valued attr cannot be added to some
-  ///     walkers and silently missed here.
-  ///
-  /// ``kAttrArgDirOverrideVars`` is scope-only and handled by the separate
-  /// ``SubstScopeAttrs`` path below.
+  /// Substitute reference-typed attrs on Call and Submit using MapAttrExprs.
+  /// ExprPtr placement/launch attrs (worker, core_num), VarPtr and Var lists
+  /// all retain the current SSA definitions. Dispatching by stored type keeps
+  /// newly introduced expression attrs visible without adding a key allowlist.
   /// Returns a rebuilt attrs vector when any Var was rewritten, otherwise
   /// std::nullopt so the caller can keep the existing attrs vector verbatim.
   std::optional<std::vector<std::pair<std::string, std::any>>> SubstCallAttrs(
@@ -436,18 +473,20 @@ class SSAConverter {
   StmtPtr ConvertStmt(const StmtPtr& s) {
     if (!s) return s;
     auto kind = s->GetKind();
+    CHECK_SPAN(kind != ObjectKind::SimtScopeStmt, s->span_) << "Run OutlineSimtScopes before ConvertToSSA";
     if (kind == ObjectKind::AssignStmt) return ConvertAssign(As<AssignStmt>(s));
-    if (kind == ObjectKind::SeqStmts) return ConvertSeq(As<SeqStmts>(s));
+    if (kind == ObjectKind::SeqStmts) return ConvertSeq(As<SeqStmts>(s), future_needs_);
     if (kind == ObjectKind::ForStmt) return ConvertFor(As<ForStmt>(s));
     if (kind == ObjectKind::WhileStmt) return ConvertWhile(As<WhileStmt>(s));
     if (kind == ObjectKind::IfStmt) return ConvertIf(As<IfStmt>(s));
     if (kind == ObjectKind::ReturnStmt) return ConvertReturn(As<ReturnStmt>(s));
-    if (kind == ObjectKind::YieldStmt) return ConvertYield(As<YieldStmt>(s));
     if (kind == ObjectKind::EvalStmt) return ConvertEval(As<EvalStmt>(s));
+    if (kind == ObjectKind::SimtLaunchStmt) return ConvertSimtLaunch(As<SimtLaunchStmt>(s));
     if (kind == ObjectKind::InCoreScopeStmt || kind == ObjectKind::ClusterScopeStmt ||
         kind == ObjectKind::HierarchyScopeStmt || kind == ObjectKind::SpmdScopeStmt ||
         kind == ObjectKind::RuntimeScopeStmt || kind == ObjectKind::SplitAivScopeStmt ||
-        kind == ObjectKind::CommDomainScopeStmt || kind == ObjectKind::GraphScopeStmt) {
+        kind == ObjectKind::CommDomainScopeStmt || kind == ObjectKind::GraphScopeStmt ||
+        kind == ObjectKind::RegScopeStmt) {
       return ConvertScope(As<ScopeStmt>(s));
     }
     return s;
@@ -458,7 +497,16 @@ class SSAConverter {
   StmtPtr ConvertAssign(const AssignStmtPtr& op) {
     auto val = SubstExpr(op->value_);
     auto key = op->var_.get();
-    auto authoritative_type = GetAuthoritativeAssignmentType(op->var_->GetType(), val);
+    // A reused Var still has its first definition's type. Missing storage on
+    // the new RHS is not a request to reuse that old binding (views commonly
+    // omit MemRefs). Explicit annotations travel on the RHS Call instead.
+    auto lhs_type = op->var_->GetType();
+    // Exiting a loop or switching arms restores cur_, but a parser Var that
+    // already received a version is still a reassignment at its next definition.
+    if ((cur_.count(key) || ver_.count(key)) && GetTypeMemRef(lhs_type)) {
+      lhs_type = CloneTypeWithMemRef(lhs_type, std::nullopt);
+    }
+    auto authoritative_type = GetAuthoritativeAssignmentType(lhs_type, val);
     auto var = AllocVersion(key, authoritative_type, op->var_->span_);
     auto result = MutableCopy(op);
     result->var_ = var;
@@ -468,32 +516,36 @@ class SSAConverter {
 
   // ── SeqStmts — computes future uses per-statement for escaping detection
 
-  StmtPtr ConvertSeq(const SeqStmtsPtr& op) {
-    AssertNoMidBodyYield(op);
+  StmtPtr ConvertSeq(const SeqStmtsPtr& op, std::unordered_set<const Var*> live_out) {
     size_t n = op->stmts_.size();
 
     // Precompute suffix_needs[i] = variables needed from the outer scope by stmts[i..N-1].
     // Uses order-aware live-in analysis: a variable defined before use within a compound
     // statement is NOT counted as needed. Single backward pass, O(N * stmt_size).
     std::vector<std::unordered_set<const Var*>> suffix_needs(n + 1);
+    suffix_needs[n] = std::move(live_out);
     for (size_t j = n; j > 0; --j) {
       auto live_in = ComputeStmtLiveIn(op->stmts_[j - 1]);
-      var_collectors::VarDefUseCollector stmt_collector;
-      stmt_collector.VisitStmt(op->stmts_[j - 1]);
+      std::unordered_set<const Var*> stmt_defs;
+      CollectDefiniteDefs(op->stmts_[j - 1], stmt_defs);
       suffix_needs[j - 1] = live_in;
       for (const auto& v : suffix_needs[j]) {
-        if (!stmt_collector.var_assign_defs.count(v)) {
+        if (!stmt_defs.count(v)) {
           suffix_needs[j - 1].insert(v);
         }
       }
     }
 
-    // Forward pass: convert each statement with correct future_needs_
+    // Each child sees the live-out of its statement. Restore the enclosing
+    // live-out when returning from a nested sequence.
+    auto saved_future_needs = std::move(future_needs_);
     std::vector<StmtPtr> out;
+    out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      future_needs_ = (i + 1 < n) ? suffix_needs[i + 1] : std::unordered_set<const Var*>{};
+      future_needs_ = std::move(suffix_needs[i + 1]);
       out.push_back(ConvertStmt(op->stmts_[i]));
     }
+    future_needs_ = std::move(saved_future_needs);
     return SeqStmts::Flatten(std::move(out), op->span_);
   }
 
@@ -522,7 +574,7 @@ class SSAConverter {
 
     // Pre-analysis: classify assigned variables
     var_collectors::VarDefUseCollector body_collector;
-    body_collector.VisitStmt(op->body_);
+    body_collector.VisitControlFlowBody(op->body_);
     const auto& assigned = body_collector.var_assign_defs;
     auto lv_key = op->loop_var_.get();
 
@@ -548,7 +600,7 @@ class SSAConverter {
     // Must be detected BEFORE body conversion so the IfStmt handler can see them
     // in current_version_ (needed for single-branch phi creation, issue #600).
     TypeCollector tc;
-    tc.Collect(op->body_);
+    tc.Collect(op->body_->stmts_);
     std::vector<const Var*> escaping;
     for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
       if (assigned_var == lv_key) continue;
@@ -615,7 +667,7 @@ class SSAConverter {
     }
 
     // Convert body — IfStmt handler now sees escaping vars in cur_ via iter_args
-    auto new_body = ConvertStmt(op->body_);
+    auto new_body = ConvertBody(op->body_);
     auto after = cur_;
 
     // Restore outer scope, register return_vars
@@ -633,8 +685,7 @@ class SSAConverter {
     for (const auto& rv : esc_rvs) all_rvs.push_back(rv);
 
     // Build yields in matching order
-    std::vector<ExprPtr> yields;
-    if (auto y = ExtractYield(new_body)) yields = y->value_;
+    auto yields = new_body->yield_values_;
     for (const auto& key : carried) yields.push_back(after.at(key));
     for (const auto& key : escaping) {
       auto it = after.find(key);
@@ -643,8 +694,7 @@ class SSAConverter {
       }
     }
 
-    StmtPtr body = new_body;
-    if (!yields.empty()) body = ReplaceOrAppendYield(new_body, yields, op->span_);
+    auto body = new_body->WithYieldValues(std::move(yields));
 
     auto result = MutableCopy(op);
     result->loop_var_ = std::move(new_lv);
@@ -675,7 +725,7 @@ class SSAConverter {
 
     // Pre-analysis
     var_collectors::VarDefUseCollector body_collector;
-    body_collector.VisitStmt(op->body_);
+    body_collector.VisitControlFlowBody(op->body_);
     const auto& assigned = body_collector.var_assign_defs;
 
     // Loop-carried classification
@@ -696,7 +746,7 @@ class SSAConverter {
 
     // Pre-detect escaping vars (same logic as ForStmt — see issue #600 comment there)
     TypeCollector tc;
-    tc.Collect(op->body_);
+    tc.Collect(op->body_->stmts_);
     std::vector<const Var*> escaping;
     for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
       if (before.count(assigned_var)) continue;
@@ -753,7 +803,7 @@ class SSAConverter {
       cur_[escaping[i]] = ias[op->iter_args_.size() + carried.size() + i];
     }
     auto new_cond = SubstExpr(op->condition_);
-    auto new_body = ConvertStmt(op->body_);
+    auto new_body = ConvertBody(op->body_);
     auto after = cur_;
 
     // Restore outer scope
@@ -771,16 +821,14 @@ class SSAConverter {
     for (const auto& rv : esc_rvs) all_rvs.push_back(rv);
 
     // Build yields
-    std::vector<ExprPtr> yields;
-    if (auto y = ExtractYield(new_body)) yields = y->value_;
+    auto yields = new_body->yield_values_;
     for (const auto& key : carried) yields.push_back(after.at(key));
     for (const auto& key : escaping) {
       auto it = after.find(key);
       if (it != after.end()) yields.push_back(it->second);
     }
 
-    StmtPtr body = new_body;
-    if (!yields.empty()) body = ReplaceOrAppendYield(new_body, yields, op->span_);
+    auto body = new_body->WithYieldValues(std::move(yields));
 
     auto result = MutableCopy(op);
     result->condition_ = std::move(new_cond);
@@ -796,17 +844,15 @@ class SSAConverter {
     auto cond = SubstExpr(op->condition_);
     auto before = cur_;
 
-    // Convert then branch
-    auto new_then = ConvertStmt(op->then_body_);
+    // A use after the if can require an implicit phi, so each arm needs
+    // the enclosing live-out in addition to its explicit yield operands.
+    auto new_then = ConvertBody(op->then_body_, future_needs_);
     auto then_ver = cur_;
 
     // Restore and convert else branch
     cur_ = before;
-    std::optional<StmtPtr> new_else;
-    if (op->else_body_.has_value()) {
-      new_else = ConvertStmt(*op->else_body_);
-    }
-    auto else_ver = op->else_body_.has_value() ? cur_ : before;
+    auto new_else = ConvertBody(op->else_body_, future_needs_);
+    auto else_ver = cur_;
 
     // Find variables that diverged between branches
     std::vector<const Var*> phis;
@@ -882,7 +928,8 @@ class SSAConverter {
     }
 
     // Preserve any existing return_vars not already handled as phis
-    for (const auto& rv : op->return_vars_) {
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& rv = op->return_vars_[i];
       auto rv_key = rv.get();
       bool handled = false;
       for (const auto& p : phis) {
@@ -892,6 +939,8 @@ class SSAConverter {
         }
       }
       if (!handled) {
+        then_yields.push_back(new_then->yield_values_[i]);
+        else_yields.push_back(new_else->yield_values_[i]);
         int v = NextVersion(rv_key);
         auto nrv = std::make_shared<Var>(BuildAutoNamedVersion(rv_key->name_hint_, "rv", v),
                                          SubstType(rv->GetType()), rv->span_);
@@ -900,20 +949,10 @@ class SSAConverter {
       }
     }
 
-    // Append yields to branches
-    auto then_with_yield = ReplaceOrAppendYield(new_then, then_yields, op->span_);
-    StmtPtr else_with_yield;
-    if (new_else.has_value()) {
-      else_with_yield = ReplaceOrAppendYield(*new_else, else_yields, op->span_);
-    } else {
-      // No else branch: yield pre-if values directly (not wrapped in SeqStmts)
-      else_with_yield = std::make_shared<YieldStmt>(else_yields, op->span_);
-    }
-
     auto result = MutableCopy(op);
     result->condition_ = std::move(cond);
-    result->then_body_ = std::move(then_with_yield);
-    result->else_body_ = std::make_optional(std::move(else_with_yield));
+    result->then_body_ = new_then->WithYieldValues(std::move(then_yields));
+    result->else_body_ = new_else->WithYieldValues(std::move(else_yields));
     result->return_vars_ = std::move(return_vars);
     return result;
   }
@@ -928,12 +967,17 @@ class SSAConverter {
     return result;
   }
 
-  StmtPtr ConvertYield(const YieldStmtPtr& op) {
-    std::vector<ExprPtr> vals;
-    for (const auto& v : op->value_) vals.push_back(SubstExpr(v));
-    auto result = MutableCopy(op);
-    result->value_ = std::move(vals);
-    return result;
+  // Loops register their carried and escaping variables before converting
+  // the body, so only explicit yields add live-out requirements there.
+  ControlFlowBodyPtr ConvertBody(const ControlFlowBodyPtr& body,
+                                 const std::unordered_set<const Var*>& live_out = {}) {
+    UseCollector uses;
+    uses.used.insert(live_out.begin(), live_out.end());
+    for (const auto& value : body->yield_values_) uses.CollectExpr(value);
+    auto stmts = EnsureFlatSeqStmts(ConvertSeq(body->stmts_, std::move(uses.used)), body->stmts_);
+    auto values = body->yield_values_;
+    for (auto& value : values) value = SubstExpr(value);
+    return std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
   }
 
   StmtPtr ConvertEval(const EvalStmtPtr& op) {
@@ -941,6 +985,18 @@ class SSAConverter {
     if (e == op->expr_) return op;
     auto result = MutableCopy(op);
     result->expr_ = e;
+    return result;
+  }
+
+  StmtPtr ConvertSimtLaunch(const SimtLaunchStmtPtr& op) {
+    auto result = MutableCopy(op);
+    // Resolve every input against the pre-launch environment before defining
+    // any output, including a non-SSA storage variable updated in place.
+    for (auto& dim : result->block_dims_) dim = SubstExpr(dim);
+    for (auto& arg : result->args_) arg = SubstExpr(arg);
+    for (auto& var : result->results_) {
+      var = AllocVersion(var.get(), SubstType(var->GetType()), var->span_);
+    }
     return result;
   }
 
@@ -1025,7 +1081,8 @@ class SSAConverter {
     // stays fully transparent. ``SplitAivScopeStmt`` is likewise transparent:
     // it is never outlined and is lowered in place by LowerAutoVectorSplit
     // (pass 23), so its body shares SSA state with the enclosing function.
-    const bool is_outline_boundary = !As<RuntimeScopeStmt>(op) && !As<SplitAivScopeStmt>(op);
+    const bool is_outline_boundary =
+        !As<RuntimeScopeStmt>(op) && !As<SplitAivScopeStmt>(op) && !As<RegScopeStmt>(op);
     std::unordered_set<const Var*> saved_future_needs;
     if (is_outline_boundary) {
       saved_future_needs = future_needs_;
@@ -1069,6 +1126,7 @@ class SSAConverter {
     if (auto split_aiv = As<SplitAivScopeStmt>(op)) return rewrite(split_aiv);
     if (auto comm_domain = As<CommDomainScopeStmt>(op)) return rewrite(comm_domain);
     if (auto graph = As<GraphScopeStmt>(op)) return rewrite(graph);
+    if (auto reg = As<RegScopeStmt>(op)) return rewrite(reg);
     INTERNAL_UNREACHABLE_SPAN(op->span_) << "Unknown ScopeStmt subclass: " << op->TypeName();
     return op;
   }
@@ -1076,19 +1134,26 @@ class SSAConverter {
   // ── Helpers ────────────────────────────────────────────────────────
 
   VarPtr FindInitValue(const TypePtr& type, const std::unordered_map<const Var*, VarPtr>& pre) {
+    // Scalar expressions can produce distinct type objects for the same dtype.
+    auto scalar = As<ScalarType>(type);
+    auto matches_type = [&type, &scalar](const TypePtr& candidate) {
+      if (candidate == type) return true;
+      auto candidate_scalar = As<ScalarType>(candidate);
+      return scalar && candidate_scalar && scalar->dtype_ == candidate_scalar->dtype_;
+    };
     // Prefer Out/InOut parameter with matching type
     for (size_t i = 0; i < orig_params_.size(); ++i) {
       if (orig_param_directions_[i] == ParamDirection::Out ||
           orig_param_directions_[i] == ParamDirection::InOut) {
         auto key = orig_params_[i].get();
         auto it = pre.find(key);
-        if (it != pre.end() && it->second->GetType() == type) return it->second;
+        if (it != pre.end() && matches_type(it->second->GetType())) return it->second;
       }
     }
     // Fall back to any pre-loop variable with matching type (deterministic ordering by UniqueId)
     std::vector<std::pair<uint64_t, VarPtr>> candidates;
     for (const auto& [key, v] : pre) {
-      if (v->GetType() == type) {
+      if (matches_type(v->GetType())) {
         candidates.emplace_back(key->UniqueId(), v);
       }
     }
@@ -1097,85 +1162,6 @@ class SSAConverter {
       return candidates.front().second;
     }
     return nullptr;
-  }
-
-  // Invariant: a YieldStmt may appear only as the trailing statement of its
-  // scope. ConvertSeq and the loop/if helpers below only inspect / pop the
-  // last stmt, so a mid-body YieldStmt would silently survive
-  // ReplaceOrAppendYield and produce a SeqStmts with two yields. Assert at the
-  // source rather than letting the structural verifier blame the resulting
-  // shape.
-  static void AssertNoMidBodyYield(const StmtPtr& s) {
-    auto seq = As<SeqStmts>(s);
-    if (!seq) return;
-    for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
-      INTERNAL_CHECK_SPAN(!As<YieldStmt>(seq->stmts_[i]), seq->stmts_[i]->span_)
-          << "ConvertToSSA: body has a YieldStmt at position " << i << " of " << seq->stmts_.size()
-          << "; YieldStmt must be the trailing statement of its scope. "
-          << "A producing pass emitted malformed IR.";
-    }
-  }
-
-  static YieldStmtPtr ExtractYield(const StmtPtr& s) {
-    AssertNoMidBodyYield(s);
-    if (auto y = As<YieldStmt>(s)) {
-      return y;
-    }
-    // RuntimeScopeStmt is transparent to SSA: a for/if body wrapped in a
-    // ``with pl.scope()`` keeps its trailing carry-yield inside the scope, so
-    // look through it (and through any trailing nested scope) to find it.
-    if (auto scope = As<RuntimeScopeStmt>(s)) {
-      return ExtractYield(scope->body_);
-    }
-    // SplitAivScopeStmt is likewise transparent: lowered in place by
-    // LowerAutoVectorSplit (pass 23), its body shares SSA state with the
-    // enclosing function, so a for/if body whose trailing stmt is a region must
-    // tunnel its carry-yield through the wrapper.
-    if (auto scope = As<SplitAivScopeStmt>(s)) {
-      return ExtractYield(scope->body_);
-    }
-    if (auto seq = As<SeqStmts>(s)) {
-      if (!seq->stmts_.empty()) {
-        return ExtractYield(seq->stmts_.back());
-      }
-    }
-    return nullptr;
-  }
-
-  static StmtPtr ReplaceOrAppendYield(const StmtPtr& s, const std::vector<ExprPtr>& vals, const Span& span) {
-    AssertNoMidBodyYield(s);
-    auto yield = std::make_shared<YieldStmt>(vals, span);
-    // Transparent through a RuntimeScopeStmt: replace the carry-yield *inside*
-    // the scope body and keep the scope wrapper (codegen still needs it).
-    if (auto scope = As<RuntimeScopeStmt>(s)) {
-      auto copy = MutableCopy(scope);
-      copy->body_ = ReplaceOrAppendYield(scope->body_, vals, span);
-      return copy;
-    }
-    // Transparent through a SplitAivScopeStmt for the same reason (see
-    // ExtractYield): replace the carry-yield inside the region body and keep the
-    // wrapper for LowerAutoVectorSplit to consume.
-    if (auto scope = As<SplitAivScopeStmt>(s)) {
-      auto copy = MutableCopy(scope);
-      copy->body_ = ReplaceOrAppendYield(scope->body_, vals, span);
-      return copy;
-    }
-    if (auto seq = As<SeqStmts>(s)) {
-      std::vector<StmtPtr> stmts = seq->stmts_;
-      // The trailing statement carries the yield when it is a YieldStmt or a
-      // scope ending in one — replace it in place; otherwise append.
-      bool has_trailing_yield = !stmts.empty() && ExtractYield(stmts.back()) != nullptr;
-      if (has_trailing_yield) {
-        stmts.back() = ReplaceOrAppendYield(stmts.back(), vals, span);
-      } else {
-        stmts.push_back(yield);
-      }
-      return SeqStmts::Flatten(std::move(stmts), seq->span_);
-    }
-    if (As<YieldStmt>(s)) {
-      return yield;
-    }
-    return SeqStmts::Flatten({s, yield}, span);
   }
 
   // ── State ──────────────────────────────────────────────────────────
@@ -1202,6 +1188,8 @@ FunctionPtr TransformConvertToSSA(const FunctionPtr& func) {
 }
 
 }  // namespace
+
+FunctionPtr ConvertFunctionToSSA(const FunctionPtr& function) { return TransformConvertToSSA(function); }
 
 namespace pass {
 Pass ConvertToSSA() {

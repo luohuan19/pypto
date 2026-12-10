@@ -13,7 +13,7 @@ import pytest
 from pypto import backend, ir
 
 
-@pytest.mark.parametrize("target", [backend.BackendType.Ascend910B, backend.BackendType.Ascend950])
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
 def test_backend_inventory_is_a_snapshot_including_legacy_entries(target):
     selected = backend.get_backend_instance(target)
     names = selected.get_registered_op_names()
@@ -38,22 +38,40 @@ def test_backend_inventory_is_a_snapshot_including_legacy_entries(target):
 
 
 def test_backend_inventory_preserves_architecture_exclusions():
-    a2a3 = set(backend.get_backend_instance(backend.BackendType.Ascend910B).get_registered_op_names())
+    a2a3 = set(backend.get_backend_instance(backend.BackendType.Ascend910).get_registered_op_names())
     a5 = set(backend.get_backend_instance(backend.BackendType.Ascend950).get_registered_op_names())
-    mx_ops = {
+    a5_only_ops = {
         ir.get_op(name).name
         for name in (
             "tile.matmul_mx",
             "tile.matmul_mx_acc",
             "tile.matmul_mx_bias",
+            "tile.gemv_mx",
+            "tile.gemv_mx_acc",
+            "tile.gemv_mx_bias",
+            "tile.bind_reserved_mat",
+            "tile.bind_scale_addr",
+            "tile.extract_into",
+            "tile.quant",
+            "system.get_buf",
+            "system.rls_buf",
+            "tile.tpush_to_aiv_direct",
+            "tile.mark_remote_written",
+            "pld.system.make_session",
+            "pld.system.defer_wait_event",
+            "pld.system.wait_event",
+            "pld.tile.get_async",
+            "pld.tile.put_async",
+            "pld.tensor.put_async",
+            "pld.tensor.get_async",
             "tile.tget_scale_addr",
             "tile.tquant_mx_raw",
             "tile.tmov_x2zz",
         )
     }
-    assert mx_ops <= a5
-    assert not mx_ops & a2a3
-    assert a5 - a2a3 == mx_ops
+    assert a5_only_ops <= a5
+    assert not a5_only_ops & a2a3
+    assert a5 - a2a3 == a5_only_ops
     assert a2a3 <= a5
 
 

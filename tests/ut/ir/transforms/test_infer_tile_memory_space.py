@@ -23,6 +23,7 @@ import pytest
 from pypto import backend, ir, passes
 from pypto.backend import BackendType
 
+_OP_TILE_EXTRACT = ir.get_op("tile.extract").name
 _OP_TILE_GET_BLOCK_IDX = ir.get_op("tile.get_block_idx").name
 _OP_TILE_LOAD = ir.get_op("tile.load").name
 _OP_TILE_MATMUL = ir.get_op("tile.matmul").name
@@ -40,6 +41,68 @@ def _reset_backend():
     backend.reset_for_testing()
     yield
     backend.reset_for_testing()
+
+
+@pytest.mark.parametrize("use", ["matrix", "matrix_and_vec", "alias", "view"])
+def test_nested_matrix_left_yield_requires_unanimous_consumers(use):
+    backend.set_backend_type(BackendType.Ascend950)
+    consumer = {
+        "matrix": "",
+        "matrix_and_vec": "other = pl.add(inner, inner)",
+        "alias": "forwarded = inner",
+        "view": "forwarded = pl.tile.set_validshape(inner, 32, 32)",
+    }[use]
+    yielded = "forwarded" if use in ("alias", "view") else "inner"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.FP16], flag: pl.Scalar[pl.INT64],
+               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]) -> pl.Tensor[[32, 32], pl.FP32]:
+        mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        if flag < 2:
+            if flag == 1:
+                vec = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded = pl.tile.fillpad_expand(vec, [32, 32])
+                inner = pl.yield_(padded)
+            else:
+                inner = pl.yield_(mat)
+            {consumer}
+            lhs = pl.yield_({yielded})
+        else:
+            if flag == 2:
+                alt = pl.yield_(mat)
+            else:
+                vec2 = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded2 = pl.tile.fillpad_expand(vec2, [32, 32])
+                alt = pl.yield_(padded2)
+            lhs = pl.yield_(alt)
+        product = pl.matmul(lhs, mat)
+        result = pl.store(product, [0, 0], out)
+        return result
+""")
+    if use != "matrix":
+        with pytest.raises(ValueError, match="unresolved branch memory spaces"):
+            passes.infer_tile_memory_space()(program)
+        return
+    inferred = passes.infer_tile_memory_space()(program)
+    kernel = next(iter(inferred.functions.values()))
+    assert isinstance(kernel.body, ir.SeqStmts)
+    outer = next(stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.IfStmt))
+    assert isinstance(outer.then_body.stmts, ir.SeqStmts)
+    inner = next(stmt for stmt in outer.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    for branch in (inner, outer):
+        assert branch.else_body is not None
+        for value in (
+            branch.return_vars[0],
+            branch.then_body.yield_values[0],
+            branch.else_body.yield_values[0],
+        ):
+            assert isinstance(value.type, ir.TileType)
+            assert value.type.memory_space == pl.Mem.Left
+            view = value.type.tile_view
+            assert view is None or view.pad == ir.PadValue.null
 
 
 class TestInferTileMemorySpaceKwargOps:
@@ -61,10 +124,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -84,10 +146,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -110,10 +171,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -126,20 +186,13 @@ class TestInferTileMemorySpaceKwargOps:
                 x_tile: pl.Tile[[16, 128], pl.BF16, pl.MemorySpace.Mat] = pl.load(
                     x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat
                 )
-                x_tile_V: pl.Tile[
-                    [16, 128],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(x_tile, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(x_tile_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(x_tile, [0, 0], out_0)
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -163,10 +216,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -192,10 +244,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -218,10 +269,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -247,10 +297,9 @@ class TestInferTileMemorySpaceKwargOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -288,10 +337,9 @@ class TestInferTileMemorySpaceCubeOps:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -329,10 +377,9 @@ class TestInferTileMemorySpaceCubeOps:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -463,10 +510,9 @@ class TestInferTileMemorySpaceCubeOps:
                 self,
                 qi: pl.Tensor[[16, 128], pl.BF16],
                 kj_t: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                sij: pl.Tensor[[16, 128], pl.FP32] = self.qk_matmul(qi, kj_t, out_0)
-                return sij
+                _sij: pl.Tensor[[16, 128], pl.FP32] = self.qk_matmul(qi, kj_t, out_0)
 
         @pl.program
         class Expected:
@@ -498,10 +544,9 @@ class TestInferTileMemorySpaceCubeOps:
                 self,
                 qi: pl.Tensor[[16, 128], pl.BF16],
                 kj_t: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                sij: pl.Tensor[[16, 128], pl.FP32] = self.qk_matmul(qi, kj_t, out_0)
-                return sij
+                _sij: pl.Tensor[[16, 128], pl.FP32] = self.qk_matmul(qi, kj_t, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -527,10 +572,9 @@ class TestInferTileMemorySpaceOtherOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -551,10 +595,9 @@ class TestInferTileMemorySpaceOtherOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -589,10 +632,9 @@ class TestInferTileMemorySpaceOtherOps:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -633,10 +675,9 @@ class TestInferTileMemorySpaceOtherOps:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -659,10 +700,9 @@ class TestInferTileMemorySpaceOtherOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -684,10 +724,9 @@ class TestInferTileMemorySpaceOtherOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -702,8 +741,8 @@ class TestInferTileMemorySpaceEdgeCases:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Before)
@@ -738,12 +777,11 @@ class TestInferTileMemorySpaceEdgeCases:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[32], pl.FP16],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 out_a: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                a: pl.Tensor[[64], pl.FP32] = self.incore_a(x, out_a)
+                _a: pl.Tensor[[64], pl.FP32] = self.incore_a(x, out_a)
                 out_b: pl.Tensor[[32], pl.FP16] = pl.create_tensor([32], dtype=pl.FP16)
                 _b: pl.Tensor[[32], pl.FP16] = self.incore_b(y, out_b)
-                return a
 
         @pl.program
         class Expected:
@@ -782,12 +820,11 @@ class TestInferTileMemorySpaceEdgeCases:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[32], pl.FP16],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 out_a: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                a: pl.Tensor[[64], pl.FP32] = self.incore_a(x, out_a)
+                _a: pl.Tensor[[64], pl.FP32] = self.incore_a(x, out_a)
                 out_b: pl.Tensor[[32], pl.FP16] = pl.create_tensor([32], dtype=pl.FP16)
                 _b: pl.Tensor[[32], pl.FP16] = self.incore_b(y, out_b)
-                return a
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -809,10 +846,9 @@ class TestInferTileMemorySpaceEdgeCases:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         first_pass = passes.infer_tile_memory_space()(Before)
         second_pass = passes.infer_tile_memory_space()(first_pass)
@@ -838,10 +874,9 @@ class TestTileTargetMemoryParsing:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         incore = Program.get_function("main_incore_0")
         assert incore is not None
@@ -869,10 +904,9 @@ class TestTileTargetMemoryParsing:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         incore = Program.get_function("main_incore_0")
         assert incore is not None
@@ -904,10 +938,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -929,10 +962,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -954,10 +986,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[32], pl.FP32] = pl.create_tensor([32], dtype=pl.FP32)
-                y: pl.Tensor[[32], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -978,10 +1009,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[32], pl.FP32] = pl.create_tensor([32], dtype=pl.FP32)
-                y: pl.Tensor[[32], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1006,10 +1036,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1025,21 +1054,13 @@ class TestInferTileMemorySpaceInheritOps:
                 # Mat-implicit reshape result (col_major / row_major) — printer elides.
                 reshaped: pl.Tile[[2048], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(x_tile, [2048])
                 flat: pl.Tile[[16, 128], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(reshaped, [16, 128])
-                # Move preserves Mat layout into Vec — non-Vec-implicit, so surfaced.
-                flat_V: pl.Tile[
-                    [16, 128],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(flat, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(flat_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(flat, [0, 0], out_0)
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1063,10 +1084,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 64], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 64], pl.BF16] = pl.create_tensor([16, 64], dtype=pl.BF16)
-                y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1085,23 +1105,13 @@ class TestInferTileMemorySpaceInheritOps:
                 sliced: pl.Tile[[16, 64], pl.BF16, pl.MemorySpace.Mat] = pl.tile.slice(
                     x_tile, [16, 64], [0, 0]
                 )
-                # The move into Vec preserves the slice's Mat-style layout
-                # (col_major / row_major) on the destination buffer; the printer
-                # surfaces this because it differs from the Vec-implicit defaults.
-                sliced_V: pl.Tile[
-                    [16, 64],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(sliced, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(sliced_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(sliced, [0, 0], out_0)
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 64], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 64], pl.BF16] = pl.create_tensor([16, 64], dtype=pl.BF16)
-                y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1126,10 +1136,9 @@ class TestInferTileMemorySpaceInheritOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 64], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 64], pl.BF16] = pl.create_tensor([16, 64], dtype=pl.BF16)
-                y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1147,21 +1156,13 @@ class TestInferTileMemorySpaceInheritOps:
                     x_tile, [16, 64], [0, 0]
                 )
                 reshaped: pl.Tile[[1024], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(sliced, [1024])
-                # Move preserves Mat layout into Vec — non-Vec-implicit, so surfaced.
-                reshaped_V: pl.Tile[
-                    [1024],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(reshaped, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(reshaped_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(reshaped, [0, 0], out_0)
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.BF16]) -> pl.Tensor[[16, 64], pl.BF16]:
+            def main(self, x: pl.Tensor[[16, 128], pl.BF16]):
                 out_0: pl.Tensor[[16, 64], pl.BF16] = pl.create_tensor([16, 64], dtype=pl.BF16)
-                y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[16, 64], pl.BF16] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1203,10 +1204,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1244,10 +1244,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1279,10 +1278,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1314,10 +1312,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1360,10 +1357,9 @@ class TestAutoMoveInsertion:
                 lhs: pl.Tensor[[4, 128], pl.BF16],
                 rhs0: pl.Tensor[[128, 64], pl.BF16],
                 rhs1: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[4, 64], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[4, 64], pl.FP32] = pl.create_tensor([4, 64], dtype=pl.FP32)
-                result: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1, out_0)
-                return result
+                _result: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1, out_0)
 
         @pl.program
         class Expected:
@@ -1404,10 +1400,9 @@ class TestAutoMoveInsertion:
                 lhs: pl.Tensor[[4, 128], pl.BF16],
                 rhs0: pl.Tensor[[128, 64], pl.BF16],
                 rhs1: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[4, 64], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[4, 64], pl.FP32] = pl.create_tensor([4, 64], dtype=pl.FP32)
-                result: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1, out_0)
-                return result
+                _result: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1441,10 +1436,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1476,10 +1470,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1542,10 +1535,9 @@ class TestAutoMoveInsertion:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1565,10 +1557,9 @@ class TestAutoMoveInsertion:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 out_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1602,10 +1593,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1637,10 +1627,9 @@ class TestAutoMoveInsertion:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1696,10 +1685,9 @@ class TestAutoMoveInsertion:
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
                 flag: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[16, 128], pl.BF16]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                z: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, y, flag, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, y, flag, out_0)
 
         @pl.program
         class Expected:
@@ -1751,10 +1739,9 @@ class TestAutoMoveInsertion:
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
                 flag: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[16, 128], pl.BF16]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                z: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, y, flag, out_0)
-                return z
+                _z: pl.Tensor[[16, 128], pl.BF16] = self.main_incore_0(x, y, flag, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1806,9 +1793,9 @@ class TestAutoMoveInsertion:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 z: pl.Tensor[[16, 128], pl.FP32],
                 flag: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, z, flag, out_0)
+                _result = self.main_incore_0(x, y, z, flag, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         printed = ir.python_print(After)
@@ -1865,9 +1852,9 @@ class TestInferTileMemorySpaceSSAAlias:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1900,9 +1887,9 @@ class TestInferTileMemorySpaceSSAAlias:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1937,9 +1924,9 @@ class TestInferTileMemorySpaceSSAAlias:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -1973,9 +1960,9 @@ class TestInferTileMemorySpaceSSAAlias:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2038,9 +2025,9 @@ class TestInferTileMemorySpaceLoopCarried:
                 self,
                 lhs: pl.Tensor[[16, 32], pl.BF16],
                 rhs: pl.Tensor[[32, 16], pl.BF16],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
-                return self.main_incore_0(lhs, rhs, out_0)
+                self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -2081,9 +2068,9 @@ class TestInferTileMemorySpaceLoopCarried:
                 self,
                 lhs: pl.Tensor[[16, 32], pl.BF16],
                 rhs: pl.Tensor[[32, 16], pl.BF16],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
-                return self.main_incore_0(lhs, rhs, out_0)
+                self.main_incore_0(lhs, rhs, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2353,7 +2340,7 @@ class TestInferTileMemorySpaceLoopCarried:
                 rhs: pl.Tensor[[32, 16], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[256], pl.FP32]],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[256], pl.FP32]]:
                 acc0: pl.Tile[[16, 16], pl.FP32] = pl.tile.create([16, 16], dtype=pl.FP32)
                 lhs_m: pl.Tile[[16, 32], pl.BF16] = pl.load(
                     lhs, [0, 0], [16, 32], target_memory=pl.MemorySpace.Mat
@@ -2371,17 +2358,17 @@ class TestInferTileMemorySpaceLoopCarried:
                     out_1: pl.Tensor[[256], pl.FP32] = pl.store(flat, [0], out_1)
                     r_o = pl.yield_(r_i)
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.store(r_o, [0, 0], out_0)
-                return out_0
+                return out_0, out_1
 
             @pl.function
             def main(
                 self,
                 lhs: pl.Tensor[[16, 32], pl.BF16],
                 rhs: pl.Tensor[[32, 16], pl.BF16],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
                 out_1: pl.Tensor[[256], pl.FP32] = pl.create_tensor([256], dtype=pl.FP32)
-                return self.main_incore_0(lhs, rhs, out_0, out_1)
+                _result, _main_incore_0_out_1 = self.main_incore_0(lhs, rhs, out_0, out_1)
 
         @pl.program
         class Expected:
@@ -2392,7 +2379,7 @@ class TestInferTileMemorySpaceLoopCarried:
                 rhs: pl.Tensor[[32, 16], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[256], pl.FP32]],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[256], pl.FP32]]:
                 acc0: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Acc] = pl.tile.create(
                     [16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc
                 )
@@ -2419,17 +2406,17 @@ class TestInferTileMemorySpaceLoopCarried:
                     out_1: pl.Tensor[[256], pl.FP32] = pl.store(flat, [0], out_1)
                     r_o = pl.yield_(r_i)
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.store(r_o, [0, 0], out_0)
-                return out_0
+                return out_0, out_1
 
             @pl.function
             def main(
                 self,
                 lhs: pl.Tensor[[16, 32], pl.BF16],
                 rhs: pl.Tensor[[32, 16], pl.BF16],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
                 out_1: pl.Tensor[[256], pl.FP32] = pl.create_tensor([256], dtype=pl.FP32)
-                return self.main_incore_0(lhs, rhs, out_0, out_1)
+                _result, _main_incore_0_out_1 = self.main_incore_0(lhs, rhs, out_0, out_1)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2486,9 +2473,9 @@ class TestInferTileMemorySpaceDemandBackprop:
                 self,
                 x: pl.Tensor[[16, 256], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         @pl.program
         class Expected:
@@ -2530,9 +2517,9 @@ class TestInferTileMemorySpaceDemandBackprop:
                 self,
                 x: pl.Tensor[[16, 256], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, y, out_0)
+                _result = self.main_incore_0(x, y, out_0)
 
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2542,7 +2529,7 @@ class TestInferTileMemorySpaceUnreachableDemand:
     """A demand for a space with no inbound edge in the move graph.
 
     `Acc` is the only such space today: nothing writes L0C except the MAD unit,
-    so `BackendHandler::CanMoveTile` reports no move into it from anywhere. A
+    so `Backend::FindMemPath` reports no move into it from anywhere. A
     tile that must be an accumulator therefore has to be *created* in `Acc` --
     Phase 2 cannot repair the mismatch with a `tile.move` the way it does for a
     Left/Right operand reached from Mat.
@@ -2703,7 +2690,7 @@ class TestInferTileMemorySpaceIterArgInherit:
         """
         # A backend is needed so the Mat tile.create carries the implicit NZ TileView,
         # matching the tile.assemble result type for the loop-carried reassignment.
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -2748,7 +2735,7 @@ class TestInferTileMemorySpaceIterArgInherit:
         the ``tile.create``, the inner from the outer iter-arg via ``AsVarLike``). Pins
         the recursive seeding the single-loop test does not reach.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -2805,7 +2792,7 @@ class TestInferTileMemorySpaceLoopCarriedOperand:
         target can execute -- and the property verifier stayed silent about it,
         so the violation only surfaced in the backend.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -2859,7 +2846,7 @@ class TestInferTileMemorySpaceLoopCarriedOperand:
         carry edge the load defaulted to Vec and the operand was routed
         GM -> UB -> L0B, putting a cube-only operand on the vector core.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -2950,7 +2937,7 @@ class TestInferTileMemorySpaceLoopCarriedOperand:
         operand reached `tile.matmul`'s Right slot with no memory space
         whatsoever.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -3008,12 +2995,12 @@ class TestLoopInvariantMatResidency:
 
     @staticmethod
     def _run_infer(program):
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         return passes.infer_tile_memory_space()(passes.convert_to_ssa()(program))
 
     @staticmethod
     def _run_tensor_infer(program):
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         program = passes.convert_to_ssa()(program)
         program = passes.convert_tensor_to_tile_ops()(program)
         program = passes.flatten_tile_nd_to_2d()(program)
@@ -3225,7 +3212,7 @@ class RetargetedBridgeAttrs:
 
         Before = passes.convert_to_ssa()(pl.parse_program(program.format(body=before_body)))
         Expected = passes.convert_to_ssa()(pl.parse_program(program.format(body=expected_body)))
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         ir.assert_structural_equal(passes.infer_tile_memory_space()(Before), Expected)
 
     def test_private_marker_stripped_when_function_has_no_tile_memory(self):
@@ -3257,7 +3244,7 @@ class MarkerOnlyScalarCall:
         Expected = passes.convert_to_ssa()(
             pl.parse_program(program.format(attrs='attrs={"residency_test_sentinel": 11}'))
         )
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         ir.assert_structural_equal(passes.infer_tile_memory_space()(Before), Expected)
 
     def test_tensor_matmul_stationary_lhs_loads_once(self):
@@ -3267,7 +3254,7 @@ class MarkerOnlyScalarCall:
         loop.  This is the load-once QK shape reported in #2077, reduced to two
         N tiles so the test stays compact.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -3317,7 +3304,7 @@ class MarkerOnlyScalarCall:
         GM->Mat load is invariant; the L0 staging remains in the inner
         pipeline.
         """
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
@@ -4203,8 +4190,8 @@ out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             def worker(
                 self,
                 lhs: pl.Tensor[[16, 128], pl.BF16],
-                mutation: pl.InOut[pl.Tensor[[16, 128], pl.BF16]],
                 rhs: pl.Tensor[[128, 256], pl.BF16],
+                mutation: pl.InOut[pl.Tensor[[16, 128], pl.BF16]],
                 out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             ) -> pl.Tensor[[16, 256], pl.FP32]:
                 for n, (acc,) in pl.range(0, 256, 128, init_values=(out,)):
@@ -4217,16 +4204,16 @@ out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                safe_mutation: pl.InOut[pl.Tensor[[16, 128], pl.BF16]],
                 rhs: pl.Tensor[[128, 256], pl.BF16],
+                safe_mutation: pl.InOut[pl.Tensor[[16, 128], pl.BF16]],
                 out0: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             ) -> pl.Tensor[[16, 256], pl.FP32]:
                 fresh_safe_lhs = pl.create_tensor([16, 128], dtype=pl.BF16)
-                _ignored = self.worker(fresh_safe_lhs, safe_mutation, rhs, out0)
+                _ignored = self.worker(fresh_safe_lhs, rhs, safe_mutation, out0)
                 fresh_shared = pl.create_tensor([16, 128], dtype=pl.BF16)
                 shared_alias = fresh_shared
-                result = self.worker(fresh_shared, shared_alias, rhs, out1)
+                result = self.worker(fresh_shared, rhs, shared_alias, out1)
                 return result
 
         printed = ir.python_print(self._run_tensor_infer(Before))
@@ -4328,6 +4315,75 @@ for n in pl.range(0, 2, 1):
         assert self._line_index(printed, "lhs_k1", "tile.extract") > loop
         assert self._line_index(printed, "tile.load(rhs") > loop
         assert "__compiler_tensor_to_tile_mat_bridge" not in printed
+
+    def test_marked_mx_scale_panel_hoists_load_but_keeps_extracts(self):
+        """On Ascend950, hoist the invariant Mat load of the compiler-created lhs scale panel.
+
+        Keep both L0 scale extracts in the loop so each iteration stages the
+        windows its MX matmuls consume. The external rhs scale load is the negative
+        control because its input lacks the compiler's read-only buffer proof.
+        """
+        params = """
+lhs: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+rhs: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+lhs_scale: pl.Tensor[[16, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+rhs_scale: pl.Tensor[[2, 128], pl.FP8E8M0, pl.MX_B_NN],
+out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+"""
+        body = """
+for n in pl.range(2):
+    panel = pl.tile.load(lhs_scale, [0, 0], [16, 4], target_memory=pl.Mem.Mat)
+    lhs_mat = pl.tile.load(lhs, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+    rhs_mat = pl.tile.load(rhs, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+    rhs_panel = pl.tile.load(rhs_scale, [0, 0], [2, 128], target_memory=pl.Mem.Mat)
+    sa0 = pl.tile.extract(panel, 0, n * 2, [16, 2], target_memory=pl.Mem.LeftScale)
+    sa1 = pl.tile.extract(panel, 0, 0, [16, 2], target_memory=pl.Mem.LeftScale)
+    sb = pl.tile.extract(rhs_panel, 0, 0, [2, 128], target_memory=pl.Mem.RightScale)
+    a = pl.tile.extract(lhs_mat, 0, 0, [16, 64], target_memory=pl.Mem.Left)
+    b = pl.tile.extract(rhs_mat, 0, 0, [64, 128], target_memory=pl.Mem.Right)
+    acc = pl.tile.matmul_mx(a, sa0, b, sb)
+    result = pl.tile.matmul_mx_acc(acc, a, sa1, b, sb)
+"""
+        before = self._parse_marked_program(
+            params,
+            "lhs, rhs, lhs_scale, rhs_scale, out",
+            body,
+            fresh_param="lhs_scale",
+            fresh_expr="pl.create_tensor([16, 4], dtype=pl.FP8E8M0, layout=pl.MX_A_ZZ)",
+        )
+        backend.set_backend_type(BackendType.Ascend950)
+        after = passes.infer_tile_memory_space()(passes.convert_to_ssa()(before))
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        assert isinstance(kernel.body, ir.SeqStmts)
+        lhs_scale, rhs_scale = kernel.params[2:4]
+
+        def loads_from(stmts, source):
+            return [
+                stmt
+                for stmt in stmts
+                if isinstance(stmt, ir.AssignStmt)
+                and isinstance(stmt.value, ir.Call)
+                and stmt.value.op.name == _OP_TILE_LOAD
+                and stmt.value.args[0].same_as(source)
+            ]
+
+        (loop,) = [stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.ForStmt)]
+        assert isinstance(loop.body, ir.ControlFlowBody)
+        before_loop = kernel.body.stmts[: kernel.body.stmts.index(loop)]
+        (panel,) = loads_from(before_loop, lhs_scale)
+        assert not loads_from(loop.body.stmts.stmts, lhs_scale)
+        assert not loads_from(before_loop, rhs_scale)
+        assert len(loads_from(loop.body.stmts.stmts, rhs_scale)) == 1
+        extracts = [
+            stmt
+            for stmt in loop.body.stmts.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == _OP_TILE_EXTRACT
+            and stmt.value.args[0].same_as(panel.var)
+        ]
+        assert len(extracts) == 2
 
     def test_marked_transposed_mat_panel_fanout_hoists_only_load(self):
         """A transposed Mat view may fan out while its staging stays local."""
@@ -4909,6 +4965,43 @@ class TestRewrittenTileLayout:
                 _output = result
 
         ir.assert_structural_equal(passes.infer_tile_memory_space()(Before), Before)
+
+
+@pytest.mark.parametrize("dtype", [pl.fp4e2m1x2, pl.fp4e1m2x2])
+def test_packed_fp4_inferred_mat_load_retargets_carrier_shape(dtype):
+    backend.set_backend_type(BackendType.Ascend950)
+
+    # Matrix input constraints drive Mat staging; tile.move itself places no
+    # demand on its input. This tests inference only, before native MX codegen.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 64], dtype],
+            y: pl.Tensor[[64, 32], dtype, pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)],
+        ):
+            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 32])
+            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[32, 16])
+            _product = pl.tile.matmul(loaded, rhs_tile)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 64], dtype],
+            y: pl.Tensor[[64, 32], dtype, pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)],
+        ):
+            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 32], target_memory=pl.Mem.Mat)
+            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[32, 16], target_memory=pl.Mem.Mat)
+            loaded_Left = pl.tile.move(loaded, target_memory=pl.Mem.Left)
+            rhs_tile_Right = pl.tile.move(rhs_tile, target_memory=pl.Mem.Right)
+            _product = pl.tile.matmul(loaded_Left, rhs_tile_Right)
+
+    after = passes.infer_tile_memory_space()(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(pl.parse_program(ir.python_print(after)), after)
 
 
 if __name__ == "__main__":

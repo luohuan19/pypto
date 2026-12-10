@@ -41,6 +41,7 @@ class IRVisitor : public IRFunctor<void> {
   virtual void VisitFunction(const FunctionPtr& func);
 
   void VisitExpr(const ExprPtr& expr) override;
+  virtual void VisitControlFlowBody(const ControlFlowBodyPtr& body);
   void VisitStmt(const StmtPtr& stmt) override;
 
  protected:
@@ -99,10 +100,10 @@ class IRVisitor : public IRFunctor<void> {
   // Statement types
   void VisitStmt_(const AssignStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
-  void VisitStmt_(const YieldStmtPtr& op) override;
   void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitStmt_(const ForStmtPtr& op) override;
   void VisitStmt_(const WhileStmtPtr& op) override;
+  virtual void VisitLoopStmt_(const LoopStmtPtr& op);
   void VisitStmt_(const InCoreScopeStmtPtr& op) override;
   void VisitStmt_(const ClusterScopeStmtPtr& op) override;
   void VisitStmt_(const HierarchyScopeStmtPtr& op) override;
@@ -129,8 +130,11 @@ class IRVisitor : public IRFunctor<void> {
   void VisitStmt_(const RuntimeScopeStmtPtr& op) override;
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override;
   void VisitStmt_(const GraphScopeStmtPtr& op) override;
+  void VisitStmt_(const RegScopeStmtPtr& op) override;
   void VisitStmt_(const SeqStmtsPtr& op) override;
   void VisitStmt_(const EvalStmtPtr& op) override;
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override;
+  void VisitStmt_(const SimtScopeStmtPtr& op) override;
   void VisitStmt_(const BreakStmtPtr& op) override;
   void VisitStmt_(const ContinueStmtPtr& op) override;
   void VisitStmt_(const InlineStmtPtr& op) override;

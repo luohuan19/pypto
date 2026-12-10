@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -38,6 +40,8 @@
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/verification_error.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
 namespace ir {
@@ -70,6 +74,8 @@ std::string ErrorTypeToString(ErrorType type) {
       return "TILE_VIEW_MISMATCH";
     case ErrorType::BUFFER_DESCRIPTOR_MISMATCH:
       return "BUFFER_DESCRIPTOR_MISMATCH";
+    case ErrorType::ASYNC_HANDLE_MISMATCH:
+      return "ASYNC_HANDLE_MISMATCH";
     case ErrorType::TENSOR_LAYOUT_MISMATCH:
       return "TENSOR_LAYOUT_MISMATCH";
     default:
@@ -80,7 +86,14 @@ std::string ErrorTypeToString(ErrorType type) {
 
 namespace {
 
-/// What an ND argument of a ``device=`` dispatch hands an NZ parameter, from
+bool ContainsCcuRegistration(const TypePtr& type) {
+  if (auto tuple = As<TupleType>(type)) {
+    return std::any_of(tuple->types_.begin(), tuple->types_.end(), ContainsCcuRegistration);
+  }
+  return IsA<CcuRegistrationType>(type);
+}
+
+/// What an ND argument of a ``worker=`` dispatch hands an NZ parameter, from
 /// best to worst so the worst of several possible values wins.
 enum class NzDispatchArg {
   kWholeMatrices,  ///< A host parameter, or slices of one keeping its last two axes whole
@@ -102,8 +115,8 @@ class TypeChecker : public IRVisitor {
   void VisitExpr(const ExprPtr& expr) override;
   void VisitExpr_(const CallPtr& op) override;
   void VisitExpr_(const SubmitPtr& op) override;
-  void VisitStmt_(const ForStmtPtr& op) override;
-  void VisitStmt_(const WhileStmtPtr& op) override;
+  void VisitStmt_(const ReturnStmtPtr& op) override;
+  void VisitLoopStmt_(const LoopStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
 
   [[nodiscard]] const std::vector<Diagnostic>& GetDiagnostics() const { return diagnostics_; }
@@ -115,7 +128,7 @@ class TypeChecker : public IRVisitor {
   /// The function being checked; its body is where a dispatch argument is traced.
   FunctionPtr func_;
   /// Every value each Var can hold in ``func_``, and ``func_``'s parameters,
-  /// built on first use: only an ND-to-NZ dispatch argument needs tracing.
+  /// built on first use for layout checks.
   std::unordered_map<const Var*, std::vector<ExprPtr>> var_values_;
   std::unordered_set<const Var*> func_params_;
   bool var_values_built_ = false;
@@ -128,21 +141,22 @@ class TypeChecker : public IRVisitor {
   void CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
                            bool is_device_dispatch);
 
+  void CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span);
+
+  /// Check packed numerical formats independently of layouts and return types.
+  void CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
+                                 bool is_submit);
+
   /**
-   * @brief Trace an ND argument of a ``device=`` dispatch back to what it hands
+   * @brief Trace an ND argument of a ``worker=`` dispatch back to what it hands
    * an NZ parameter
    */
   NzDispatchArg ClassifyNzDispatchArg(const ExprPtr& arg);
-
+  void CollectVarValues();
   /**
    * @brief Record an error
    */
   void RecordError(typecheck::ErrorType type, const std::string& message, const Span& span);
-
-  /**
-   * @brief Get the last statement in a statement block (recursive for SeqStmts)
-   */
-  StmtPtr GetLastStmt(const StmtPtr& stmt);
 
   /**
    * @brief Check strict type equality at a call/control-flow boundary
@@ -183,18 +197,39 @@ void TypeChecker::VisitFunction(const FunctionPtr& func) {
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     if (!param) continue;
+    if (ContainsCcuRegistration(param->GetType())) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration handles cannot be function parameters", param->span_);
+    }
     ValidateTypeValidShape(
         param->GetType(),
         "Function '" + func->name_ + "' parameter[" + std::to_string(i) + "] '" + param->name_hint_ + "'",
         param->span_);
   }
   for (size_t i = 0; i < func->return_types_.size(); ++i) {
+    if (ContainsCcuRegistration(func->return_types_[i])) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration handles cannot be function returns", func->span_);
+    }
     ValidateTypeValidShape(func->return_types_[i],
                            "Function '" + func->name_ + "' return type[" + std::to_string(i) + "]",
                            func->span_);
   }
   if (func->body_) {
     VisitStmt(func->body_);
+  }
+}
+
+void TypeChecker::VisitStmt_(const ReturnStmtPtr& op) {
+  IRVisitor::VisitStmt_(op);
+  for (size_t i = 0; i < op->value_.size(); ++i) {
+    // A function may omit its return annotation. Declared handle types were
+    // already diagnosed in VisitFunction.
+    if (ContainsCcuRegistration(op->value_[i]->GetType()) &&
+        (!func_ || i >= func_->return_types_.size() || !ContainsCcuRegistration(func_->return_types_[i]))) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration handles cannot be function returns", op->span_);
+    }
   }
 }
 
@@ -224,75 +259,6 @@ std::optional<TensorLayout> TensorLayoutOf(const TypePtr& type) {
   if (!tensor_type->tensor_view_) return TensorLayout::ND;
   return tensor_type->tensor_view_->layout;
 }
-
-/// Every value each Var can hold in a function body: what an ``AssignStmt``
-/// binds it to (several before SSA), an ``IterArg``'s initial value and each
-/// value yielded back into it, and each value a loop or ``if`` result variable
-/// receives. A Var absent from the map is bound some other way.
-class VarValueCollector : public IRVisitor {
- public:
-  std::unordered_map<const Var*, std::vector<ExprPtr>> values;
-
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    if (op && op->var_) values[op->var_.get()].push_back(op->value_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const ForStmtPtr& op) override {
-    if (!op) return;
-    yield_targets_.push_back(RecordLoopCarried(op->iter_args_, op->return_vars_));
-    IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    yield_targets_.push_back(RecordLoopCarried(op->iter_args_, op->return_vars_));
-    IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
-  }
-
-  void VisitStmt_(const IfStmtPtr& op) override {
-    if (!op) return;
-    std::vector<const Var*> targets;
-    targets.reserve(op->return_vars_.size());
-    for (const auto& return_var : op->return_vars_) targets.push_back(return_var.get());
-    yield_targets_.push_back(std::move(targets));
-    IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
-  }
-
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    if (op && !yield_targets_.empty()) {
-      const auto& targets = yield_targets_.back();
-      for (size_t i = 0; i < op->value_.size() && i < targets.size(); ++i) {
-        if (targets[i]) values[targets[i]].push_back(op->value_[i]);
-      }
-    }
-    IRVisitor::VisitStmt_(op);
-  }
-
- private:
-  /// Per enclosing For / While / If, innermost last: the Vars its yields bind.
-  std::vector<std::vector<const Var*>> yield_targets_;
-
-  /// Record a loop's carried values; return the Vars its body's yields bind.
-  std::vector<const Var*> RecordLoopCarried(const std::vector<IterArgPtr>& iter_args,
-                                            const std::vector<VarPtr>& return_vars) {
-    std::vector<const Var*> targets;
-    targets.reserve(iter_args.size());
-    for (size_t i = 0; i < iter_args.size(); ++i) {
-      const auto& iter_arg = iter_args[i];
-      targets.push_back(iter_arg.get());
-      if (!iter_arg) continue;
-      values[iter_arg.get()].push_back(iter_arg->initValue_);
-      // The result holds the carried value after the last trip (or the initial
-      // value after none), which is exactly what the IterArg can hold.
-      if (i < return_vars.size() && return_vars[i]) values[return_vars[i].get()].push_back(iter_arg);
-    }
-    return targets;
-  }
-};
 
 /// Whether a ``tensor.slice`` takes the last two axes of its source whole: full
 /// extent at offset 0, and neither one dropped. Only such a slice selects whole
@@ -324,17 +290,213 @@ bool SliceKeepsMatrixWhole(const CallPtr& slice) {
 
 }  // namespace
 
+void TypeChecker::CollectVarValues() {
+  if (var_values_built_) return;
+  VarValueCollector collector;
+  if (func_ && func_->body_) collector.VisitStmt(func_->body_);
+  var_values_ = std::move(collector.values);
+  if (func_) {
+    for (const auto& param : func_->params_) func_params_.insert(param.get());
+  }
+  var_values_built_ = true;
+}
+
+// A source-level variable can be rebound. Only ConvertToSSA's output gives each
+// use a unique defining Var pointer. Keep the provenance walk local to its function.
+class AsyncHandleChecker : public IRVisitor {
+ public:
+  AsyncHandleChecker(StmtPtr body, std::vector<Diagnostic>& diagnostics)
+      : definitions_(std::move(body)), diagnostics_(diagnostics) {}
+
+  std::unordered_set<const Var*> deferred_transfers;
+  void VisitStmt(const StmtPtr& stmt) override;
+  void VisitExpr_(const CallPtr& op) override;
+
+ private:
+  // A tile async transfer and its completion must execute in the same branch and loop
+  // iteration. Both directions carry the event at tuple index 1, so one pending set covers
+  // pld.tile.get_async and pld.tile.put_async alike.
+  struct Region {
+    // Ancestor sets stay unchanged while visiting a child: completion consumes only a local
+    // transfer.
+    bool outer_pending_on_return;
+    bool outer_pending_on_loop_exit;
+    std::unordered_set<const Var*> pending_transfers;
+    [[nodiscard]] bool PendingOnReturn() const {
+      return outer_pending_on_return || !pending_transfers.empty();
+    }
+    [[nodiscard]] bool PendingOnLoopExit() const {
+      return outer_pending_on_loop_exit || !pending_transfers.empty();
+    }
+  };
+  Region* region_ = nullptr;
+  StmtPtr statement_;
+  void Report(const Span& span, const std::string& message);
+  void CheckExit(const StmtPtr& stmt);
+  void VisitStmt_(const ReturnStmtPtr& stmt) override {
+    IRVisitor::VisitStmt_(stmt);
+    CheckExit(stmt);
+  }
+  void VisitStmt_(const BreakStmtPtr& stmt) override { CheckExit(stmt); }
+  void VisitStmt_(const ContinueStmtPtr& stmt) override { CheckExit(stmt); }
+  AsyncHandleDefinitions definitions_;
+  std::vector<Diagnostic>& diagnostics_;
+  std::optional<std::unordered_map<const Var*, bool>> prefetch_handles_;
+
+  bool IsPrefetchHandle(const ExprPtr& expr);
+  void CheckAsyncOperands(const CallPtr& op);
+};
+
+void AsyncHandleChecker::Report(const Span& span, const std::string& message) {
+  diagnostics_.emplace_back(DiagnosticSeverity::Error, "AsyncHandleProvenance",
+                            static_cast<int>(typecheck::ErrorType::ASYNC_HANDLE_MISMATCH), message, span);
+}
+
+void AsyncHandleChecker::VisitStmt(const StmtPtr& stmt) {
+  // The direct statement children of an if are its arms, and of a loop its body.
+  // Other statement containers (e.g. SeqStmts) preserve the current region.
+  auto parent = std::exchange(statement_, stmt);
+  const bool loop_body = IsA<LoopStmt>(parent);
+  if (!parent || loop_body || IsA<IfStmt>(parent)) {
+    // Return can leave all ancestors. Break and continue leave only regions inside the innermost loop.
+    Region region{
+        region_ && region_->PendingOnReturn(), !loop_body && region_ && region_->PendingOnLoopExit(), {}};
+    auto* outer = std::exchange(region_, &region);
+    IRVisitor::VisitStmt(stmt);
+    if (!region.pending_transfers.empty()) {
+      Report(stmt->span_,
+             "a tile async transfer requires exactly one wait_event or defer_wait_event "
+             "in the same branch and loop iteration");
+    }
+    region_ = outer;
+  } else {
+    IRVisitor::VisitStmt(stmt);
+  }
+  statement_ = std::move(parent);
+}
+
+void AsyncHandleChecker::CheckExit(const StmtPtr& stmt) {
+  if (IsA<ReturnStmt>(stmt) ? region_->PendingOnReturn() : region_->PendingOnLoopExit()) {
+    Report(stmt->span_,
+           "control flow can exit before the wait_event or defer_wait_event for a tile async "
+           "transfer");
+  }
+}
+
+bool IsTileAsyncTransfer(const CallPtr& op) {
+  return IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async");
+}
+
+bool AsyncHandleChecker::IsPrefetchHandle(const ExprPtr& expr) {
+  auto is_prefetch = [](const ExprPtr& value) {
+    auto call = As<Call>(value);
+    return IsOp(call, "prefetch.async_prefetch") || IsOp(call, "prefetch.session");
+  };
+  auto var = AsVarLike(expr);
+  if (!var) return is_prefetch(expr);
+  if (!prefetch_handles_) {
+    prefetch_handles_ = definitions_.Values().CommonOrigins<bool>(
+        [](const TypePtr& type) { return IsA<AsyncEventType>(type) || IsA<AsyncSessionType>(type); },
+        [&](const ExprPtr& value) { return std::make_pair(AsVarLike(value).get(), is_prefetch(value)); });
+  }
+  auto it = prefetch_handles_->find(var.get());
+  return it != prefetch_handles_->end() && it->second;
+}
+
+void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
+  const auto mismatch = [&](const std::string& message) {
+    Report(op->span_, op->op_->name_ + " " + message);
+  };
+  if (IsTileAsyncTransfer(op) &&
+      op->GetKwarg<int>("cqe_policy", 0) != static_cast<int>(UrmaCqePolicy::NoCqe)) {
+    auto assign = As<AssignStmt>(statement_);
+    if (assign && assign->value_ == op) {
+      region_->pending_transfers.insert(assign->var_.get());
+    } else {
+      mismatch("requires a bound event for wait_event or defer_wait_event");
+    }
+  }
+  if (IsTileAsyncTransfer(op) && op->args_.size() == 4) {
+    if (!IsOp(As<Call>(definitions_.Resolve(op->args_[3]).value), "pld.system.make_session")) {
+      mismatch("requires a session from pld.system.make_session in this function");
+    }
+    return;
+  }
+  if (!IsOp(op, "pld.system.wait_event") && !IsOp(op, "pld.system.defer_wait_event") &&
+      !IsOp(op, "prefetch.wait")) {
+    return;
+  }
+  if (op->args_.empty()) return;
+  if (IsOp(op, "prefetch.wait")) {
+    if (!IsPrefetchHandle(op->args_[0])) {
+      mismatch("requires an event traceable to prefetch.async_prefetch");
+    }
+    if (op->args_.size() == 2 && !IsPrefetchHandle(op->args_[1])) {
+      mismatch("requires a prefetch session traceable to prefetch.session on every path");
+    }
+    return;
+  }
+  const auto producer = definitions_.EventProducer(op->args_[0]);
+  auto submit = As<Call>(producer.value);
+  if (IsTileAsyncTransfer(submit)) {
+    if (submit->GetKwarg<int>("cqe_policy", 0) == static_cast<int>(UrmaCqePolicy::NoCqe)) {
+      mismatch("cannot consume a NoCqe event");
+      return;
+    }
+    if (!region_->pending_transfers.erase(AsVarLike(producer.identity).get())) {
+      mismatch(
+          "requires a preceding, unconsumed tile async transfer event in the same branch and loop iteration");
+    }
+    if (IsOp(op, "pld.system.defer_wait_event")) {
+      if (IsOp(submit, "pld.tile.get_async") && !submit->kwargs_.empty()) {
+        mismatch("requires wait_event when GET submission controls are specified");
+      }
+      deferred_transfers.insert(AsVarLike(producer.identity).get());
+    }
+  }
+  const bool implicit_session = IsOp(submit, "pld.tensor.get_async_event");
+  const bool explicit_session = IsTileAsyncTransfer(submit);
+  if (!implicit_session && !explicit_session) {
+    mismatch("requires a statically traceable distributed transfer event from this function");
+  } else if (implicit_session && op->args_.size() == 2) {
+    mismatch("requires the event-only form for tensor GET; omit the session argument");
+  } else if (op->args_.size() == 2) {
+    const auto session = definitions_.Resolve(op->args_[1]);
+    if (!IsOp(As<Call>(session.value), "pld.system.make_session")) {
+      mismatch("requires an explicit session from pld.system.make_session");
+    } else if (explicit_session && submit->args_.size() == 4 &&
+               definitions_.Resolve(submit->args_[3]).identity != session.identity) {
+      mismatch("requires the same session that submitted the transfer");
+    }
+  }
+}
+
+void AsyncHandleChecker::VisitExpr_(const CallPtr& op) {
+  if (IsTileAsyncTransfer(op) ||
+      (!op->args_.empty() && op->args_.front() && As<AsyncEventType>(op->args_.front()->GetType()))) {
+    CheckAsyncOperands(op);
+  }
+  IRVisitor::VisitExpr_(op);
+}
+
+class AsyncHandleProvenanceVerifier : public PropertyVerifier {
+ public:
+  [[nodiscard]] std::string GetName() const override { return "AsyncHandleProvenance"; }
+
+  void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
+    if (!program) return;
+    for (const auto& [gvar, func] : program->functions_) {
+      if (func && func->body_) {
+        AsyncHandleChecker checker(func->body_, diagnostics);
+        checker.VisitStmt(func->body_);
+      }
+    }
+  }
+};
+
 NzDispatchArg TypeChecker::ClassifyNzDispatchArg(const ExprPtr& arg) {
   if (auto var = AsVarLike(arg)) {
-    if (!var_values_built_) {
-      VarValueCollector collector;
-      if (func_ && func_->body_) collector.VisitStmt(func_->body_);
-      var_values_ = std::move(collector.values);
-      if (func_) {
-        for (const auto& param : func_->params_) func_params_.insert(param.get());
-      }
-      var_values_built_ = true;
-    }
+    CollectVarValues();
     // Only a parameter is the buffer as the host holds it. The trace stays in
     // this function, so a window passed into a helper arrives there as a
     // parameter and is not followed back to the caller.
@@ -390,7 +552,23 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
     if (!param || !args[i]) continue;
     auto want = TensorLayoutOf(param->GetType());
     auto got = TensorLayoutOf(args[i]->GetType());
-    if (!want || !got || *want == *got) continue;
+    if (!want || !got) continue;
+    if (*want == *got) {
+      if (*want == TensorLayout::NZ) {
+        const auto expected_type = AsTensorTypeLike(param->GetType());
+        const auto actual_type = AsTensorTypeLike(args[i]->GetType());
+        const auto expected_c0 =
+            expected_type->tensor_view_ ? expected_type->tensor_view_->c0.value_or(8) : 8;
+        const auto actual_c0 = actual_type->tensor_view_ ? actual_type->tensor_view_->c0.value_or(8) : 8;
+        if (expected_c0 != actual_c0) {
+          RecordError(
+              typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH,
+              "NZ C0 width mismatch at argument " + std::to_string(i) + " of call to '" + callee->name_ + "'",
+              span);
+        }
+      }
+      continue;
+    }
     // DN is the one layout a parameter cannot declare: ``pl.Tensor[..., pl.DN]``
     // is rejected by the parser, and a DN value is *derived* at the use site
     // (``pl.transpose(x, -2, -1)``, or a slice of such a view) rather than
@@ -400,7 +578,7 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
     // ``OptimizeOrchTensors`` also rewrites such a parameter's view with
     // explicit strides, which is what makes the pattern lower correctly.
     if (*want == TensorLayout::DN || *got == TensorLayout::DN) continue;
-    // A ``device=`` dispatch crosses from a host driver into a device program,
+    // A ``worker=`` dispatch crosses from a host driver into a device program,
     // and what crosses it is a buffer: the driver never reads these bytes, it
     // only says which card they are on. The callee's parameter is therefore the
     // only claim about their order, and an ND argument is the absence of a
@@ -450,13 +628,84 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
   }
 }
 
+void TypeChecker::CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args,
+                                            const Span& span, bool is_submit) {
+  if (!program_ || !As<GlobalVar>(callee_op)) return;
+  auto callee = program_->GetFunction(callee_op->name_);
+  if (!callee) return;
+
+  // Match the parser's optional Out/InOut binding in one linear walk. Reserve
+  // actuals for all required inputs, including a trailing CommCtx suffix, so
+  // an omitted output never shifts a packed input onto the wrong formal.
+  size_t remaining_required = static_cast<size_t>(
+      std::count(callee->param_directions_.begin(), callee->param_directions_.end(), ParamDirection::In));
+  const bool omitted_outputs = is_submit && args.size() < callee->params_.size();
+  size_t arg_index = 0;
+  for (size_t param_index = 0; param_index < callee->params_.size() && arg_index < args.size();
+       ++param_index) {
+    if (omitted_outputs) {
+      if (callee->param_directions_[param_index] == ParamDirection::In) {
+        --remaining_required;
+      } else if (args.size() - arg_index <= remaining_required) {
+        continue;
+      }
+    }
+    const size_t actual_index = arg_index++;
+    const auto& param = callee->params_[param_index];
+    if (!param || !args[actual_index]) continue;
+    auto expected = std::dynamic_pointer_cast<const ShapedType>(param->GetType());
+    auto actual = std::dynamic_pointer_cast<const ShapedType>(args[actual_index]->GetType());
+    // UINT8/INT8 storage still needs an explicit alias at a typed call boundary.
+    if (!expected || !actual || (!expected->dtype_.IsPackedFp4() && !actual->dtype_.IsPackedFp4()) ||
+        expected->dtype_ == actual->dtype_) {
+      continue;
+    }
+    std::ostringstream msg;
+    msg << "Dtype mismatch at argument " << actual_index << " of call to '" << callee->name_
+        << "': parameter '" << param->name_hint_ << "' expects " << expected->dtype_.ToString()
+        << " but the argument is " << actual->dtype_.ToString()
+        << "; packed FP4 formats must match; use an explicit numerical cast, "
+           "or reinterpret_view for supported byte aliases";
+    RecordError(typecheck::ErrorType::DTYPE_MISMATCH, msg.str(), span);
+  }
+}
+
+void TypeChecker::CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span) {
+  for (const auto& arg : args) {
+    if (arg && ContainsCcuRegistration(arg->GetType())) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration is only valid in HOST dispatch bindings", span);
+    }
+  }
+}
+
 void TypeChecker::VisitExpr_(const CallPtr& op) {
-  if (op) CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrDevice));
+  if (op) {
+    if (IsOp(op, "pld.system.register_ccu")) {
+      auto callee = program_ ? program_->GetFunction(op->GetKwarg<std::string>("callee")) : nullptr;
+      auto chip = program_ ? program_->GetFunction(op->GetKwarg<std::string>("chip_callee")) : nullptr;
+      if (!func_ || func_->level_ != Level::HOST || !callee || callee->func_type_ != FunctionType::CCU ||
+          !chip || chip->level_ != Level::CHIP || !IsOrchestrationLike(chip->func_type_) ||
+          !IsA<CcuRegistrationType>(op->GetType()) || !op->HasAttr(kAttrWorker)) {
+        RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                    "register_ccu requires a HOST resource result, explicit device, valid CCU callee and "
+                    "CHIP callable symbols",
+                    op->span_);
+      }
+    }
+    CheckCcuArguments(op->args_, op->span_);
+    CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
+    CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, false);
+  }
   IRVisitor::VisitExpr_(op);
 }
 
 void TypeChecker::VisitExpr_(const SubmitPtr& op) {
-  if (op) CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrDevice));
+  if (op) {
+    CheckCcuArguments(op->args_, op->span_);
+    CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
+    CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, true);
+  }
   IRVisitor::VisitExpr_(op);
 }
 
@@ -497,19 +746,6 @@ void TypeChecker::ValidateTypeValidShape(const TypePtr& type, const std::string&
                           : typecheck::ErrorType::SHAPE_VALUE_MISMATCH;
     RecordError(error_type, context + " has invalid " + error.message, span);
   }
-}
-
-StmtPtr TypeChecker::GetLastStmt(const StmtPtr& stmt) {
-  if (!stmt) return nullptr;
-
-  // If it's a SeqStmts, recursively get the last statement
-  if (auto seq = As<SeqStmts>(stmt)) {
-    if (!seq->stmts_.empty()) {
-      return GetLastStmt(seq->stmts_.back());
-    }
-  }
-
-  return stmt;
 }
 
 void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, const std::string& context,
@@ -612,6 +848,12 @@ void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, 
                              : tensor2->shape_;
     check_shape(valid1, valid2, "Valid shape");
 
+    if (tensor1->tensor_view_ && tensor2->tensor_view_ && tensor1->tensor_view_->layout == TensorLayout::NZ &&
+        tensor2->tensor_view_->layout == TensorLayout::NZ &&
+        tensor1->tensor_view_->c0.value_or(8) != tensor2->tensor_view_->c0.value_or(8)) {
+      RecordError(typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH, "Tensor NZ C0 width mismatch in " + context,
+                  span);
+    }
     const auto pad1 = tensor1->tensor_view_ ? tensor1->tensor_view_->pad : PadValue::null;
     const auto pad2 = tensor2->tensor_view_ ? tensor2->tensor_view_->pad : PadValue::null;
     if (pad1 != pad2) {
@@ -690,41 +932,46 @@ void TypeChecker::CheckIsBoolCondition(const ExprPtr& expr, const std::string& c
   }
 }
 
-void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
+void TypeChecker::VisitLoopStmt_(const LoopStmtPtr& op) {
   if (!op) return;
 
-  // Check start, stop, step must be ScalarType
-  if (op->start_ && op->start_->GetType()) {
-    CheckIsScalarType(op->start_, "ForStmt start", op->span_);
-  }
-  if (op->stop_ && op->stop_->GetType()) {
-    CheckIsScalarType(op->stop_, "ForStmt stop", op->span_);
-  }
-  if (op->step_ && op->step_->GetType()) {
-    CheckIsScalarType(op->step_, "ForStmt step", op->span_);
+  if (auto for_stmt = As<ForStmt>(op)) {
+    if (for_stmt->start_ && for_stmt->start_->GetType()) {
+      CheckIsScalarType(for_stmt->start_, "ForStmt start", op->span_);
+    }
+    if (for_stmt->stop_ && for_stmt->stop_->GetType()) {
+      CheckIsScalarType(for_stmt->stop_, "ForStmt stop", op->span_);
+    }
+    if (for_stmt->step_ && for_stmt->step_->GetType()) {
+      CheckIsScalarType(for_stmt->step_, "ForStmt step", op->span_);
+    }
+  } else if (auto while_stmt = As<WhileStmt>(op);
+             while_stmt && while_stmt->condition_ && while_stmt->condition_->GetType()) {
+    CheckIsScalarType(while_stmt->condition_, "WhileStmt condition", op->span_);
+    CheckIsBoolCondition(while_stmt->condition_, "WhileStmt condition", op->span_);
   }
 
+  const auto loop_name = op->TypeName();
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
-    StmtPtr last_stmt = GetLastStmt(op->body_);
-    auto yield_stmt = As<YieldStmt>(last_stmt);
+    const auto& body = op->body_;
 
-    if (yield_stmt) {
+    if (body) {
       // Check that all three vectors have the same size
       size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->value_.size();
+      size_t num_yield_values = body->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
         std::ostringstream msg;
-        msg << "ForStmt size mismatch: iter_args=" << num_iter_args << ", yield values=" << num_yield_values
-            << ", return_vars=" << num_return_vars;
+        msg << loop_name << " size mismatch: iter_args=" << num_iter_args
+            << ", yield values=" << num_yield_values << ", return_vars=" << num_return_vars;
         RecordError(typecheck::ErrorType::SIZE_MISMATCH, msg.str(), op->span_);
       } else {
         // Check type consistency for each index
         for (size_t i = 0; i < num_iter_args; ++i) {
           const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->value_[i];
+          const auto& yield_value = body->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
@@ -737,15 +984,15 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
           if (!init_type || !declared_type || !yield_type || !return_type) continue;
 
           // Check every edge of the loop-carried type contract.
-          CheckTypeEquality(init_type, declared_type, "ForStmt",
+          CheckTypeEquality(init_type, declared_type, loop_name,
                             "iter_arg[" + std::to_string(i) + "] initValue",
                             "declared iter_arg[" + std::to_string(i) + "]", op->span_);
 
-          CheckTypeEquality(declared_type, yield_type, "ForStmt",
+          CheckTypeEquality(declared_type, yield_type, loop_name,
                             "declared iter_arg[" + std::to_string(i) + "]",
                             "yield value[" + std::to_string(i) + "]", op->span_);
 
-          CheckTypeEquality(yield_type, return_type, "ForStmt", "yield value[" + std::to_string(i) + "]",
+          CheckTypeEquality(yield_type, return_type, loop_name, "yield value[" + std::to_string(i) + "]",
                             "return_var[" + std::to_string(i) + "]", op->span_);
         }
       }
@@ -753,68 +1000,7 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
   }
 
   // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
-}
-
-void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
-  if (!op) return;
-
-  // Check condition must be ScalarType with BOOL dtype
-  if (op->condition_ && op->condition_->GetType()) {
-    CheckIsScalarType(op->condition_, "WhileStmt condition", op->span_);
-    CheckIsBoolCondition(op->condition_, "WhileStmt condition", op->span_);
-  }
-
-  // Check type consistency between iter_args initValue, yield values, and return_vars
-  if (!op->iter_args_.empty()) {
-    StmtPtr last_stmt = GetLastStmt(op->body_);
-    auto yield_stmt = As<YieldStmt>(last_stmt);
-
-    if (yield_stmt) {
-      // Check that all three vectors have the same size
-      size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->value_.size();
-      size_t num_return_vars = op->return_vars_.size();
-
-      if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
-        std::ostringstream msg;
-        msg << "WhileStmt size mismatch: iter_args=" << num_iter_args << ", yield values=" << num_yield_values
-            << ", return_vars=" << num_return_vars;
-        RecordError(typecheck::ErrorType::SIZE_MISMATCH, msg.str(), op->span_);
-      } else {
-        // Check type consistency for each index
-        for (size_t i = 0; i < num_iter_args; ++i) {
-          const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->value_[i];
-          const auto& return_var = op->return_vars_[i];
-
-          if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
-
-          auto init_type = iter_arg->initValue_->GetType();
-          auto declared_type = iter_arg->GetType();
-          auto yield_type = yield_value->GetType();
-          auto return_type = return_var->GetType();
-
-          if (!init_type || !declared_type || !yield_type || !return_type) continue;
-
-          // Check every edge of the loop-carried type contract.
-          CheckTypeEquality(init_type, declared_type, "WhileStmt",
-                            "iter_arg[" + std::to_string(i) + "] initValue",
-                            "declared iter_arg[" + std::to_string(i) + "]", op->span_);
-
-          CheckTypeEquality(declared_type, yield_type, "WhileStmt",
-                            "declared iter_arg[" + std::to_string(i) + "]",
-                            "yield value[" + std::to_string(i) + "]", op->span_);
-
-          CheckTypeEquality(yield_type, return_type, "WhileStmt", "yield value[" + std::to_string(i) + "]",
-                            "return_var[" + std::to_string(i) + "]", op->span_);
-        }
-      }
-    }
-  }
-
-  // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
+  IRVisitor::VisitLoopStmt_(op);
 }
 
 void TypeChecker::VisitStmt_(const IfStmtPtr& op) {
@@ -827,17 +1013,13 @@ void TypeChecker::VisitStmt_(const IfStmtPtr& op) {
   }
 
   // Check type consistency only if return_vars is not empty
-  if (!op->return_vars_.empty() && op->else_body_.has_value()) {
-    StmtPtr then_last = GetLastStmt(op->then_body_);
-    StmtPtr else_last = GetLastStmt(op->else_body_.value());
-
-    auto then_yield = As<YieldStmt>(then_last);
-    auto else_yield = As<YieldStmt>(else_last);
-
+  if (!op->return_vars_.empty() && op->HasElse()) {
+    const auto& then_yield = op->then_body_;
+    const auto& else_yield = op->else_body_;
     if (then_yield && else_yield) {
       // Check type consistency between then yield and else yield
-      size_t num_then_values = then_yield->value_.size();
-      size_t num_else_values = else_yield->value_.size();
+      size_t num_then_values = then_yield->yield_values_.size();
+      size_t num_else_values = else_yield->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_then_values != num_else_values || num_then_values != num_return_vars) {
@@ -848,8 +1030,8 @@ void TypeChecker::VisitStmt_(const IfStmtPtr& op) {
       } else {
         // Check type consistency for each index
         for (size_t i = 0; i < num_then_values; ++i) {
-          const auto& then_value = then_yield->value_[i];
-          const auto& else_value = else_yield->value_[i];
+          const auto& then_value = then_yield->yield_values_[i];
+          const auto& else_value = else_yield->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!then_value || !else_value || !return_var) continue;
@@ -898,6 +1080,21 @@ class TypeCheckPropertyVerifierImpl : public PropertyVerifier {
     }
   }
 };
+
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
+  std::vector<Diagnostic> diagnostics;
+  AsyncHandleChecker checker(body, diagnostics);
+  checker.VisitStmt(body);
+  if (!diagnostics.empty()) {
+    const auto& diag = diagnostics.front();
+    CHECK_SPAN(false, diag.span) << diag.message;
+  }
+  return std::move(checker.deferred_transfers);
+}
+
+PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier() {
+  return std::make_shared<AsyncHandleProvenanceVerifier>();
+}
 
 // Factory function for creating TypeCheck property verifier
 PropertyVerifierPtr CreateTypeCheckPropertyVerifier() {

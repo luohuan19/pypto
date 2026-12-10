@@ -24,12 +24,13 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/hardware_loop_analysis.h"
 #include "pypto/ir/verifier/diagnostic_check_registry.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
 
@@ -307,8 +308,10 @@ RuntimeKind RuntimeKindFromName(const std::string& name) {
 PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, VerificationLevel verification_level,
                          DiagnosticPhase diagnostic_phase, DiagnosticCheckSet disabled_diagnostics,
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
-                         RuntimeKind runtime, bool enable_buffer_ir)
-    : instruments_(std::move(instruments)),
+                         RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
+                         bool report_hardware_loops, AutoSyncStrategy sync_strategy)
+    : report_hardware_loops_(report_hardware_loops),
+      instruments_(std::move(instruments)),
       verification_level_(verification_level),
       diagnostic_phase_(diagnostic_phase),
       disabled_diagnostics_(disabled_diagnostics),
@@ -316,15 +319,26 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       enable_pypto_l0c_double_buffer_(enable_pypto_l0c_double_buffer),
       runtime_(runtime),
       enable_buffer_ir_(enable_buffer_ir),
-      previous_(nullptr) {}
+      enable_software_pipeline_(enable_software_pipeline),
+      sync_strategy_(sync_strategy),
+      previous_(nullptr) {
+  CHECK(!enable_software_pipeline_ || memory_planner_ == MemoryPlanner::PyPTO)
+      << "enable_software_pipeline requires memory_planner=PYPTO";
+  CHECK(!enable_software_pipeline_ || !enable_buffer_ir_)
+      << "enable_software_pipeline does not support enable_buffer_ir=True";
+}
 
 VerificationLevel PassContext::GetVerificationLevel() const { return verification_level_; }
+
+AutoSyncStrategy PassContext::GetSyncStrategy() const { return sync_strategy_; }
 
 MemoryPlanner PassContext::GetMemoryPlanner() const { return memory_planner_; }
 
 RuntimeKind PassContext::GetRuntime() const { return runtime_; }
 
 bool PassContext::GetEnableBufferIR() const { return enable_buffer_ir_; }
+
+bool PassContext::GetEnableSoftwarePipeline() const { return enable_software_pipeline_; }
 
 bool PassContext::GetEnablePyptoL0cDoubleBuffer() const { return enable_pypto_l0c_double_buffer_; }
 
@@ -369,10 +383,21 @@ void PassContext::RunAfterPipeline(const ProgramPtr& program) {
 
 PassContext* PassContext::Current() { return current_; }
 
-const backend::BackendHandler* PassContext::GetBackendHandler() const {
-  // Handler ownership lives with the Backend itself; PassContext is just a
-  // convenient access path that satisfies the "pass-context-config" rule.
-  return backend::BackendConfig::GetBackend()->GetHandler();
+const backend::Backend* PassContext::CurrentBackend() {
+  const auto* ctx = Current();
+  return ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
+}
+
+const backend::Backend* PassContext::GetBackend() const { return backend::BackendConfig::GetBackend(); }
+
+const backend::Backend* PassContext::TryGetBackend() const {
+  return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
+}
+
+HardwareLoopProfile PassContext::GetHardwareLoopProfile() const {
+  const auto* backend = TryGetBackend();
+  const auto* cap = backend ? backend->GetExtension<backend::HardwareLoopCapability>() : nullptr;
+  return cap ? cap->profile : HardwareLoopProfile{};
 }
 
 }  // namespace ir

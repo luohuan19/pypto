@@ -14,10 +14,9 @@
 ///
 /// Three linear sweeps, each visiting every node once:
 ///
-///   1. ``ScopeIndex``    -- where every Var is defined and which clock range each loop
-///                           spans, so "is this extent visible before the loop?" is an
-///                           interval test on the extent's own (tiny) expression rather
-///                           than a scan of the loop body.
+///   1. ``ScopeIndex``    -- definition scopes, matmul provenance, and tile use counts.
+///                           Scope membership and exclusive uses can be checked without
+///                           scanning the loop body for each carry.
 ///   2. ``CarryAnalyzer`` -- decides, per carry, the valid shape to declare. Reads types
 ///                           only; rewrites nothing.
 ///   3. ``CarryRewriter`` -- applies the decisions top-down. A loop's seed is re-declared
@@ -44,13 +43,13 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/acc_init_builder.h"
-#include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -62,10 +61,30 @@ namespace narrow_loop_carry {
 
 namespace {
 
-/// Values of the statement list's terminating ``YieldStmt``, if it has one.
-std::vector<ExprPtr> TrailingYieldValues(const StmtPtr& body) {
-  auto yield = transform_utils::GetLastYieldStmt(body);
-  return yield ? yield->value_ : std::vector<ExprPtr>{};
+/// Recognize a split-K update that runs directly before the loop's yield and
+/// overwrites its input on the first iteration of a statically nonempty loop.
+AssignStmtPtr FindPredicatedInitUpdate(const ForStmtPtr& loop) {
+  if (loop->kind_ != ForKind::Sequential && loop->kind_ != ForKind::Pipeline) return nullptr;
+  const auto& stmts = loop->body_->stmts_->stmts_;
+  if (stmts.empty()) return nullptr;
+  auto update = As<AssignStmt>(stmts.back());
+  auto call = update ? As<Call>(update->value_) : nullptr;
+  if (!IsOp(call, "tile.matmul_acc") || call->args_.size() != 4) return nullptr;
+
+  auto start = As<ConstInt>(loop->start_);
+  auto stop = As<ConstInt>(loop->stop_);
+  auto step = As<ConstInt>(loop->step_);
+  if (!start || !stop || !step || step->value_ <= 0 || start->value_ >= stop->value_) return nullptr;
+  // Simplify may already have folded the first-iteration test for a one-trip loop.
+  if (auto constant = As<ConstBool>(call->args_[3])) return constant->value_ ? update : nullptr;
+  auto eq = As<Eq>(call->args_[3]);
+  if (!eq) return nullptr;
+
+  const auto matches_start = [&](const ExprPtr& index, const ExprPtr& value) {
+    auto constant = As<ConstInt>(value);
+    return index.get() == loop->loop_var_.get() && constant && constant->value_ == start->value_;
+  };
+  return matches_start(eq->left_, eq->right_) || matches_start(eq->right_, eq->left_) ? update : nullptr;
 }
 
 /// The valid extents a carry should be declared at: per axis, the yield's extent when it
@@ -134,6 +153,11 @@ class ScopeIndex : public IRVisitor {
     return it == defining_call_.end() ? nullptr : it->second;
   }
 
+  [[nodiscard]] bool HasOneTileUse(const Var* var) const {
+    auto it = tile_uses_.find(var);
+    return it != tile_uses_.end() && it->second == 1;
+  }
+
   [[nodiscard]] bool IsMatmulResult(const ExprPtr& expr) const {
     auto var = AsVarLike(expr);
     return var && matmul_results_.count(var.get());
@@ -165,6 +189,13 @@ class ScopeIndex : public IRVisitor {
   }
 
  protected:
+  void VisitVarLike_(const VarPtr& op) override {
+    if (As<TileType>(op->GetType())) ++tile_uses_[op.get()];
+  }
+
+  // References to an IterArg read the carry. Only its loop header reads the seed.
+  void VisitExpr_(const IterArgPtr& op) override { VisitVarLike_(op); }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
     Define(op->var_.get());
     if (auto call = As<Call>(op->value_)) {
@@ -184,15 +215,17 @@ class ScopeIndex : public IRVisitor {
     } else if (IsMatmulResult(op->value_)) {
       matmul_results_[op->var_.get()] = MatmulProductType(op->value_);
     }
-    IRVisitor::VisitStmt_(op);
+    VisitExpr(op->value_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     for (const auto& rv : op->return_vars_) Define(rv.get());
-    IRVisitor::VisitStmt_(op);
-    if (!op->else_body_) return;
-    const auto then_values = TrailingYieldValues(op->then_body_);
-    const auto else_values = TrailingYieldValues(*op->else_body_);
+    VisitExpr(op->condition_);
+    VisitControlFlowBody(op->then_body_);
+    if (!op->HasElse()) return;
+    VisitControlFlowBody(op->else_body_);
+    const auto& then_values = op->then_body_->yield_values_;
+    const auto& else_values = op->else_body_->yield_values_;
     if (then_values.size() != op->return_vars_.size() || else_values.size() != then_values.size()) return;
     for (size_t i = 0; i < then_values.size(); ++i) {
       if (IsMatmulResult(then_values[i]) && IsMatmulResult(else_values[i])) {
@@ -205,41 +238,43 @@ class ScopeIndex : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    for (const auto& rv : op->return_vars_) Define(rv.get());
-    EnterLoop(op, [&] {
-      Define(op->loop_var_.get());
-      IRVisitor::VisitStmt_(op);
-    });
-  }
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    for (const auto& rv : loop->return_vars_) Define(rv.get());
+    auto for_stmt = As<ForStmt>(loop);
+    if (for_stmt) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    }
+    for (const auto& iter_arg : loop->iter_args_) VisitExpr(iter_arg->initValue_);
 
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    for (const auto& rv : op->return_vars_) Define(rv.get());
-    EnterLoop(op, [&] { IRVisitor::VisitStmt_(op); });
+    // Loop variables and carries are defined inside this range, so an
+    // extent naming one cannot be hoisted before the loop.
+    const size_t enter = ++clock_;
+    for (const auto& iter_arg : loop->iter_args_) Define(iter_arg.get());
+    if (for_stmt) Define(for_stmt->loop_var_.get());
+    if (auto while_stmt = As<WhileStmt>(loop)) VisitExpr(while_stmt->condition_);
+    VisitControlFlowBody(loop->body_);
+    loop_span_[loop.get()] = {enter, ++clock_};
   }
 
  private:
   void Define(const Var* var) { def_clock_.emplace(var, ++clock_); }
-
-  /// Record the clock range @p loop spans. The loop variable and the carries are
-  /// defined *inside* it, so an extent naming one of them is correctly refused.
-  template <typename LoopPtr, typename Fn>
-  void EnterLoop(const LoopPtr& loop, Fn&& visit_children) {
-    const size_t enter = ++clock_;
-    for (const auto& iter_arg : loop->iter_args_) Define(static_cast<const Var*>(iter_arg.get()));
-    visit_children();
-    loop_span_[loop.get()] = {enter, ++clock_};
-  }
 
   size_t clock_ = 0;
   std::map<const Var*, size_t> def_clock_;
   std::map<const Stmt*, std::pair<size_t, size_t>> loop_span_;
   std::map<const Var*, CallPtr> defining_call_;
   std::map<const Var*, TypePtr> matmul_results_;
+  std::map<const Var*, size_t> tile_uses_;
 };
 
-/// The valid shape to declare for a carry, keyed by the ``IterArg`` that carries it.
-using CarryDecisions = std::map<const Var*, std::vector<ExprPtr>>;
+struct CarryDecision {
+  std::vector<ExprPtr> valid_shape;
+  std::optional<bool> compact;
+};
+
+using CarryDecisions = std::map<const Var*, CarryDecision>;
 
 /// Decides which carries to re-declare. Reads types; rewrites nothing.
 class CarryAnalyzer : public IRVisitor {
@@ -250,22 +285,48 @@ class CarryAnalyzer : public IRVisitor {
   [[nodiscard]] CarryDecisions Take() { return std::move(decisions_); }
 
  protected:
-  void VisitStmt_(const ForStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    Decide(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    Decide(op);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    IRVisitor::VisitLoopStmt_(loop);
+    auto for_stmt = As<ForStmt>(loop);
+    Decide(loop, for_stmt && !tensor_mode_ ? FindPredicatedInitUpdate(for_stmt) : nullptr);
   }
 
  private:
-  template <typename LoopPtr>
-  void Decide(const LoopPtr& loop) {
+  [[nodiscard]] TileTypePtr PredicatedProductType(const AssignStmtPtr& update, const IterArgPtr& iter_arg,
+                                                  const ExprPtr& yielded, const VarPtr& result) const {
+    if (!update || yielded.get() != update->var_.get()) return nullptr;
+    auto call = As<Call>(update->value_);
+    if (call->args_[0].get() != iter_arg.get() || !index_.HasOneTileUse(iter_arg.get())) return nullptr;
+
+    // A separate compact allocation is safe only when the original seed is an
+    // unbound, private create and the update is the carry's only consumer.
+    auto seed = AsVarLike(iter_arg->initValue_);
+    auto create = seed ? index_.DefiningCall(seed.get()) : nullptr;
+    if (!IsOp(create, "tile.create") || !index_.HasOneTileUse(seed.get())) return nullptr;
+    auto seed_type = As<TileType>(seed->GetType());
+    auto carry_type = As<TileType>(iter_arg->GetType());
+    auto result_type = As<TileType>(result->GetType());
+    auto yield_type = As<TileType>(yielded->GetType());
+    if (!seed_type || !carry_type || !result_type || !yield_type || seed_type->memref_ ||
+        carry_type->memref_ || yield_type->memref_ || result_type->memref_ ||
+        (seed_type->memory_space_ && seed_type->memory_space_ != MemorySpace::Acc) ||
+        GetKwargOr<bool>(create->kwargs_, "flat_layout", false) ||
+        GetKwargOr<bool>(create->kwargs_, "transpose", false)) {
+      return nullptr;
+    }
+
+    // Query the fresh product's geometry with the same deducer as tile.matmul.
+    // The accumulating call itself must still inherit its destination's layout.
+    auto product =
+        OpRegistry::GetInstance().Create("tile.matmul", {call->args_[1], call->args_[2]}, call->span_);
+    auto product_type = As<TileType>(product->GetType());
+    return AreExprVectorsEqual(carry_type->shape_, product_type->shape_) ? product_type : nullptr;
+  }
+
+  void Decide(const LoopStmtPtr& loop, const AssignStmtPtr& predicated_update) {
     const auto& iter_args = loop->iter_args_;
     if (iter_args.empty()) return;
-    const auto yields = TrailingYieldValues(loop->body_);
+    const auto yields = loop->body_->yield_values_;
     if (yields.size() != iter_args.size()) return;
 
     for (size_t i = 0; i < iter_args.size(); ++i) {
@@ -275,7 +336,7 @@ class CarryAnalyzer : public IRVisitor {
         auto seed = AsVarLike(iter_args[i]->initValue_);
         if (narrowed && seed && IsOp(index_.DefiningCall(seed.get()), "tensor.create") &&
             index_.IsMatmulResult(yields[i]) && ExtentsAreVisibleBefore(*narrowed, loop)) {
-          decisions_[static_cast<const Var*>(iter_args[i].get())] = std::move(*narrowed);
+          decisions_[static_cast<const Var*>(iter_args[i].get())] = {std::move(*narrowed), std::nullopt};
         }
         continue;
       }
@@ -283,6 +344,12 @@ class CarryAnalyzer : public IRVisitor {
       // A conditional is typed from its then branch, which may still inherit
       // the seed's non-compact layout. Inspect the fresh product in either arm.
       auto product_tile = As<TileType>(index_.MatmulProductType(yields[i]));
+      bool predicated_product = false;
+      if (!product_tile && predicated_update) {
+        product_tile =
+            PredicatedProductType(predicated_update, iter_args[i], yields[i], loop->return_vars_[i]);
+        predicated_product = product_tile != nullptr;
+      }
       auto yield_tile = product_tile ? product_tile : As<TileType>(yields[i]->GetType());
       auto narrowed = NarrowedValidShape(init_tile, yield_tile);
       bool needs_compact_repair = false;
@@ -299,18 +366,20 @@ class CarryAnalyzer : public IRVisitor {
       // Only an L0C carry is re-declared, and `tile.set_validshape` is 2D.
       if (narrowed->size() != 2) continue;
       if (yield_tile->GetMemorySpace() != MemorySpace::Acc) continue;
-      // Nothing to reconcile when both readings of the buffer land on the same pitch --
-      // notably a single-fractal-block box, where `ceil(validRow/16)*16` is the physical
-      // row count whatever the valid rows are. The same predicate `AccCompactValid` uses,
-      // so a carry this declines is also a carry the verifier does not ask about, and a
-      // `[16, N]` accumulator keeps the exact form it has today.
-      if (!needs_compact_repair && AccPitchesCoincide(narrowed->at(0), init_tile->shape_[0])) continue;
+      const bool pitches_coincide = AccPitchesCoincide(narrowed->at(0), init_tile->shape_[0]);
+      if (!needs_compact_repair && !predicated_product && pitches_coincide) continue;
       if (!ExtentsAreVisibleBefore(*narrowed, loop)) continue;
       // Only a `tile.create` seed can be re-declared as a narrowed box.
       auto seed = AsVarLike(iter_args[i]->initValue_);
       if (!seed || !index_.IsFreshTileSeed(seed.get())) continue;
 
-      decisions_[static_cast<const Var*>(iter_args[i].get())] = std::move(*narrowed);
+      // The predicate proves the fresh carry's valid rectangle. Even with an
+      // unchanged row pitch, the store needs that rectangle on both axes.
+      std::optional<bool> compact;
+      if (predicated_product && pitches_coincide) {
+        compact = tile_view_semantics::GetEffectiveTileView(*init_tile).compact == CompactMode::normal;
+      }
+      decisions_[static_cast<const Var*>(iter_args[i].get())] = {std::move(*narrowed), compact};
     }
   }
 
@@ -322,8 +391,8 @@ class CarryAnalyzer : public IRVisitor {
   /// with a symbol it cannot bind to a dimension, a scalar parameter, or a loop variable.
   /// The narrowing is declined instead of moving the computation, which would need the
   /// extent to be loop-invariant and is a larger change than this repair.
-  template <typename LoopPtr>
-  [[nodiscard]] bool ExtentsAreVisibleBefore(const std::vector<ExprPtr>& extents, const LoopPtr& loop) const {
+  [[nodiscard]] bool ExtentsAreVisibleBefore(const std::vector<ExprPtr>& extents,
+                                             const LoopStmtPtr& loop) const {
     for (const auto& extent : extents) {
       if (!extent) continue;
       ExtentVarCollector used;
@@ -464,7 +533,7 @@ class CarryRewriter : public IRMutator {
 
     // A phi is typed from the then branch (ConvertTensorToTileOps and the DSL parser
     // agree on that), so follow it there rather than inventing a merge.
-    const auto then_yield = TrailingYieldValues(if_stmt->then_body_);
+    const auto then_yield = if_stmt->then_body_->yield_values_;
     if (then_yield.size() != if_stmt->return_vars_.size()) return rebuilt;
 
     std::vector<VarPtr> new_return_vars;
@@ -512,33 +581,6 @@ class CarryRewriter : public IRMutator {
     return std::make_shared<SeqStmts>(out, op->span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op); }
-
- private:
-  /// Whether visiting rewrote any operand of this call -- i.e. whether the value is
-  /// downstream of a var this pass re-typed.
-  static bool OperandsMoved(const ExprPtr& before, const ExprPtr& after) {
-    auto old_call = As<Call>(before);
-    auto new_call = As<Call>(after);
-    if (!old_call || !new_call) return false;
-    if (old_call->args_.size() != new_call->args_.size()) return true;
-    for (size_t i = 0; i < old_call->args_.size(); ++i) {
-      if (old_call->args_[i].get() != new_call->args_[i].get()) return true;
-    }
-    return false;
-  }
-
-  static StmtPtr RebuildLoopLike(const ForStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
-    return loop_repair::RebuildForStmt(loop, iter_args, body, return_vars);
-  }
-  static StmtPtr RebuildLoopLike(const WhileStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
-    return loop_repair::RebuildWhileStmt(loop, iter_args, body, return_vars);
-  }
-
   /// Settle a loop's carries, then visit its body exactly once.
   ///
   /// Two things can move a carry: this loop has a decision of its own, or its init value
@@ -546,8 +588,7 @@ class CarryRewriter : public IRMutator {
   /// visited, so the body's deducers see the final carry type on their first and only
   /// pass. Substituting the init alone would leave the ``IterArg`` -- and everything the
   /// body deduced from it -- at the old type.
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> prologue;
     std::vector<IterArgPtr> new_iter_args = op->iter_args_;
     bool carries_moved = false;
@@ -571,24 +612,40 @@ class CarryRewriter : public IRMutator {
       carries_moved = true;
     }
 
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
     auto new_return_vars = RetypeReturnVars(new_body, op->return_vars_);
     if (!carries_moved && new_body.get() == op->body_.get() && new_return_vars == op->return_vars_ &&
         prologue.empty()) {
       return op;
     }
 
-    auto new_loop = RebuildLoopLike(op, new_iter_args, new_body, new_return_vars);
+    auto new_loop =
+        op->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars));
     if (prologue.empty()) return new_loop;
     prologue.push_back(new_loop);
     return std::make_shared<SeqStmts>(prologue, new_loop->span_);
   }
 
+ private:
+  /// Whether visiting rewrote any operand of this call -- i.e. whether the value is
+  /// downstream of a var this pass re-typed.
+  static bool OperandsMoved(const ExprPtr& before, const ExprPtr& after) {
+    auto old_call = As<Call>(before);
+    auto new_call = As<Call>(after);
+    if (!old_call || !new_call) return false;
+    if (old_call->args_.size() != new_call->args_.size()) return true;
+    for (size_t i = 0; i < old_call->args_.size(); ++i) {
+      if (old_call->args_[i].get() != new_call->args_[i].get()) return true;
+    }
+    return false;
+  }
+
   /// Re-type a loop's ``return_vars`` from its (re-typed) yields, and record each
   /// replacement so later statements re-deduce through the new type rather than merely
   /// substituting the var.
-  std::vector<VarPtr> RetypeReturnVars(const StmtPtr& new_body, const std::vector<VarPtr>& return_vars) {
-    const auto new_yields = TrailingYieldValues(new_body);
+  std::vector<VarPtr> RetypeReturnVars(const ControlFlowBodyPtr& new_body,
+                                       const std::vector<VarPtr>& return_vars) {
+    const auto new_yields = new_body->yield_values_;
     std::vector<VarPtr> new_return_vars = return_vars;
     if (new_yields.size() != return_vars.size()) return new_return_vars;
     for (size_t i = 0; i < return_vars.size(); ++i) {
@@ -610,7 +667,7 @@ class CarryRewriter : public IRMutator {
   /// accumulator advertising the physical row pitch. Declaring the box lets
   /// ``tile.create``'s own deducer derive the Acc layout for the box it declares.
   /// Returns null when the seed is not one this repair can re-declare.
-  ExprPtr BuildNarrowedInit(const IterArgPtr& iter_arg, const std::vector<ExprPtr>& valid,
+  ExprPtr BuildNarrowedInit(const IterArgPtr& iter_arg, const CarryDecision& decision,
                             std::vector<StmtPtr>* prologue) {
     auto seed = AsVarLike(iter_arg->initValue_);
     if (!seed) return nullptr;
@@ -618,8 +675,8 @@ class CarryRewriter : public IRMutator {
     // The extents were chosen against the types as the analyzer found them; an enclosing
     // rewrite may since have replaced the vars they name.
     std::vector<ExprPtr> visited_valid;
-    visited_valid.reserve(valid.size());
-    for (const auto& extent : valid) visited_valid.push_back(VisitExpr(extent));
+    visited_valid.reserve(decision.valid_shape.size());
+    for (const auto& extent : decision.valid_shape) visited_valid.push_back(VisitExpr(extent));
 
     if (tensor_mode_) {
       if (!IsOp(index_.DefiningCall(seed.get()), "tensor.create")) return nullptr;
@@ -634,8 +691,9 @@ class CarryRewriter : public IRMutator {
     auto init_tile = As<TileType>(iter_arg->GetType());
     if (!init_tile || !index_.IsFreshTileSeed(seed.get())) return nullptr;
 
-    auto narrowed = acc_init::BuildNarrowedAccInit(init_tile->shape_, visited_valid, init_tile->dtype_,
-                                                   seed->name_hint_ + "_narrowed", iter_arg->span_);
+    auto narrowed =
+        acc_init::BuildNarrowedAccInit(init_tile->shape_, visited_valid, init_tile->dtype_,
+                                       seed->name_hint_ + "_narrowed", iter_arg->span_, decision.compact);
     for (auto& stmt : narrowed.stmts) prologue->push_back(std::move(stmt));
     return narrowed.value;
   }

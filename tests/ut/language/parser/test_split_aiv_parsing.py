@@ -28,7 +28,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import ir
-from pypto.language.parser.diagnostics.exceptions import InvalidOperationError, ParserSyntaxError
+from pypto.language.parser.diagnostics import InvalidOperationError, ParserSyntaxError
 
 _OP_TILE_GET_SUBBLOCK_IDX = ir.get_op("tile.get_subblock_idx").name
 
@@ -40,7 +40,9 @@ def _count_descendants(node, cls):
         nonlocal count
         if isinstance(n, cls):
             count += 1
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
         elif hasattr(n, "body") and n.body is not None:
@@ -56,7 +58,9 @@ def _unique_descendant(node, cls):
     def walk(n):
         if isinstance(n, cls):
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
         elif hasattr(n, "body") and n.body is not None:
@@ -74,7 +78,9 @@ def _find_call(node, op_name):
     def walk(n):
         if isinstance(n, ir.Call) and n.op.name == op_name:
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
             return
@@ -96,7 +102,9 @@ def _has_call(node, op_name):
     def walk(n):
         if isinstance(n, ir.Call) and isinstance(n.op, ir.Op) and n.op.name == op_name:
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
             return
@@ -327,10 +335,12 @@ class TestSplitAivBuildsNode:
         with pytest.raises(ParserSyntaxError, match="requires mode="):
 
             @pl.function
-            def bad(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def bad(
+                a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for aiv_id in pl.split_aiv(2):  # type: ignore[call-arg]
                     _ = aiv_id
-                return a
+                return pl.assemble(destination, a, [0])
 
     def test_split_aiv_rejects_nested(self):
         """A pl.split_aiv loop cannot be nested inside another split_aiv body."""
@@ -635,12 +645,30 @@ class TestSplitTransferTensorForm:
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def bad(
-                out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-                data: pl.InOut[pld.DistributedTensor[[512, 128], pl.FP32]],
-            ) -> pl.Tensor[[512, 128], pl.FP32]:
+                data: pld.DistributedTensor[[512, 128], pl.FP32],
+            ):
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):  # noqa: B007
                     h = pl.aiv_shard(data)  # noqa: F841
-                return out
+
+
+def test_split_scope_yields_bind_enclosing_if_results():
+    """A split region is transparent; its yield belongs to the enclosing if."""
+
+    @pl.program
+    class Original:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, flag: pl.Scalar[pl.BOOL], x: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]):
+            if flag:
+                for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    result = pl.yield_(x)
+            else:
+                for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    result = pl.yield_(x)
+            return result
+
+    restored = pl.parse(str(Original))
+    ir.assert_structural_equal(Original, restored)
+    assert ir.structural_hash(Original) == ir.structural_hash(restored)
 
 
 if __name__ == "__main__":

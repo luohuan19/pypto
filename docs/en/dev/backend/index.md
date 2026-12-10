@@ -1,15 +1,13 @@
 # Backend
 
-Per-architecture behaviour, kept out of the passes.
-
-Passes never branch on `BackendType`. Everything architecture-specific — codegen
-target, runtime API names, hazard workarounds, cross-core layout rules — is answered
-by a `BackendHandler` obtained from the active `PassContext`. Adding an architecture
-means adding a handler, not editing passes.
+Each architecture family owns its backend implementations, typed extensions, and lowering recipe.
+Passes query the selected backend through `PassContext`. Compilation uses the driver registered for its family.
 
 | Page | What it covers |
 | ---- | -------------- |
-| [BackendHandler: principled backend dispatch](00-backend_handler.md) | The virtual interface, how passes query it, and what adding a new backend requires |
+| [Backend extensions and lowering](00-backend_handler.md) | Operator rules, typed capabilities, pass selection, and driver registration |
+| [Synchronization hardware resources](01-sync_resources.md) | Resource domain queries, ID ranges, and compiler reservation policy |
+| [ISA macro synchronization resources](02-macro_resources.md) | Backend-owned ISA signal occupancy declarations and queries |
 
 ## Registered operator inventory
 
@@ -18,7 +16,7 @@ Query a concrete backend to enumerate its actual operator registrations:
 ```python
 from pypto import backend
 
-target = backend.get_backend_instance(backend.BackendType.Ascend910B)
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
 names = target.get_registered_op_names()
 ```
 
@@ -54,5 +52,13 @@ instruction mappings or claiming complete form coverage.
 
 ## See Also
 
-- [Pass, PassContext, PassPipeline, and PassManager](../passes/00-pass_manager.md) — where the handler comes from.
-- [PTO ISA reference](../../reference/index.md) — the hardware differences the handlers abstract over.
+- [Pass, PassContext, PassPipeline, and PassManager](../passes/00-pass_manager.md) — how passes select a backend.
+- [PTO ISA reference](../../reference/index.md) — the hardware differences the backends model.
+
+## Backend names
+
+Use `BackendType.Ascend910` for the A2/A3 backend and `BackendType.Ascend950`
+for A5. The A2/A3 singleton is `Backend910.instance()`. Its type name is
+`910`, and its serialized backend enum name is `Ascend910`.
+When loading an artifact that uses the former A2/A3 spelling, update its
+`backend_type` field to `Ascend910`. Its platform remains `a2a3` or `a2a3sim`.

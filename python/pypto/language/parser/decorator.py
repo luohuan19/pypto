@@ -18,6 +18,7 @@ import textwrap
 import types
 import warnings
 from collections.abc import Callable, Sequence
+from itertools import product
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast, overload
 
@@ -27,9 +28,18 @@ from pypto.pypto_core import ir
 
 from .ast_parser import ASTParser
 from .comment_extractor import extract_line_comments
-from .diagnostics import BUG_CLASS_EXCEPTIONS, ParserError, ParserSyntaxError, concise_error_message
+from .diagnostics import (
+    BUG_CLASS_EXCEPTIONS,
+    ParserError,
+    ParserSyntaxError,
+    ParserTypeError,
+    concise_error_message,
+)
+from .dispatch_semantics import validate_placement_callee
 from .enum_utils import FUNCTION_TYPE_MAP, LEVEL_MAP, ROLE_MAP, SPLIT_MODE_MAP, extract_enum_value
+from .parser_state import JIT_GRAPH_REBINDS_ATTR, JIT_SUBMIT_RETURNS_ATTR
 from .source_lookup import DuplicateClassDefinitionError, get_class_source_lines
+from .type_semantics import ParameterReturnDims, derive_return_types_from_body
 
 
 def _is_pl_func_attr_stmt(stmt: ast.stmt) -> bool:
@@ -110,6 +120,10 @@ class InlineFunction:
     col_offset: int
     closure_vars: dict[str, Any]
 
+    def closure_for_call(self, caller_closure: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a macro's closure with the caller's bindings taking precedence."""
+        return {**self.closure_vars, **caller_closure}
+
 
 def _strip_self_parameter(func_def: ast.FunctionDef) -> ast.FunctionDef:
     """Return a copy of func_def with the leading 'self' parameter removed.
@@ -149,6 +163,66 @@ def _strip_self_parameter(func_def: ast.FunctionDef) -> ast.FunctionDef:
     if hasattr(func_def, "end_col_offset"):
         new_func_def.end_col_offset = func_def.end_col_offset
     return new_func_def
+
+
+def _order_function_defs_by_dependencies(
+    func_defs: Sequence[ast.FunctionDef], closure_vars: dict[str, Any]
+) -> list[ast.FunctionDef]:
+    """Order bodies by method references, including those expanded by inline macros."""
+    by_name = {definition.name: definition for definition in func_defs}
+    ordered: list[ast.FunctionDef] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    references: dict[ast.FunctionDef, tuple[ast.Attribute | ast.Name, ...]] = {}
+    visited_inline: set[tuple[int, frozenset[tuple[str, int]]]] = set()
+
+    def visit_references(definition: ast.FunctionDef, closure: dict[str, Any]) -> None:
+        # Cache syntax once, but resolve bare call names in each expansion's
+        # effective closure. The same macro can name different nested macros
+        # through different callers; its definition closure alone is insufficient.
+        if definition not in references:
+            found: list[ast.Attribute | ast.Name] = []
+            for stmt in definition.body:
+                for node in ast.walk(stmt):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == "self"
+                        and node.attr in by_name
+                    ):
+                        found.append(node)
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        found.append(node.func)
+            references[definition] = tuple(found)
+        for ref in references[definition]:
+            if isinstance(ref, ast.Attribute):
+                visit(ref.attr)
+                continue
+            callee = closure.get(ref.id)
+            if not isinstance(callee, InlineFunction):
+                continue
+            inline_closure = callee.closure_for_call(closure)
+            # Presence of a non-inline binding matters too: it shadows a macro
+            # from the definition closure. Retain every binding in the identity.
+            # Mark before descent so repeated/cyclic macro references terminate
+            # discovery; actual body parsing retains its existing cycle rules.
+            key = (id(callee), frozenset((name, id(value)) for name, value in inline_closure.items()))
+            if key not in visited_inline:
+                visited_inline.add(key)
+                visit_references(callee.func_def, inline_closure)
+
+    def visit(name: str) -> None:
+        if name in visited or name in visiting:
+            return
+        visiting.add(name)
+        visit_references(by_name[name], closure_vars)
+        visiting.remove(name)
+        visited.add(name)
+        ordered.append(by_name[name])
+
+    for definition in func_defs:
+        visit(definition.name)
+    return ordered
 
 
 def _calculate_col_offset(source_lines: list[str]) -> int:
@@ -1119,6 +1193,38 @@ def inline(func: Callable[..., Any]) -> InlineFunction:
     )
 
 
+def _bind_jit_submit_returns(ir_func: ir.Function, arity: int | None) -> ir.Function:
+    """Publish typed JIT Submit results after the ordinary body parser resolves them."""
+    if arity is None:
+        return ir_func
+    return_types = derive_return_types_from_body(ir_func.body)
+    if arity > 1 and len(return_types) == 1 and isinstance(return_types[0], ir.TupleType):
+        return_types = list(return_types[0].types)
+    if len(return_types) == arity:
+        dims = ParameterReturnDims(ir_func)
+        return_types = [dims.return_type(typ) for typ in return_types]
+        if dims.unresolved:
+            raise ParserTypeError(
+                f"Cannot express JIT Submit results of '{ir_func.name}' in its parameter dimensions",
+                span=ir_func.span,
+                hint="Express returned tensor extents using parameter dimensions and scalar arithmetic.",
+            )
+        return ir.Function(
+            ir_func.name,
+            list(zip(ir_func.params, ir_func.param_directions, strict=True)),
+            return_types,
+            ir_func.body,
+            ir_func.span,
+            ir_func.func_type,
+            ir_func.level,
+            ir_func.role,
+            ir_func.attrs,
+            ir_func.requires_runtime_binding,
+            ir_func.ir_stage,
+        )
+    return ir_func
+
+
 @overload
 def program(cls: type) -> ir.Program: ...
 
@@ -1221,11 +1327,11 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     hint="Add at least one method decorated with @pl.function",
                 )
 
-            # Pass 2: Parse each function body with GlobalVar map for cross-function calls
-            # Build a map from GlobalVar to parsed functions as we go, so later functions
-            # can use return type information from earlier functions
-            functions: list[ir.Function] = []
+            # Declare signatures first, then parse bodies in dependency order.
+            # This makes argument conversion independent of declaration order
+            # and makes inferred returns available to acyclic callers.
             gvar_to_func: dict[ir.GlobalVar, ir.Function] = {}
+            pending_placements: list[tuple[ir.Level | None, ir.GlobalVar, ir.Span]] = []
             external_functions: dict[str, ir.Function] = {}
 
             # Pre-scan: collect reserve_buffer metadata from all functions so that
@@ -1257,7 +1363,11 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     end = max((fd.end_lineno or fd.lineno), max(pending_comments, default=fd.lineno))
                 method_boundaries[id(fd)] = (start, end)
 
-            for func_def in func_defs:
+            submit_return_arities: dict[str, int] = getattr(c, JIT_SUBMIT_RETURNS_ATTR, {})
+            jit_graph_rebinds: dict[str, dict[str, str | int]] = getattr(c, JIT_GRAPH_REBINDS_ATTR, {})
+            for signature_only, func_def in product(
+                (True, False), _order_function_defs_by_dependencies(func_defs, closure_vars)
+            ):
                 # Extract function type, level/role, and attrs from decorator
                 func_type = _extract_function_type_from_decorator(func_def)
                 func_level, func_role = _extract_function_level_role_from_decorator(func_def)
@@ -1326,6 +1436,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     pending_comments=method_comments,
                     alloc_window_buffer_names=alloc_window_buffer_names,
                 )
+                parser.function.jit_graph_rebinds = jit_graph_rebinds.get(func_def.name)
 
                 try:
                     ir_func = parser.parse_function(
@@ -1336,6 +1447,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         func_attrs=func_attrs or None,
                         inline_body=inline_body,
                         requires_runtime_binding=requires_runtime_binding,
+                        signature_only=signature_only,
                     )
                 except SyntaxError as e:
                     raise ParserSyntaxError(
@@ -1355,33 +1467,35 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         hint="Check your function definition for errors",
                     ) from e
 
-                functions.append(ir_func)
-                # Update gvar_to_func map so subsequent functions can use this function's return type
-                gvar = global_vars[ir_func.name]
-                gvar_to_func[gvar] = ir_func
+                ir_func = _bind_jit_submit_returns(ir_func, submit_return_arities.get(ir_func.name))
+                gvar_to_func[global_vars[ir_func.name]] = ir_func
+                if not signature_only:
+                    pending_placements.extend(parser.bindings.pending_placements)
 
-                # Merge external functions discovered by the parser.
-                # The parser already validates against global_vars within each method,
-                # so here we only check for cross-method conflicts (different objects
-                # with the same name used in different methods).
-                for ext_name, ext_func in parser.external_funcs.items():
-                    if ext_name in external_functions and external_functions[ext_name] is not ext_func:
-                        raise ParserSyntaxError(
-                            f"Conflicting external functions with name '{ext_name}'",
-                            hint="External functions must have unique names; rename one of the functions",
-                        )
-                    external_functions[ext_name] = ext_func
+                    # Merge external functions discovered by the parser.
+                    # The parser already validates against global_vars within each method,
+                    # so here we only check for cross-method conflicts (different objects
+                    # with the same name used in different methods).
+                    for ext_name, ext_func in parser.external_funcs.items():
+                        if ext_name in external_functions and external_functions[ext_name] is not ext_func:
+                            raise ParserSyntaxError(
+                                f"Conflicting external functions with name '{ext_name}'",
+                                hint="External functions must have unique names; rename one of the functions",
+                            )
+                        external_functions[ext_name] = ext_func
+
+            for caller_level, target, span in pending_placements:
+                validate_placement_callee(caller_level, gvar_to_func[target], span)
 
             # Combine internal and external functions
-            all_functions = functions + list(external_functions.values())
+            all_functions = [gvar_to_func[global_vars[definition.name]] for definition in func_defs]
+            all_functions.extend(external_functions.values())
 
             # Create Program with class name and span. ``col_offset`` is the
             # class's indentation as a character count; Span columns are
             # 1-indexed, so a class at the left margin starts at column 1.
             program_span = ir.Span(source_file, starting_line, col_offset + 1)
-            prog = ir.Program(all_functions, c.__name__, program_span)
-
-            return prog
+            return ir.Program(all_functions, c.__name__, program_span)
 
         except ParserError as e:
             # Attach source lines if not already present

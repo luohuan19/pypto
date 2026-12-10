@@ -62,10 +62,10 @@ def _build_allgather_program(n_ranks: int, size: int):
     @pl.jit.incore
     def gather_step(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, nr * SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
+    ) -> None:
         # Push-based allgather: window becomes the gathered [NR, SIZE] result.
         data = pld.tensor.allgather(inp, data, signal)
         # Stage-out: read from the gathered window into the output tensor,
@@ -78,16 +78,15 @@ def _build_allgather_program(n_ranks: int, size: int):
                 valid = pl.min(STAGE_CHUNK, SIZE - col)
                 chunk = pl.load(data, [r, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
                 pl.store(chunk, [0, r * SIZE + col], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, nr * SIZE], pl.FP32]:
-        return gather_step(inp, out, data, signal)
+        out: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
+    ) -> None:
+        gather_step(inp, data, signal, out)
 
     @pl.jit.host
     def host_orch(
@@ -100,8 +99,47 @@ def _build_allgather_program(n_ranks: int, size: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
+
+    return host_orch
+
+
+def _build_allgather_in_spmd_program(n_ranks: int, size: int, blocks: int):
+    """The allgather kernel dispatched from a ``blocks``-wide ``pl.spmd`` launch.
+
+    The composite expansion never reads the block index, so every block would
+    repeat the whole collective; compilation must reject it.
+    """
+    nr = n_ranks
+    SIZE = size
+    BLOCKS = blocks
+
+    @pl.jit.incore
+    def gather_step(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+    ) -> None:
+        pld.tensor.allgather(inp, data, signal)
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+    ) -> None:
+        with pl.spmd(BLOCKS):
+            gather_step(inp, data, signal)
+
+    @pl.jit.host
+    def host_orch(inputs: pl.Tensor[[nr, 1, SIZE], pl.FP32]) -> None:
+        data_buf = pld.alloc_window_buffer(nr * SIZE * pl.FP32.get_byte())
+        signal_buf = pld.alloc_window_buffer(nr * pl.INT32.get_byte())
+        for r in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
+            sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
+            chip_orch(inputs[r], data, sig, device=r)
 
     return host_orch
 
@@ -158,6 +196,22 @@ class TestL3TensorAllGatherIntrinsic:
         expected = _expected_allgather(inputs)
         assert torch.allclose(outputs, expected), (
             f"allgather intrinsic P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
+        )
+
+
+def test_allgather_in_multi_block_spmd_launch_is_rejected():
+    """An InCore collective in a 4-block ``pl.spmd`` launch fails to compile (no device needed)."""
+    n_ranks, size = 2, 64
+    program = _build_allgather_in_spmd_program(n_ranks, size, blocks=4)
+    inputs = _make_rank_inputs(n_ranks, size)
+    with pytest.raises(ValueError, match="pld.tensor.allgather runs inside an SPMD launch of 4 blocks"):
+        program.compile(
+            inputs,
+            config=RunConfig(
+                platform="a2a3sim",
+                codegen_only=True,
+                distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
+            ),
         )
 
 

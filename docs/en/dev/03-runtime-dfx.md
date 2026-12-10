@@ -1,5 +1,9 @@
 # Runtime DFX (Design For X) Flags
 
+> **Legacy Python API examples:** `platform=` calls on this page are retained for
+> compatibility. They emit `DeprecationWarning`; new code should use
+> `backend_type` and `execution_mode`. See the [target mapping](08-entry-points.md#legacy-platform-examples).
+
 PyPTO exposes Simpler's five runtime diagnostic sub-features as independent
 toggles on [`RunConfig`](../../../python/pypto/runtime/runner.py). Each
 toggle maps to a field on Simpler's `CallConfig` and to the matching pytest
@@ -12,7 +16,7 @@ covered under [Deprecated aliases](#deprecated-aliases).
 | `RunConfig` field | pytest flag | `CallConfig` member | Artefact under `dfx_outputs/` | Post-run converter |
 | ----------------- | ----------- | ------------------- | ----------------------------- | ------------------ |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane` (= `4`) / `--chip-swimlane-level N` | `enable_chip_swimlane` (`0` off .. `4` full) | `chip_swimlane_records.json` | `swimlane_converter` → `merged_swimlane_*.json` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]` (bare = `1`) | `enable_dump_args` (`0` off, `1` partial, `2` full) | `args_dump/{args_dump.json,bin}` | `dump_viewer` (manual) |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]` (bare = `1`) | `enable_dump_args` (`0/off`, `1/partial`, `2/hybrid`, `3/full`) | `args_dump/{args_dump.json,args.bin}` | `dump_viewer` (manual) |
 | `enable_pmu: int` | `--enable-pmu [N]` (bare = `2`) | `enable_pmu` (`0` off, `>0` event type) | `pmu.csv` | — |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `enable_dep_gen` | `deps.json` | `deps_viewer` (manual) |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `enable_scope_stats` | `scope_stats/scope_stats.jsonl` | `scope_stats_plot` (manual) |
@@ -75,13 +79,29 @@ namespaces the prefix per dispatch:
 └── rank1/d0/
 ```
 
-`d{k}` counts that card's dispatches within the run, restarting at `d0`
-each run. Every dispatch is filed under the chip that ran it: a `device=`
+`d{k}` counts that card's dispatches, mirroring the capture counter in the
+worker's child process. A one-shot worker forks a fresh child per run, so its
+numbering restarts at `d0`; a prepared or persistent worker reuses one child
+across runs, so its numbering **continues** and a later run's directories
+start above zero. Every dispatch is filed under the chip that ran it: a `device=`
 pinned dispatch under its own rank, and a comm-less one (no `device=`)
 under the chip it was placed on — those are handed out round-robin over
 the program's chips in submit order. Each leaf holds the flat artefacts
 from the table above, so the L2 contract applies unchanged within one
 dispatch directory.
+
+A prepared worker with chip swimlane enabled writes each call under
+`dfx_outputs/session-<worker UUID>/run-<dispatch ID>/rank{r}/d{k}/`. Both passes
+use the same run directory. The converter reads only that directory, so earlier
+decode steps keep their records, dependency graphs, program names and traces.
+To locate one call programmatically, use `handle = worker.submit(...)`, wait
+with `handle.result()`, and pass `handle.capture_directory` to the offline converter
+with `--dispatch dN` or `--dispatch-id RUN_ID:TASK_SLOT` for the dispatch of interest.
+
+Closing the worker leaves its session available for analysis. The first swimlane
+call of a new worker in the same output directory clears sessions marked closed.
+Concurrent workers keep separate sessions. An interrupted process can leave an
+unmarked session directory that can be removed once its worker has exited.
 
 The path records *where* a dispatch ran, not *what* it ran, so
 `_submit_chip` also drops a `dispatch_program.json` naming the
@@ -127,8 +147,12 @@ Distributed L3 uses the same graph/timing split without the L2 capture
 subprocess. The one-shot path creates a fresh Worker lifecycle for each pass.
 A prepared `DistributedWorker` keeps its resident handles and forked hierarchy,
 but enters two separate `Worker.run()` fences: dep-gen-only first, then
-swimlane with dep_gen forced off. Per-card dispatch counters restart for both
-passes, so graph and timing artefacts join in the same `rank{r}/d{k}` directory.
+swimlane with dep_gen forced off. The per-card dispatch counter spans the
+child process, so the two passes land in *different* `rank{r}/d{k}` directories;
+a post-pass pairs them through the child's identity sidecars and folds the
+timing artefacts forward into the graph capture, which restores one directory
+per dispatch. The timing pass's own program marker is kept alongside as
+`dispatch_program.timing.json`.
 Both passes execute the program; mutable arguments are not restored between
 them, matching the existing one-shot L3 replay semantics.
 
@@ -176,9 +200,34 @@ pytest tests/st/runtime/ \
 
 ## Selective tensor dump
 
-`enable_dump_args` is a **level** (`0`=off, `1`=partial, `2`=full;
-`True`→`1`, `False`→`0`). Level `2` writes every binding of every task to
-`args_dump/`. On large workloads that can saturate the host-side dump
+Python and the CLI accept four dump levels. `0`/`off` disables dumping,
+`1`/`partial` dumps only tagged tensors, `2`/`hybrid` adds metadata for every task argument,
+and `3`/`full` writes every task's inputs and outputs to `args_dump/`.
+Mode names are case-insensitive. Python also accepts `False` (0) and `True` (1).
+
+If you used `enable_dump_args=2` or `--dump-args 2` for full dumps, switch to
+`3` or `"full"`. Level `2` (`"hybrid"`) now records metadata for every task
+argument and writes payloads only for tagged tensors.
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+On large workloads full dumps can saturate the host-side dump
 collector (~42 MB/s drain) and the AICPU will be killed by the STARS
 op-execute timeout — large bindings such as a 1 GB KV-cache fill the
 queue faster than it drains. Run **partial** dump (level `1`) and mark the
@@ -219,9 +268,8 @@ no `dumps=` surface; use `pl.dump_tag` to mark its inputs, or submit it with
 `pl.submit(..., dumps=[...])`. Both surfaces feed the same `dump_vars` attr on
 the consuming Call / `Submit`, tracked by **Var identity** — never by name. It
 rides through SSA, inlining, and codegen the same way `Submit::deps_` does,
-so no fuzzy name matching and no false positives. The marks only take effect
-under partial dump (`enable_dump_args == 1`); they are inert when dump is off
-(`0`) and irrelevant under full dump (`2`), which captures every binding.
+so no fuzzy name matching and no false positives. Partial and hybrid modes both use these marks to select tensors.
+Hybrid mode records untagged inputs and outputs in the manifest, with payload bytes only for tagged tensors.
 
 `pl.dump_tag` is also accepted inside an Inline helper
 (`@pl.jit.inline` / `FunctionType.Inline`), and works for both kernel-call

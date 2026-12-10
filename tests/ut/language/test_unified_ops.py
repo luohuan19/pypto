@@ -14,6 +14,7 @@ using the explicit ``pl.tensor.X`` / ``pl.tile.X`` API — then asserts
 they produce structurally equal IR.
 """
 
+import importlib
 import os
 import pathlib
 import subprocess
@@ -37,47 +38,39 @@ class TestUnifiedTensorDispatch:
         if op_name == "add":
 
             @pl.function
-            def sugared(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, scalar_val)
-                return c
+            def sugared(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, scalar_val)
 
             @pl.function
-            def canonical(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(a, scalar_val)
-                return c
+            def canonical(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(a, scalar_val)
         elif op_name == "mul":
 
             @pl.function
-            def sugared(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.mul(a, scalar_val)
-                return c
+            def sugared(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.mul(a, scalar_val)
 
             @pl.function
-            def canonical(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(a, scalar_val)
-                return c
+            def canonical(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(a, scalar_val)
         elif op_name == "sub":
 
             @pl.function
-            def sugared(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.sub(a, scalar_val)
-                return c
+            def sugared(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.sub(a, scalar_val)
 
             @pl.function
-            def canonical(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.subs(a, scalar_val)
-                return c
+            def canonical(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.subs(a, scalar_val)
         elif op_name == "div":
 
             @pl.function
-            def sugared(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.div(a, scalar_val)
-                return c
+            def sugared(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.div(a, scalar_val)
 
             @pl.function
-            def canonical(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = pl.tensor.divs(a, scalar_val)
-                return c
+            def canonical(a: pl.Tensor[[64], pl.FP32]):
+                _c: pl.Tensor[[64], pl.FP32] = pl.tensor.divs(a, scalar_val)
         else:
             raise AssertionError(f"Unsupported tensor scalar sugar op: {op_name}")
 
@@ -85,133 +78,113 @@ class TestUnifiedTensorDispatch:
 
     def test_add(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, b)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, b)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_sub(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.sub(a, b)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.sub(a, b)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.sub(a, b)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.sub(a, b)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_mul(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.mul(a, b)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.mul(a, b)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.mul(a, b)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.mul(a, b)
 
         ir.assert_structural_equal(unified, explicit)
 
     @pytest.mark.parametrize("high_precision", [False, True])
     def test_div(self, high_precision):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.div(a, b, high_precision=high_precision)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.div(a, b, high_precision=high_precision)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.div(a, b, high_precision=high_precision)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.div(a, b, high_precision=high_precision)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_log_high_precision_uses_unified_export(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.log(a, high_precision=True)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.log(a, high_precision=True)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.log(a, high_precision=True)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.log(a, high_precision=True)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_maximum(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.maximum(a, b)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.maximum(a, b)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.maximum(a, b)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.maximum(a, b)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_exp(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.exp(a)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.exp(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.exp(a)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.exp(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_neg(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.neg(a)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.neg(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.neg(a)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.neg(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     @pytest.mark.parametrize("high_precision", [False, True])
     def test_recip(self, high_precision):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.recip(a, high_precision=high_precision)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.recip(a, high_precision=high_precision)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.recip(a, high_precision=high_precision)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.recip(a, high_precision=high_precision)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_add_scalar(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.add(a, 5)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.add(a, 5)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, 5)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, 5)
 
         ir.assert_structural_equal(unified, explicit)
 
@@ -225,57 +198,45 @@ class TestUnifiedTensorDispatch:
 
     def test_matmul(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-        ) -> pl.Tensor[[64, 64], pl.FP16]:
-            c: pl.Tensor[[64, 64], pl.FP16] = pl.matmul(a, b)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
+            _c: pl.Tensor[[64, 64], pl.FP16] = pl.matmul(a, b)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-        ) -> pl.Tensor[[64, 64], pl.FP16]:
-            c: pl.Tensor[[64, 64], pl.FP16] = pl.tensor.matmul(a, b)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
+            _c: pl.Tensor[[64, 64], pl.FP16] = pl.tensor.matmul(a, b)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_row_max(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.row_max(a)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.row_max(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_max(a)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_max(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_row_sum(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.row_sum(a)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.row_sum(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_sum(a)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_sum(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_reshape(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[128, 64], pl.FP32]:
-            c: pl.Tensor[[128, 64], pl.FP32] = pl.reshape(a, [128, 64])
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[128, 64], pl.FP32] = pl.reshape(a, [128, 64])
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[128, 64], pl.FP32]:
-            c: pl.Tensor[[128, 64], pl.FP32] = pl.tensor.reshape(a, [128, 64])
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[128, 64], pl.FP32] = pl.tensor.reshape(a, [128, 64])
 
         ir.assert_structural_equal(unified, explicit)
 
@@ -292,172 +253,122 @@ class TestUnifiedTensorDispatch:
 
     def test_row_min(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.row_min(a)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.row_min(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 1], pl.FP32]:
-            c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_min(a)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 1], pl.FP32] = pl.tensor.row_min(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_max(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-            c: pl.Tensor[[1, 128], pl.FP32] = pl.col_max(a)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[1, 128], pl.FP32] = pl.col_max(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-            c: pl.Tensor[[1, 128], pl.FP32] = pl.tensor.col_max(a)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[1, 128], pl.FP32] = pl.tensor.col_max(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_min(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-            c: pl.Tensor[[1, 128], pl.FP32] = pl.col_min(a)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[1, 128], pl.FP32] = pl.col_min(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-            c: pl.Tensor[[1, 128], pl.FP32] = pl.tensor.col_min(a)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[1, 128], pl.FP32] = pl.tensor.col_min(a)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_row_expand(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand(a, rv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand(a, rv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand(a, rv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand(a, rv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_row_expand_add(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand_add(a, rv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand_add(a, rv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand_add(a, rv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand_add(a, rv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_row_expand_sub(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand_sub(a, rv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.row_expand_sub(a, rv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand_sub(a, rv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], rv: pl.Tensor[[64, 1], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.row_expand_sub(a, rv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_expand(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand(a, cv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand(a, cv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand(a, cv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand(a, cv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_expand_div(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_div(a, cv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_div(a, cv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_div(a, cv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_div(a, cv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_expand_sub(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_sub(a, cv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_sub(a, cv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_sub(a, cv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_sub(a, cv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_col_expand_add(self):
         @pl.function
-        def unified(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_add(a, cv)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.col_expand_add(a, cv)
 
         @pl.function
-        def explicit(
-            a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_add(a, cv)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32], cv: pl.Tensor[[1, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.col_expand_add(a, cv)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_expands(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.expands(a, 1.0)
-            return c
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.expands(a, 1.0)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 128], pl.FP32]:
-            c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.expands(a, 1.0)
-            return c
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _c: pl.Tensor[[64, 128], pl.FP32] = pl.tensor.expands(a, 1.0)
 
         ir.assert_structural_equal(unified, explicit)
 
@@ -479,7 +390,7 @@ class TestUnifiedBlockDispatch:
     def test_add(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
@@ -489,7 +400,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
@@ -502,7 +413,7 @@ class TestUnifiedBlockDispatch:
     def test_sub(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
@@ -512,7 +423,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
@@ -525,7 +436,7 @@ class TestUnifiedBlockDispatch:
     def test_exp(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.exp(a)
@@ -534,7 +445,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.exp(a)
@@ -546,7 +457,7 @@ class TestUnifiedBlockDispatch:
     def test_neg(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.neg(a)
@@ -555,7 +466,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.neg(a)
@@ -568,7 +479,7 @@ class TestUnifiedBlockDispatch:
     def test_recip(self, high_precision):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.recip(a, high_precision=high_precision)
@@ -577,7 +488,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.recip(a, high_precision=high_precision)
@@ -591,7 +502,7 @@ class TestUnifiedBlockDispatch:
         def unified(
             t1: pl.Tensor[[64, 64], pl.FP16],
             t2: pl.Tensor[[64, 64], pl.FP16],
-            out: pl.Tensor[[64, 64], pl.FP16],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
         ) -> pl.Tensor[[64, 64], pl.FP16]:
             a: pl.Tile[[64, 64], pl.FP16] = pl.tile.load(t1, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP16] = pl.tile.load(t2, offsets=[0, 0], shapes=[64, 64])
@@ -603,7 +514,7 @@ class TestUnifiedBlockDispatch:
         def explicit(
             t1: pl.Tensor[[64, 64], pl.FP16],
             t2: pl.Tensor[[64, 64], pl.FP16],
-            out: pl.Tensor[[64, 64], pl.FP16],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
         ) -> pl.Tensor[[64, 64], pl.FP16]:
             a: pl.Tile[[64, 64], pl.FP16] = pl.tile.load(t1, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP16] = pl.tile.load(t2, offsets=[0, 0], shapes=[64, 64])
@@ -618,7 +529,7 @@ class TestUnifiedBlockDispatch:
         def unified(
             t1: pl.Tensor[[2, 64, 64], pl.FP16],
             t2: pl.Tensor[[2, 64, 64], pl.FP16],
-            out: pl.Tensor[[2, 64, 64], pl.FP16],
+            out: pl.Out[pl.Tensor[[2, 64, 64], pl.FP16]],
         ) -> pl.Tensor[[2, 64, 64], pl.FP16]:
             a: pl.Tile[[2, 64, 64], pl.FP16] = pl.tile.load(t1, offsets=[0, 0, 0], shapes=[2, 64, 64])
             b: pl.Tile[[2, 64, 64], pl.FP16] = pl.tile.load(t2, offsets=[0, 0, 0], shapes=[2, 64, 64])
@@ -630,7 +541,7 @@ class TestUnifiedBlockDispatch:
         def explicit(
             t1: pl.Tensor[[2, 64, 64], pl.FP16],
             t2: pl.Tensor[[2, 64, 64], pl.FP16],
-            out: pl.Tensor[[2, 64, 64], pl.FP16],
+            out: pl.Out[pl.Tensor[[2, 64, 64], pl.FP16]],
         ) -> pl.Tensor[[2, 64, 64], pl.FP16]:
             a: pl.Tile[[2, 64, 64], pl.FP16] = pl.tile.load(t1, offsets=[0, 0, 0], shapes=[2, 64, 64])
             b: pl.Tile[[2, 64, 64], pl.FP16] = pl.tile.load(t2, offsets=[0, 0, 0], shapes=[2, 64, 64])
@@ -643,7 +554,7 @@ class TestUnifiedBlockDispatch:
     def test_row_sum(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             tmp: pl.Tile[[64, 64], pl.FP32] = pl.tile.create(
@@ -655,7 +566,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             tmp: pl.Tile[[64, 64], pl.FP32] = pl.tile.create(
@@ -670,7 +581,7 @@ class TestUnifiedBlockDispatch:
     def test_row_min(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             tmp: pl.Tile[[64, 64], pl.FP32] = pl.tile.create(
@@ -682,7 +593,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             tmp: pl.Tile[[64, 64], pl.FP32] = pl.tile.create(
@@ -699,7 +610,7 @@ class TestUnifiedBlockDispatch:
         def unified(
             t: pl.Tensor[[64, 64], pl.FP32],
             row_t: pl.Tensor[[64, 64], pl.FP32],
-            out: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(row_t, offsets=[0, 0], shapes=[64, 1])
@@ -711,7 +622,7 @@ class TestUnifiedBlockDispatch:
         def explicit(
             t: pl.Tensor[[64, 64], pl.FP32],
             row_t: pl.Tensor[[64, 64], pl.FP32],
-            out: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(row_t, offsets=[0, 0], shapes=[64, 1])
@@ -724,7 +635,7 @@ class TestUnifiedBlockDispatch:
     def test_row_expand_add_with_tmp(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 1])
@@ -737,7 +648,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 1])
@@ -764,7 +675,7 @@ class TestUnifiedBlockDispatch:
     def test_row_expand_sub(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 1])
@@ -774,7 +685,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             rv: pl.Tile[[64, 1], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 1])
@@ -787,7 +698,7 @@ class TestUnifiedBlockDispatch:
     def test_col_expand(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -797,7 +708,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -810,7 +721,7 @@ class TestUnifiedBlockDispatch:
     def test_col_expand_div(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -820,7 +731,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -833,7 +744,7 @@ class TestUnifiedBlockDispatch:
     def test_col_expand_sub(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -843,7 +754,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -856,7 +767,7 @@ class TestUnifiedBlockDispatch:
     def test_col_expand_add(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -866,7 +777,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             cv: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[1, 64])
@@ -879,7 +790,7 @@ class TestUnifiedBlockDispatch:
     def test_expands(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.expands(a, 1.0)
@@ -888,7 +799,7 @@ class TestUnifiedBlockDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.expands(a, 1.0)
@@ -907,7 +818,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def sugared(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.add(a, scalar_val)
@@ -916,7 +827,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def canonical(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.adds(a, scalar_val)
@@ -926,7 +837,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def sugared(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.mul(a, scalar_val)
@@ -935,7 +846,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def canonical(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.muls(a, scalar_val)
@@ -945,7 +856,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def sugared(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.sub(a, scalar_val)
@@ -954,7 +865,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def canonical(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.subs(a, scalar_val)
@@ -964,7 +875,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def sugared(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.div(a, scalar_val)
@@ -973,7 +884,7 @@ class TestScalarAutoDispatch:
 
             @pl.function
             def canonical(
-                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+                t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
                 b: pl.Tile[[64, 64], pl.FP32] = pl.tile.divs(a, scalar_val)
@@ -987,7 +898,7 @@ class TestScalarAutoDispatch:
     def test_add_tile_scalar(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.add(a, 5)
@@ -996,7 +907,7 @@ class TestScalarAutoDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.adds(a, 5)
@@ -1008,7 +919,7 @@ class TestScalarAutoDispatch:
     def test_mul_tile_scalar(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.mul(a, 3.14)
@@ -1017,7 +928,7 @@ class TestScalarAutoDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.muls(a, 3.14)
@@ -1029,7 +940,7 @@ class TestScalarAutoDispatch:
     def test_sub_tile_scalar(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.sub(a, 2)
@@ -1038,7 +949,7 @@ class TestScalarAutoDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.subs(a, 2)
@@ -1050,7 +961,7 @@ class TestScalarAutoDispatch:
     def test_div_tile_scalar(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.div(a, 4)
@@ -1059,7 +970,7 @@ class TestScalarAutoDispatch:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.divs(a, 4)
@@ -1137,18 +1048,16 @@ class TestPromotedOps:
         """
 
         @pl.function(type=pl.FunctionType.InCore)
-        def unified(src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[256, 128], pl.BF16]:
+        def unified(src: pl.Tensor[[256, 128], pl.BF16]):
             _t: pl.Tile[[16, 128], pl.BF16] = pl.create_tile(
                 [16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat, transpose=True
             )
-            return src
 
         @pl.function(type=pl.FunctionType.InCore)
-        def explicit(src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[256, 128], pl.BF16]:
+        def explicit(src: pl.Tensor[[256, 128], pl.BF16]):
             _t: pl.Tile[[16, 128], pl.BF16] = pl.tile.create(
                 [16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat, transpose=True
             )
-            return src
 
         ir.assert_structural_equal(unified, explicit)
         # The kwarg must take effect, not merely be accepted: transpose flips
@@ -1163,18 +1072,16 @@ class TestPromotedOps:
         """
 
         @pl.function(type=pl.FunctionType.InCore)
-        def unified(src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[256, 128], pl.BF16]:
+        def unified(src: pl.Tensor[[256, 128], pl.BF16]):
             _t: pl.Tile[[16, 128], pl.BF16] = pl.create_tile(
                 [16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat, flat_layout=True
             )
-            return src
 
         @pl.function(type=pl.FunctionType.InCore)
-        def explicit(src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[256, 128], pl.BF16]:
+        def explicit(src: pl.Tensor[[256, 128], pl.BF16]):
             _t: pl.Tile[[16, 128], pl.BF16] = pl.tile.create(
                 [16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat, flat_layout=True
             )
-            return src
 
         ir.assert_structural_equal(unified, explicit)
         # The kwarg must take effect, not merely be accepted: flat_layout drops
@@ -1183,34 +1090,30 @@ class TestPromotedOps:
 
     def test_promoted_create(self):
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.create([64], dtype=pl.FP32)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.create([64], dtype=pl.FP32)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_promoted_dim(self):
         @pl.function
-        def unified(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Scalar[pl.INT64]:
-            d: pl.Scalar[pl.INT64] = pl.dim(a, 0)
-            return d
+        def unified(a: pl.Tensor[[64, 128], pl.FP32]):
+            _d: pl.Scalar[pl.INT64] = pl.dim(a, 0)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64, 128], pl.FP32]) -> pl.Scalar[pl.INT64]:
-            d: pl.Scalar[pl.INT64] = pl.tensor.dim(a, 0)
-            return d
+        def explicit(a: pl.Tensor[[64, 128], pl.FP32]):
+            _d: pl.Scalar[pl.INT64] = pl.tensor.dim(a, 0)
 
         ir.assert_structural_equal(unified, explicit)
 
     def test_promoted_load_store(self):
         @pl.function
         def unified(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.load(t, offsets=[0, 0], shapes=[64, 64])
             result: pl.Tensor[[64, 64], pl.FP32] = pl.store(a, offsets=[0, 0], output_tensor=out)
@@ -1218,7 +1121,7 @@ class TestPromotedOps:
 
         @pl.function
         def explicit(
-            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]
+            t: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[64, 64])
             result: pl.Tensor[[64, 64], pl.FP32] = pl.tile.store(a, offsets=[0, 0], output_tensor=out)
@@ -1260,14 +1163,12 @@ class TestPromotedSinCos:
         """``pl.sin`` and ``pl.tensor.sin`` produce structurally equal IR."""
 
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.sin(a)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.sin(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.sin(a)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.sin(a)
 
         ir.assert_structural_equal(unified, explicit)
 
@@ -1275,14 +1176,12 @@ class TestPromotedSinCos:
         """``pl.cos`` and ``pl.tensor.cos`` produce structurally equal IR."""
 
         @pl.function
-        def unified(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.cos(a)
-            return c
+        def unified(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.cos(a)
 
         @pl.function
-        def explicit(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            c: pl.Tensor[[64], pl.FP32] = pl.tensor.cos(a)
-            return c
+        def explicit(a: pl.Tensor[[64], pl.FP32]):
+            _c: pl.Tensor[[64], pl.FP32] = pl.tensor.cos(a)
 
         ir.assert_structural_equal(unified, explicit)
 
@@ -1621,11 +1520,12 @@ class TestUnifiedOpsCrossPathKwargs:
         assert "int32" in msg  # names the accumulator it actually gets
         assert "pl.cast" in msg
 
-    def test_matmul_tensor_accepts_int32_out_dtype_on_int_operands(self):
+    @pytest.mark.parametrize("out_dtype", [None, DataType.INT32])
+    def test_matmul_tensor_uses_int32_out_dtype_on_int_operands(self, out_dtype):
         """INT32 is the one dtype an integer accumulator leaves L0C in unscaled."""
         lhs, rhs = _tensor("lhs", [32, 128], DataType.INT8), _tensor("rhs", [128, 64], DataType.INT8)
 
-        result_type = unified_ops.matmul(lhs, rhs, out_dtype=DataType.INT32).unwrap().type
+        result_type = unified_ops.matmul(lhs, rhs, out_dtype=out_dtype).unwrap().type
         assert isinstance(result_type, ir.TensorType)
         assert result_type.dtype == DataType.INT32
 
@@ -1680,14 +1580,35 @@ class TestUnifiedOpsCrossPathKwargs:
 
         ir.assert_structural_equal(unified.unwrap(), explicit.unwrap())
 
-    def test_rsqrt_tile_rejects_high_precision(self):
-        """tile.rsqrt selects precision by taking a scratch tile, not by a flag."""
-        with pytest.raises(TypeError) as exc_info:
+    def test_rsqrt_tile_high_precision_requires_tmp(self):
+        with pytest.raises(ValueError, match="high_precision=True requires a tmp"):
             unified_ops.rsqrt(_tile("t", [64, 64], DataType.FP32), high_precision=True)  # type: ignore[call-overload]
 
-        msg = str(exc_info.value)
-        assert "'high_precision'" in msg
-        assert "pl.tile.rsqrt(tile, tmp)" in msg
+    def test_rsqrt_tile_default_rejects_tmp(self):
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            unified_ops.rsqrt(t, high_precision=False, tmp=tmp)  # type: ignore[call-overload]
+
+    def test_rsqrt_tile_tmp_requires_explicit_high_precision(self):
+        """Both DSL entries must reject legacy scratch-only calls."""
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            pl.tile.rsqrt(t, tmp=tmp)  # type: ignore[call-overload]
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            unified_ops.rsqrt(t, tmp=tmp)  # type: ignore[call-overload]
+
+    def test_rsqrt_tile_explicit_high_precision(self):
+        t = _tile("t", [64, 64], DataType.FP32)
+        tmp = _tile("tmp", [64, 64], DataType.FP32)
+        unified = unified_ops.rsqrt(t, high_precision=True, tmp=tmp)
+        explicit = pl.tile.rsqrt(t, tmp=tmp, high_precision=True)
+        ir.assert_structural_equal(unified.unwrap(), explicit.unwrap())
+
+    def test_rsqrt_tensor_rejects_tmp(self):
+        with pytest.raises(TypeError, match="Tensor inputs must not pass tmp"):
+            unified_ops.rsqrt(_tensor("x", [64, 64]), tmp=_tile("tmp", [64, 64]))  # type: ignore[call-overload]
 
     def test_rsqrt_tile_default_still_lowers(self):
         t = _tile("t", [64, 64], DataType.FP32)
@@ -1822,18 +1743,46 @@ class TestUnifiedOpsCrossPathKwargs:
 # Run in a subprocess with the ``pypto`` package reached through a symlink.
 # ``argv[1]`` is the symlinked sys.path entry the import is expected to use.
 _SYMLINKED_IMPORT_PROBE = """\
+import importlib.util
+import os
 import sys
 import warnings
+
+link_root = sys.argv[1]
+extension_dir = sys.argv[2]
+
+# An inplace editable install fronts every ``pypto`` module with a meta-path
+# finder bound to the source checkout, so it outranks ``PYTHONPATH`` and the
+# import would silently bypass the symlink. Drop those finders, then import
+# the top-level package through the symlinked path explicitly; the compiled
+# extension (which lives beside the installed package, not in the source
+# tree) stays reachable through the package search locations.
+for finder in list(sys.meta_path):
+    module_name = type(finder).__module__
+    if module_name.startswith("_editable_skbc") or "ScikitBuild" in type(finder).__name__:
+        sys.meta_path.remove(finder)
+
+package_dir = os.path.join(link_root, "pypto")
+spec = importlib.util.spec_from_file_location(
+    "pypto",
+    os.path.join(package_dir, "__init__.py"),
+    submodule_search_locations=[package_dir, extension_dir],
+)
+assert spec is not None and spec.loader is not None, "could not build the symlinked package spec"
+pypto_module = importlib.util.module_from_spec(spec)
+sys.modules["pypto"] = pypto_module
+spec.loader.exec_module(pypto_module)
 
 import pypto
 from pypto import DataType, ir
 from pypto.language.op import unified_ops
 from pypto.language.typing import Tensor
 
-link_root = sys.argv[1]
-# Without this an installed copy or a stray PYTHONPATH would make the whole
-# check vacuous by importing through the real path.
+# Without this the whole check is vacuous: blame attribution needs the
+# package's ``co_filename`` and the sibling caller frames to share the
+# aliased spelling.
 assert pypto.__file__.startswith(link_root), f"import bypassed the symlink: {pypto.__file__}"
+assert unified_ops.__file__.startswith(link_root), unified_ops.__file__
 
 src = Tensor(expr=ir.Var("x", ir.TensorType([16, 32], DataType.FP32), ir.Span.unknown()))
 with warnings.catch_warnings(record=True) as caught:
@@ -1983,21 +1932,21 @@ class TestUnifiedSlicePadValue:
         """A DSL body reaches the wrapper dynamically — pad_value must survive that."""
 
         @pl.function
-        def unified(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def unified(x: pl.Tensor[[16, 32], pl.FP32]):
             narrowed = pl.slice(x, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=pl.PadValue.min)
-            return pl.fillpad_expand(narrowed, [16, 32])
+            _result = pl.fillpad_expand(narrowed, [16, 32])
 
         @pl.function
-        def explicit(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def explicit(x: pl.Tensor[[16, 32], pl.FP32]):
             narrowed = pl.tensor.slice(x, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=pl.PadValue.min)
-            return pl.fillpad_expand(narrowed, [16, 32])
+            _result = pl.fillpad_expand(narrowed, [16, 32])
 
         ir.assert_structural_equal(unified, explicit)
 
         @pl.function
-        def unpadded(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def unpadded(x: pl.Tensor[[16, 32], pl.FP32]):
             narrowed = pl.tensor.slice(x, [8, 32], [0, 0], valid_shape=[8, 8])
-            return pl.fillpad_expand(narrowed, [16, 32])
+            _result = pl.fillpad_expand(narrowed, [16, 32])
 
         assert not ir.structural_equal(unified, unpadded)
 
@@ -2036,14 +1985,21 @@ class TestUnifiedSlicePadValue:
         link_root = tmp_path / "linked_python"
         link_root.symlink_to(package_root, target_is_directory=True)
 
+        core_file = importlib.import_module("pypto.pypto_core").__file__
+        assert core_file is not None
+        extension_dir = pathlib.Path(core_file).resolve().parent
+
         script = tmp_path / "user_kernel.py"
         script.write_text(_SYMLINKED_IMPORT_PROBE)
 
         result = subprocess.run(
-            [sys.executable, str(script), str(link_root)],
+            [sys.executable, str(script), str(link_root), str(extension_dir)],
             capture_output=True,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(link_root)},
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join([str(link_root), os.environ.get("PYTHONPATH", "")]),
+            },
             check=False,
         )
 
@@ -2053,13 +2009,13 @@ class TestUnifiedSlicePadValue:
         """The Tile forward is reached dynamically through the parser too."""
 
         @pl.function
-        def unified(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def unified(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
             t = pl.load(x, [0, 0], [16, 32], target_memory=pl.MemorySpace.Vec)
             narrowed = pl.slice(t, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=pl.PadValue.min)
             return pl.store(pl.fillpad_expand(narrowed, [16, 32]), [0, 0], x)
 
         @pl.function
-        def explicit(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def explicit(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
             t = pl.load(x, [0, 0], [16, 32], target_memory=pl.MemorySpace.Vec)
             narrowed = pl.tile.slice(t, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=pl.PadValue.min)
             return pl.store(pl.fillpad_expand(narrowed, [16, 32]), [0, 0], x)
@@ -2067,7 +2023,7 @@ class TestUnifiedSlicePadValue:
         ir.assert_structural_equal(unified, explicit)
 
         @pl.function
-        def unpadded(x: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        def unpadded(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
             t = pl.load(x, [0, 0], [16, 32], target_memory=pl.MemorySpace.Vec)
             narrowed = pl.tile.slice(t, [8, 32], [0, 0], valid_shape=[8, 8])
             return pl.store(pl.fillpad_expand(narrowed, [16, 32]), [0, 0], x)
@@ -2218,7 +2174,7 @@ class TestCastSaturationMode:
 
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
-            x: pl.Tensor[[8, 256], pl.FP16], out: pl.Tensor[[8, 256], pl.INT8]
+            x: pl.Tensor[[8, 256], pl.FP16], out: pl.Out[pl.Tensor[[8, 256], pl.INT8]]
         ) -> pl.Tensor[[8, 256], pl.INT8]:
             t = pl.load(x, [0, 0], [8, 256])
             q = pl.cast(t, pl.INT8, mode="trunc", saturation_mode=saturation_mode)

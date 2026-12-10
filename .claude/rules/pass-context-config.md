@@ -17,27 +17,28 @@
 | ------ | ----------------- | --- |
 | Verification level | `PassContext([], VerificationLevel.BASIC)` | Global set/get functions |
 | Pass instruments | `PassContext([VerificationInstrument(...)])` | Global registries |
-| Backend behaviour dispatch | `PassContext::GetBackendHandler()` (delegates to the configured `Backend`) | `if (GetBackendType() == ...)` branches in passes |
+| Backend behaviour dispatch | `PassContext::GetBackend()` for registered op rules and typed extensions | `if (GetBackendType() == ...)` branches in passes |
 | Future: logging level | `PassContext(..., log_level=...)` | Global log config |
 
 ### Backend dispatch
 
-Per-backend behaviour (codegen target arch, runtime API names, hazard
-workarounds, cross-core layout rules, ...) lives on a `BackendHandler` virtual
-interface. Passes never branch on `BackendType` directly; instead they call:
+The common `Backend` owns the registered op rules and exposes an architecture
+family identifier and typed extension lookup. Passes get the configured target
+through `PassContext::CurrentBackend()` when they can also run standalone.
+Use `PassContext::TryGetBackend()` when
+target selection is optional.
 
-```cpp
-const auto* handler = ir::PassContext::Current()->GetBackendHandler();
-if (handler->RequiresGMPipeBuffer()) { ... }
-```
+The architecture-specific layer owns extension types and registers immutable
+instances during backend construction. For Ascend, `backend/ascend/` defines
+`AscendTargetSpec` and `AnalyzeAscendKernelAbi()`, which shares hidden kernel
+parameter and runtime-lane decisions between PTO codegen and the Python wrapper.
+Keep architecture-specific types and includes out of the common backend header.
 
-Adding a new backend requires:
-
-1. Implement a `Backend` subclass in `src/backend/<arch>/`.
-2. Implement a `BackendHandler` subclass returning the per-arch values.
-3. Override `Backend::GetHandler()` to return the new handler singleton.
-
-No existing pass / codegen needs to change.
+Passes query the selected backend for operator support or a typed capability.
+For example, `backend->CheckOpSupport(call)` returns the registered operand rule's diagnostic.
+Use `Backend::PopulateLoweringPasses` to append architecture-family passes after the common frontend.
+The boundary check enforces architecture-neutral common headers, the family directory layout,
+and zero direct target comparisons in shared pass code.
 
 ## How to Add New Pass Config
 

@@ -23,20 +23,43 @@
 namespace pypto {
 namespace codegen {
 
-/**
- * @brief Result of orchestration code generation
- *
- * Contains generated C++ code and metadata about kernel functions.
- */
+/// One runtime registration. Several signatures can share the same generated code.
+struct KernelRegistration {
+  int func_id;
+  std::string code_name;
+  ir::CoreType core_type;
+  std::vector<std::string> signature;  ///< Tensor directions in payload order; scalars excluded.
+};
+
+/// One template-rendered artifact, with no operator-specific decisions left
+/// for the Python backend. Paths are relative to the template package/artifact.
+struct BuiltinSourceSpec {
+  std::string template_dir;
+  std::string template_file;
+  std::string output_path;
+  std::map<std::string, std::string> variables;
+};
+
+/// One native CCU implementation shared by the listed AIV submission wrappers.
+/// IDs are contiguous and local to this orchestration callable, allocated on
+/// first use like AIV registrations (tensor shape is a wrapper-only specialization).
+struct CcuModule {
+  int ccu_id;
+  std::string template_dir;
+  std::map<std::string, std::string> variables;
+  std::vector<std::string> wrappers;
+  std::string source;
+  std::string entry_symbol;
+  int parameter_size;       ///< Expanded request buffer size in bytes.
+  int parameter_alignment;  ///< Required request buffer alignment in bytes.
+};
+
+/// Generated orchestration and its runtime registrations.
 struct OrchestrationResult {
-  std::string code;                                            ///< Generated C++ orchestration code
-  std::map<std::string, int> func_name_to_id;                  ///< Kernel function name -> ID mapping
-  std::map<std::string, ir::CoreType> func_name_to_core_type;  ///< Kernel function name -> core type
-  /// Kernel function name -> runtime ArgDirection name list ("IN"/"OUT"/
-  /// "INOUT"/"SCALAR"), in task-payload (tensors-first) order. Consumed by
-  /// kernel_config.py to set each CoreCallable signature so the runtime tensor
-  /// dump's per-subtask tensor-arg count matches the task payload tensor_count.
-  std::map<std::string, std::vector<std::string>> func_name_to_signature;
+  std::string code;
+  std::vector<KernelRegistration> kernel_registrations;
+  std::vector<BuiltinSourceSpec> builtin_sources;  ///< Only artifacts used by this callable.
+  std::vector<CcuModule> ccu_modules;              ///< Shared source/config contract for native missions.
   /// Orchestration entry's per-tensor runtime ArgDirection names ("IN"/"OUT"/
   /// "INOUT"), in orch_args tensor order (declaration order, scalars skipped).
   /// This matches the orch tensor index the runtime uses in

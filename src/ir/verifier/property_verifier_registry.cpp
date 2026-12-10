@@ -23,6 +23,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/ir_property.h"
+#include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -41,6 +42,7 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   // Register all built-in property verifiers
   Register(IRProperty::SSAForm, CreateSSAPropertyVerifier);
   Register(IRProperty::TypeChecked, CreateTypeCheckPropertyVerifier);
+  Register(IRProperty::AsyncHandleProvenance, CreateAsyncHandleProvenanceVerifier);
   Register(IRProperty::NoNestedCalls, CreateNoNestedCallPropertyVerifier);
   Register(IRProperty::NormalizedStmtStructure, CreateNormalizedStmtPropertyVerifier);
   Register(IRProperty::NoRedundantBlocks, CreateNoRedundantBlocksPropertyVerifier);
@@ -61,6 +63,8 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::StructuredCtrlFlow, CreateStructuredCtrlFlowPropertyVerifier);
   Register(IRProperty::OutParamNotShadowed, CreateOutParamNotShadowedPropertyVerifier);
   Register(IRProperty::ArrayNotEscaped, CreateArrayNotEscapedPropertyVerifier);
+  Register(IRProperty::RegScopeValid, CreateRegScopePropertyVerifier);
+  Register(IRProperty::HardwareLoopContractValid, CreateHardwareLoopContractPropertyVerifier);
   Register(IRProperty::NoNestedInCore, CreateNoNestedIncorePropertyVerifier);
   Register(IRProperty::InOutUseValid, CreateInOutUseValidPropertyVerifier);
   Register(IRProperty::PipelineLoopValid, CreatePipelineLoopValidPropertyVerifier);
@@ -76,10 +80,11 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::AccToGmStoreValid, CreateAccToGmStoreValidPropertyVerifier);
   Register(IRProperty::FixpipeEpilogueValid, CreateFixpipeEpilogueValidPropertyVerifier);
   Register(IRProperty::AccCompactValid, CreateAccCompactValidPropertyVerifier);
-  // AtomicAddDtypeValid: an atomic-add into a bf16 GM destination is A2/A3-only
-  // (BackendHandler::SupportsBf16AtomicAdd). Decidable on the user's own IR, so
+  // AtomicAddDtypeValid: native BF16 atomic support depends on the backend and store mode
+  // (Backend::CheckOpSupport). Decidable on the user's own IR, so
   // it sits in GetStructuralProperties() and fires at pipeline input rather than
   // after a particular pass.
+  Register(IRProperty::BackendCapabilitiesValid, CreateBackendCapabilitiesValidPropertyVerifier);
   Register(IRProperty::AtomicAddDtypeValid, CreateAtomicAddDtypeValidPropertyVerifier);
   // AccStorePhaseValid: the final producer/store unit-flag contract is verified
   // after InlineFunctions, so a final producer returned by an Inline helper is
@@ -91,10 +96,17 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   // user-written signature at pipeline input and catching any pass that
   // synthesises one.
   Register(IRProperty::NoScalarKernelReturn, CreateNoScalarKernelReturnPropertyVerifier);
+  Register(IRProperty::SignatureContractValid, CreateSignatureContractValidPropertyVerifier);
+
+  Register(IRProperty::SimtValid, CreateSimtValidPropertyVerifier);
+  Register(IRProperty::SimtOutputsMaterialized, CreateSimtOutputsMaterializedPropertyVerifier);
+  Register(IRProperty::SimtSpecialized, CreateSimtSpecializedPropertyVerifier);
 
   Register(IRProperty::InlineFunctionsEliminated, CreateInlineFunctionsEliminatedPropertyVerifier);
   Register(IRProperty::OrchestrationReferencesResolved,
            CreateOrchestrationReferencesResolvedPropertyVerifier);
+  Register(IRProperty::ClosedTypeSymbols, CreateClosedTypeSymbolsPropertyVerifier);
+  Register(IRProperty::RuntimeScopeLifetimeValid, CreateRuntimeScopeLifetimeValidPropertyVerifier);
   Register(IRProperty::RuntimeScopesMaterialized, CreateRuntimeScopesMaterializedPropertyVerifier);
   Register(IRProperty::GraphBoundaryLegalized, CreateGraphBoundaryLegalizedPropertyVerifier);
   // TensorViewCanonical (RFC #1300 §2.4): strict mode — every TensorView
@@ -111,9 +123,8 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::CommDomainScopesMaterialized, CreateCommDomainScopesMaterializedPropertyVerifier);
   Register(IRProperty::DistTensorCtxMaterialized, CreateDistTensorCtxMaterializedPropertyVerifier);
   // AssignTypeSymmetry (#1285): every AssignStmt(var, value) must satisfy
-  // structural_equal(var->GetType(), value->GetType()). Registered so callers
-  // can run it on demand via PropertyVerifierRegistry::verify; not yet promoted
-  // to GetStructuralProperties() (Phase 2).
+  // structural_equal(var->GetType(), value->GetType()). A structural property,
+  // so VerificationInstrument checks it before and after every pass.
   Register(IRProperty::AssignTypeSymmetry, CreateAssignTypeSymmetryPropertyVerifier);
   Register(IRProperty::ReturnParamsExplicit, CreateReturnParamsExplicitPropertyVerifier);
   // HardSyncallOccupancyValid (#1935): a hard (FFTS) system.syncall requires the

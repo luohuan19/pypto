@@ -1,5 +1,9 @@
 # 缩小精度差距
 
+> **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
+> 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
+
 结果与 golden 对不上。本页讲的是**按什么顺序去怀疑**，不是 API 参考。
 
 > **前置**：[第一个算子](../tutorials/00-elementwise.md) —— 本页假定你已经有那里的 `allclose` 对比。
@@ -27,7 +31,7 @@
 | 4 | IR 语义 | `pypto.debug.torch_codegen` |
 | 4 | 逐 pass 校验 | `CompiledProgram.validate_ir` |
 | 4 | IR 结构 | `ir.compile(dump_passes=PassDumpLevel.EXPLICIT)` |
-| 5 | 运行期数据 | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args=1\|2)` |
+| 5 | 运行期数据 | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args="partial")` |
 
 ## 第 1 步：golden 对吗
 
@@ -55,7 +59,7 @@
 
 中间那一段最值得记住：FP16 的「溢出」始于 `65520`，而不是 `65504`。
 
-只有当某个中间类型无法精确表示**确实落在目标范围内**的源值时，链式转换才会引入真正的差异。请去 [LegalizeTileCast](../../dev/passes/17-legalize_tile_cast.md) 查你这条链属于哪一类，而不是假定那一跳就是元凶。
+只有当某个中间类型无法精确表示**确实落在目标范围内**的源值时，链式转换才会引入真正的差异。请去 [LegalizeTileCast](../../dev/passes/19-legalize_tile_cast.md) 查你这条链属于哪一类，而不是假定那一跳就是元凶。
 
 这个断言是可验证的，所以本页就验证它。下面的块用 PyPTO 做 `INT32 → FP16`，并与 torch 对同一批值的转换逐位比较，覆盖论证所依赖的三个区间 —— 可精确表示、超出 FP16 范围、以及超过 `2^24`（此时 FP32 那一跳自身会舍入）：
 
@@ -87,7 +91,8 @@ values[0, 8:12] = torch.tensor([1 << 20, 1 << 24, (1 << 24) + 1, 1 << 25])   # p
 values[0, 12:16] = torch.tensor([-65504, -65519, -65520, -70000])            # the same boundary, negative
 
 out = torch.zeros(ROWS, COLS, dtype=torch.float16)
-to_fp16(values, out, config=CFG)
+compiled = to_fp16.compile(values, out, config=CFG)
+compiled(values, out, config=CFG)
 
 # Bit-for-bit against torch's conversion of the same integers.
 expected = values.to(torch.float16)
@@ -153,9 +158,9 @@ pl.dump_tag(t)       # 标记你关心的张量
 cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 ```
 
-等级 `1` 只 dump 被标记的张量；等级 `2` dump 每个任务的全部输入输出。用 `python -m simpler_setup.tools.dump_viewer` 查看。
+等级 `1` 只 dump 被标记的张量；等级 `2` 还会记录所有任务参数的元数据，等级 `3` dump 每个任务的全部输入输出。用 `python -m simpler_setup.tools.dump_viewer` 查看。
 
-> **致命陷阱：** 在大负载上做全量 dump（`enable_dump_args=2`）会把主机侧收集器打满（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。优先用等级 `1` 加上对具体张量的 `pl.dump_tag`。
+> **致命陷阱：** 在大负载上做全量 dump（`enable_dump_args=3`）会把主机侧收集器打满（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。优先用等级 `1` 加上对具体张量的 `pl.dump_tag`。
 
 ### 当结果每次运行都不一样
 
@@ -208,5 +213,5 @@ def fused(x: pl.Tensor, out: pl.Out[pl.Tensor],
 ## 参见
 
 - [实例](01-cases.md) —— 这套顺序的端到端应用。
-- [LegalizeTileCast](../../dev/passes/17-legalize_tile_cast.md) —— cast 链何时是精确的。
+- [LegalizeTileCast](../../dev/passes/19-legalize_tile_cast.md) —— cast 链何时是精确的。
 - [规约与 softmax](../tutorials/01-reduction-softmax.md) —— padding 与规约。

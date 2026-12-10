@@ -12,11 +12,14 @@
 #ifndef PYPTO_CODEGEN_PTO_PTO_TYPE_UTILS_H_
 #define PYPTO_CODEGEN_PTO_PTO_TYPE_UTILS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "pypto/core/dtype.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
@@ -26,6 +29,12 @@ namespace codegen {
 
 /// Convert DataType to MLIR type string (e.g., FP32 -> "f32", INT32 -> "i32")
 std::string DataTypeToMLIR(DataType dtype);
+
+/// Whether the ordinary GM column shape selects PTOAS's implicit DN descriptor.
+bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor);
+
+/// Emit an opt-in per-matmul HF32 attribute, rejecting unsupported targets.
+std::string FormatMatmulTf32Attr(const ir::CallPtr& call, bool supports_tf32);
 
 /// Convert MemorySpace to PTO address space string (e.g., Vec -> "vec", DDR -> "gm")
 std::string MemorySpaceToMLIR(ir::MemorySpace space);
@@ -41,7 +50,17 @@ std::string FormatLocalArrayTypeString(const ir::ArrayType& array_type);
 /// Convert TileLayout to its string name (e.g., row_major -> "row_major")
 const char* TileLayoutToStr(ir::TileLayout layout);
 
+/// Packed axis expanded from carrier units to PTOAS v0.72 Cube logical units.
+/// Vec and GM remain in carrier units at the PTO boundary.
+std::optional<size_t> GetPtoFp4LogicalAxis(const std::string& loc, const std::string& dtype_str,
+                                           ir::TileLayout blayout, int64_t physical_rows);
+
+/// Convert a tile's carrier shape, validity, or offsets to PTO coordinate units.
+std::vector<ir::ExprPtr> GetPtoTileCoordinates(const ir::TileType& tile,
+                                               const std::vector<ir::ExprPtr>& coordinates);
+
 /// Format a complete !pto.tile_buf<...> type string from individual components.
+/// All dimensions use IR units; packed Cube carriers are expanded for PTOAS.
 /// v_row/v_col are the valid shape dimensions (may differ from rows/cols).
 std::string FormatTileBufTypeString(const std::string& loc, const std::string& dtype_str, int64_t rows,
                                     int64_t cols, ir::TileLayout blayout, ir::TileLayout slayout,
@@ -84,7 +103,7 @@ struct TileTypeComponents {
 /// `v_row_dynamic` / `v_col_dynamic` are always set when the corresponding rank is
 /// present, so the resulting `!pto.tile_buf<...>` type string always reads
 /// `v_row=?, v_col=?`. The actual extents are conveyed via the `valid_row` /
-/// `valid_col` operands on `pto.alloc_tile` (see ComputeAllocTileFields).
+/// `valid_col` operands on `pto.alloc_tile`.
 ///
 /// @param dtype_str_override Optional override for the dtype string (e.g.,
 ///                           PTOCodegen::GetTypeString); empty falls back to

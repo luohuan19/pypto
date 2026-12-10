@@ -24,7 +24,7 @@ from pypto.debug import torch_codegen
 
 def test_paged_attention_codegen_vs_golden():
     """Torch codegen of paged attention should match the golden reference."""
-    from examples.models.paged_attention import (  # noqa: PLC0415
+    from examples.models.paged_attention.basic import (  # noqa: PLC0415
         build_paged_attention_program,
         build_tensors,
         golden,
@@ -75,8 +75,8 @@ def test_paged_attention_codegen_vs_golden():
         tensors["value_cache"],
         tensors["block_table"],
         tensors["context_lens"],
-        codegen_out,
         tensors["config"],
+        codegen_out,
     )
 
     assert torch.allclose(codegen_out, golden_out, rtol=5e-2, atol=5e-2), (
@@ -91,7 +91,7 @@ def test_paged_attention_codegen_vs_golden():
 
 def test_dynamic_paged_attention_codegen_vs_golden():
     """Torch codegen of dynamic paged attention should match the golden reference."""
-    from examples.models.paged_attention_dynamic import (  # noqa: PLC0415
+    from examples.models.paged_attention.dynamic import (  # noqa: PLC0415
         build_dynamic_paged_attention_program,
         build_tensors,
         golden,

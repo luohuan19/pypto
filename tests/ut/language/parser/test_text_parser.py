@@ -314,16 +314,18 @@ class TestIntegration:
 
         # Using decorator
         @pl.function
-        def func_decorator(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func_decorator(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(destination, result, [0])
 
         # Using parse
         code = """
 @pl.function
-def func_parse(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+def func_parse(x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
     result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-    return result
+    return pl.assemble(destination, result, [0])
 """
         func_parsed = pl.parse(code)
 
@@ -643,10 +645,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(n):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         # Verify the printed output contains the Scalar parameter in range
@@ -670,10 +671,9 @@ class TestScalarRangeRoundTrip:
                 n: pl.Scalar[pl.INT64],
                 s: pl.Scalar[pl.INT64],
                 x: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 for i in pl.range(0, n, s):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "pl.range(" in printed
@@ -690,10 +690,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(n * 2):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "n * 2" in printed
@@ -708,12 +707,11 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(n, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         printed = Before.as_python()
         assert "pl.range(" in printed
@@ -729,10 +727,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.parallel(n):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "pl.parallel(" in printed
@@ -846,6 +843,71 @@ class Prog:
         assert error_line[_span_char_index(begin_column) :].startswith("pl.this_op_does_not_exist")
 
         _assert_caret_on_line(err, expected_substring="this_op_does_not_exist")
+
+
+@pytest.mark.parametrize("extent", ["8", "N"])
+@pytest.mark.parametrize("axis", [0, -2])
+@pytest.mark.parametrize("arguments", ["x, {axis}", "x, axis={axis}", "tensor=x, axis={axis}"])
+def test_tensor_dim_parameter_shape_roundtrips(extent, axis, arguments):
+    """Dependent annotations are parsed as IR, never evaluated as Python."""
+    dim_arguments = arguments.replace("{axis}", f"pl.const({axis}, pl.INDEX)")
+    source = f"""
+N = pl.dynamic("N")
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[{extent}, 32], pl.FP32],
+             view: pl.Tensor[[pl.tensor.dim({dim_arguments}) * 2, 16], pl.FP32]):
+        return view
+"""
+    before = pl.parse(source)
+    printed = ir.python_print(before)
+    assert "pl.tensor.dim(" in printed
+    after = pl.parse(printed)
+    ir.assert_structural_equal(before, after)
+
+
+@pytest.mark.parametrize(
+    "setup, extent",
+    [
+        ("", "8"),
+        ("", "rows"),
+        ("n = pl.tensor.dim(x, 0)", "n * 3"),
+        ("n = pl.tensor.dim(x, 0)\n    n = rows", "n * 2"),
+    ],
+)
+def test_tensor_dim_annotation_keeps_unproven_inferred_shape(setup, extent):
+    """An annotation cannot replace a different or unproven runtime extent."""
+    source = f"""
+@pl.function(type=pl.FunctionType.InCore)
+def main(x: pl.Tensor[[8, 16], pl.FP32], rows: pl.Scalar[pl.INDEX]):
+    {setup}
+    view: pl.Tensor[[pl.tensor.dim(x, 0) * 2, 16], pl.FP32] = pl.reshape(x, [{extent}, 16])
+    return view
+"""
+    func = pl.parse(source)
+    assert isinstance(func, ir.Function)
+    assert isinstance(func.body, ir.SeqStmts)
+    assign = next(s for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "view")
+    ir.assert_structural_equal(assign.var.type, assign.value.type)
+
+
+@pytest.mark.parametrize("extent", ["8", "N"])
+def test_tensor_dim_annotation_recovers_flattened_read(extent):
+    """A direct dimension temporary proves the declarative shape unchanged."""
+    source = f"""
+N = pl.dynamic("N")
+@pl.function(type=pl.FunctionType.InCore)
+def main(x: pl.Tensor[[{extent}, 16], pl.FP32]):
+    n = pl.tensor.dim(x, 0)
+    view: pl.Tensor[[pl.tensor.dim(x, 0) * 2, 16], pl.FP32] = pl.reshape(x, [n * 2, 16])
+    return view
+"""
+    before = pl.parse(source)
+    printed = ir.python_print(before)
+    assert "view: pl.Tensor[[pl.tensor.dim(" in printed
+    ir.assert_structural_equal(before, pl.parse('N = pl.dynamic("N")\n' + printed))
 
 
 if __name__ == "__main__":

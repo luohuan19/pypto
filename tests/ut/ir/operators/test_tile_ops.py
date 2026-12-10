@@ -92,7 +92,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -113,7 +113,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -134,7 +134,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -155,7 +155,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -280,7 +280,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.mul(tile_a, 2.0)
@@ -303,7 +303,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.BF16],
-                output: pl.Tensor[[128, 128], pl.BF16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.BF16]],
             ) -> pl.Tensor[[128, 128], pl.BF16]:
                 tile_a: pl.Tile[[32, 32], pl.BF16] = pl.load(a, [0, 0], [32, 32])
                 # Scalar 0.0 is typed FP32 by default; result must still be BF16.
@@ -327,7 +327,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -351,7 +351,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.UINT8] = pl.cmps(tile_a, 0.0, cmp_type=0)
@@ -569,7 +569,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.log(tile_a)
@@ -633,7 +633,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.abs(tile_a)
@@ -652,7 +652,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.relu(tile_a)
@@ -671,7 +671,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.exp(tile_a)
@@ -690,7 +690,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.sqrt(tile_a)
@@ -699,6 +699,33 @@ class TestTileUnaryOps:
 
         ir_str = str(Program)
         assert "tile.sqrt" in ir_str
+
+    @pytest.mark.parametrize("high_precision", [False, True])
+    @pytest.mark.parametrize("with_tmp", [False, True])
+    def test_tile_rsqrt_explicit_precision_contract(self, high_precision, with_tmp):
+        """Scratch must never silently select precision, including raw IR calls."""
+        span = ir.Span.unknown()
+        src = ir.Var("src", ir.TileType([16, 32], DataType.FP32), span)
+        tmp = ir.Var("tmp", ir.TileType([16, 32], DataType.FP32), span)
+        args = [src, tmp] if with_tmp else [src]
+        if high_precision != with_tmp:
+            message = "requires a tmp" if high_precision else "tmp requires high_precision=True"
+            with pytest.raises(ValueError, match=message):
+                ir.create_op_call("tile.rsqrt", args, {"high_precision": high_precision}, span)
+            return
+        call = tile.rsqrt(src, tmp=tmp, high_precision=True) if with_tmp else tile.rsqrt(src)
+        assert dict(call.kwargs).get("high_precision", False) == high_precision
+        assert len(call.args) == len(args)
+        default = tile.rsqrt(src) if not high_precision else call
+        ir.assert_structural_equal(call, default)
+
+    def test_tile_rsqrt_tmp_requires_explicit_high_precision(self):
+        """The IR Python wrapper must reject legacy scratch-only calls."""
+        span = ir.Span.unknown()
+        src = ir.Var("src", ir.TileType([16, 32], DataType.FP32), span)
+        tmp = ir.Var("tmp", ir.TileType([16, 32], DataType.FP32), span)
+        with pytest.raises(ValueError, match="tmp requires high_precision=True"):
+            tile.rsqrt(src, tmp=tmp)
 
     def test_tile_rsqrt_rejects_tmp_shape_mismatch(self):
         """tile.rsqrt rejects a tmp tile whose per-dim shape differs from the input."""
@@ -709,10 +736,10 @@ class TestTileUnaryOps:
         tmp_var = ir.Var("tmp", tmp_type, span)
 
         with pytest.raises(ValueError, match="shape mismatch"):
-            tile.rsqrt(input_var, tmp_var)
+            tile.rsqrt(input_var, tmp_var, high_precision=True)
 
     def test_tile_rsqrt_high_precision(self):
-        """tile.rsqrt accepts an optional tmp tile for the high-precision path."""
+        """tile.rsqrt carries an explicit high_precision attribute and scratch."""
 
         @pl.program
         class Program:
@@ -720,13 +747,13 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.FP32] = pl.tile.create(
                     [32, 32], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                 )
-                tile_c: pl.Tile[[32, 32], pl.FP32] = pl.tile.rsqrt(tile_a, tmp=tmp)
+                tile_c: pl.Tile[[32, 32], pl.FP32] = pl.tile.rsqrt(tile_a, tmp=tmp, high_precision=True)
                 result: pl.Tensor[[128, 128], pl.FP32] = pl.store(tile_c, [0, 0], output)
                 return result
 
@@ -742,7 +769,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.neg(tile_a)
@@ -967,7 +994,7 @@ class TestTileReductionOps:
         class RowMaxKernel:
             @pl.function(type=pl.FunctionType.InCore)
             def row_max_kernel(
-                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Tensor[[128, 1], pl.FP32]
+                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Out[pl.Tensor[[128, 1], pl.FP32]]
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -989,7 +1016,7 @@ class TestTileReductionOps:
         class RowSumKernel:
             @pl.function(type=pl.FunctionType.InCore)
             def row_sum_kernel(
-                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Tensor[[128, 1], pl.FP32]
+                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Out[pl.Tensor[[128, 1], pl.FP32]]
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1227,7 +1254,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.FP32]],
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1249,7 +1276,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1271,7 +1298,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_max: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_max(tile_in)
@@ -1290,7 +1317,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_min: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_min(tile_in)
@@ -1309,7 +1336,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.FP32]],
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1331,7 +1358,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_prod: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_prod(tile_in)
@@ -1350,7 +1377,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.INT32]],
             ) -> pl.Tensor[[128, 1], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1372,7 +1399,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.INT32]],
             ) -> pl.Tensor[[128, 1], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1394,7 +1421,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
             ) -> pl.Tensor[[1, 128], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1416,7 +1443,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
             ) -> pl.Tensor[[1, 128], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1638,7 +1665,7 @@ class TestTileBroadcastOps:
                 self,
                 target: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_target: pl.Tile[[32, 32], pl.FP32] = pl.load(target, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -1659,7 +1686,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1680,7 +1707,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1701,7 +1728,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1722,7 +1749,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1800,7 +1827,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2017,7 +2044,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2038,7 +2065,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2059,7 +2086,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2080,7 +2107,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2101,7 +2128,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2122,7 +2149,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2143,7 +2170,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2164,7 +2191,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2185,7 +2212,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2206,7 +2233,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2226,7 +2253,7 @@ class TestTileBroadcastOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.expands(tile_a, 1.0)
@@ -2288,6 +2315,21 @@ class TestTileBroadcastOps:
         assert len(valid_shape) == 2
         assert isinstance(valid_shape[0], ir.ConstInt) and valid_shape[0].value == 8
         assert isinstance(valid_shape[1], ir.ConstInt) and valid_shape[1].value == 4
+
+    @pytest.mark.parametrize("valid_rows", [4, 5, 6])
+    def test_tile_row_expand_mul_with_padded_column(self, valid_rows):
+        span = ir.Span.unknown()
+        main = ir.Var("main", ir.TileType([5, 64], DataType.FP32), span)
+        view = ir.TileView(valid_shape=[valid_rows, 1], blayout=ir.TileLayout.col_major)
+        col = ir.Var("col", ir.TileType([8, 1], DataType.FP32, tile_view=view), span)
+        if valid_rows != 5:
+            with pytest.raises(ValueError, match="matching row dimensions"):
+                tile.row_expand_mul(main, col)
+            return
+        result = tile.row_expand_mul(main, col).type
+        assert isinstance(result, ir.TileType)
+        assert _shape_ints(result.shape) == [5, 64]
+        assert _shape_ints(result.get_effective_tile_view().valid_shape) == [5, 64]
 
     def test_tile_row_expand_mul_preserves_input_valid_shape(self):
         """tile.row_expand_mul must propagate the main tile's valid_shape (issue #1450)."""
@@ -2761,6 +2803,48 @@ class TestTileMatMulOps:
         assert _const_values(result.shape) == [16, 32]
         assert _valid_of(result) == [16, 32]
 
+    @pytest.mark.parametrize("phase", [ir.AccPhase.Unspecified, ir.AccPhase.Partial, ir.AccPhase.Final])
+    @pytest.mark.parametrize(
+        ("acc_valid", "lhs_valid", "rhs_valid", "matches_product"),
+        [
+            ((16, 32), (8, 16), (16, 32), False),
+            ((16, 32), (16, 16), (16, 24), False),
+            ((8, 24), (8, 16), (16, 24), True),
+        ],
+        ids=["wider_rows", "wider_columns", "equal_valid_padded_physical"],
+    )
+    def test_final_matmul_acc_requires_matching_product_valid_shape(
+        self, phase, acc_valid, lhs_valid, rhs_valid, matches_product
+    ):
+        """Final stores cannot wait for untouched accumulator blocks to be set."""
+        span = ir.Span.unknown()
+        acc = ir.Var(
+            "acc",
+            ir.TileType([16, 32], DataType.FP32, tile_view=ir.TileView(valid_shape=acc_valid)),
+            span,
+        )
+        lhs = ir.Var(
+            "lhs",
+            ir.TileType([16, 16], DataType.FP16, tile_view=ir.TileView(valid_shape=lhs_valid)),
+            span,
+        )
+        rhs = ir.Var(
+            "rhs",
+            ir.TileType([16, 32], DataType.FP16, tile_view=ir.TileView(valid_shape=rhs_valid)),
+            span,
+        )
+        if phase == ir.AccPhase.Final and not matches_product:
+            with pytest.raises(
+                ValueError,
+                match="AccPhase.Final requires the product valid shape to match the accumulator valid shape",
+            ):
+                tile.matmul_acc(acc, lhs, rhs, acc_phase=phase)
+        else:
+            result_type = tile.matmul_acc(acc, lhs, rhs, acc_phase=phase).type
+            assert isinstance(result_type, ir.TileType)
+            assert _valid_of(result_type) == list(acc_valid)
+            assert _const_values(result_type.shape) == [16, 32]
+
     @pytest.mark.parametrize(
         ("acc_valid", "lhs_valid", "rhs_valid", "message"),
         [
@@ -2844,7 +2928,7 @@ class TestTileMatMulOps:
                 self,
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -2869,7 +2953,7 @@ class TestTileMatMulOps:
                 acc_in: pl.Tensor[[128, 128], pl.FP32],
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_acc: pl.Tile[[32, 32], pl.FP32] = pl.load(acc_in, [0, 0], [32, 32])
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
@@ -2880,6 +2964,67 @@ class TestTileMatMulOps:
 
         ir_str = str(Program)
         assert "tile.matmul_acc" in ir_str
+
+    @pytest.mark.parametrize("phase", [ir.AccPhase.Unspecified, ir.AccPhase.Partial, ir.AccPhase.Final])
+    @pytest.mark.parametrize("accumulate", [False, True], ids=["base", "acc"])
+    def test_matmul_phase_preserves_span_and_legacy_init_cond(self, phase, accumulate):
+        """The new keyword must not displace IR spans or DSL init_cond operands."""
+        span = ir.Span("matmul_phase_compat.py", 7, 3, 7, 21)
+        lhs = ir.Var("lhs", ir.TileType([16, 16], DataType.FP32), span)
+        rhs = ir.Var("rhs", ir.TileType([16, 16], DataType.FP32), span)
+        acc = ir.Var("acc", ir.TileType([16, 16], DataType.FP32), span)
+        predicate = ir.ConstBool(True, span)
+        if accumulate:
+            call = tile.matmul_acc(acc, lhs, rhs, span, init_cond=predicate, acc_phase=phase)
+            dsl_call = pl.tile.matmul_acc(
+                pl.Tile(expr=acc), pl.Tile(expr=lhs), pl.Tile(expr=rhs), True, acc_phase=phase
+            ).unwrap()
+            assert isinstance(dsl_call, ir.Call)
+            assert len(call.args) == 4
+            assert isinstance(call.args[3], ir.ConstBool) and call.args[3].value
+            assert len(dsl_call.args) == 4
+            assert isinstance(dsl_call.args[3], ir.ConstBool) and dsl_call.args[3].value
+            assert dsl_call.args[3].dtype == DataType.BOOL
+            default_call = tile.matmul_acc(acc, lhs, rhs)
+        else:
+            call = tile.matmul(lhs, rhs, span, acc_phase=phase)
+            dsl_call = pl.tile.matmul(pl.Tile(expr=lhs), pl.Tile(expr=rhs), acc_phase=phase).unwrap()
+            assert isinstance(dsl_call, ir.Call)
+            default_call = tile.matmul(lhs, rhs)
+        expected = {} if phase == ir.AccPhase.Unspecified else {"acc_phase": int(phase)}
+        assert dict(call.kwargs) == dict(dsl_call.kwargs) == expected
+        assert dict(default_call.kwargs) == {}
+        assert call.span.filename == "matmul_phase_compat.py"
+
+    @pytest.mark.parametrize("accumulate", [False, True], ids=["base", "acc"])
+    @pytest.mark.parametrize("phase", [1, 99, "final"])
+    def test_matmul_rejects_invalid_acc_phase(self, accumulate, phase):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 16], DataType.FP32), span)
+        rhs = ir.Var("rhs", ir.TileType([16, 16], DataType.FP32), span)
+        acc = ir.Var("acc", ir.TileType([16, 16], DataType.FP32), span)
+        with pytest.raises(ValueError, match="acc_phase|invalid literal for int"):
+            if accumulate:
+                tile.matmul_acc(acc, lhs, rhs, acc_phase=cast(Any, phase))
+            else:
+                tile.matmul(lhs, rhs, acc_phase=cast(Any, phase))
+
+    def test_matmul_acc_phase_is_keyword_only(self):
+        for wrapper in (pl.tile.matmul, pl.tile.matmul_acc, tile.matmul, tile.matmul_acc):
+            assert inspect.signature(wrapper).parameters["acc_phase"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    @pytest.mark.parametrize("accumulate", [False, True], ids=["base", "acc"])
+    @pytest.mark.parametrize("phase", ["final", 3.0], ids=["string", "double"])
+    def test_raw_matmul_phase_requires_an_integer_even_with_open_kwargs(self, accumulate, phase):
+        """Native construction bypasses Python coercion; phase still has a fixed type."""
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 16], DataType.FP32), span)
+        rhs = ir.Var("rhs", ir.TileType([16, 16], DataType.FP32), span)
+        acc = ir.Var("acc", ir.TileType([16, 16], DataType.FP32), span)
+        op_name = "tile.matmul_acc" if accumulate else "tile.matmul"
+        args = [acc, lhs, rhs] if accumulate else [lhs, rhs]
+        with pytest.raises(TypeError, match="Invalid type for kwarg key: acc_phase, expected int"):
+            ir.create_op_call(op_name, args, {"acc_phase": phase}, span)
 
     def test_tile_matmul_bias(self):
         """Test tile.matmul_bias operator - matrix multiplication with bias add."""
@@ -2892,7 +3037,7 @@ class TestTileMatMulOps:
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
                 bias: pl.Tensor[[1, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -2904,6 +3049,105 @@ class TestTileMatMulOps:
         ir_str = str(Program)
         assert "tile.matmul_bias" in ir_str
 
+    # --- A5 mixed FP8 operand pairs (pto.tmatmul / .acc / .bias) -------------
+    # PTOAS v0.72 `verifyMatmulTypeTriple` accepts any (E4M3FN | E5M2) pair with
+    # an f32 destination on A5, so the frontend must stop requiring lhs == rhs.
+    # Physical K is a multiple of 32 throughout: that is the 1-byte boxed K
+    # granularity the Left/Right fractals impose.
+    _MIXED_FP8_PAIRS = [
+        (DataType.FP8E4M3FN, DataType.FP8E5M2),
+        (DataType.FP8E5M2, DataType.FP8E4M3FN),
+        (DataType.FP8E5M2, DataType.FP8E5M2),
+        (DataType.FP8E4M3FN, DataType.FP8E4M3FN),
+        (DataType.HF8, DataType.HF8),
+    ]
+
+    @pytest.mark.parametrize("lhs_dtype,rhs_dtype", _MIXED_FP8_PAIRS)
+    def test_tile_matmul_accepts_fp8_pairs(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], rhs_dtype), span)
+
+        call = tile.matmul(lhs, rhs)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.FP32
+        assert call.type.memory_space == ir.MemorySpace.Acc
+
+    @pytest.mark.parametrize("lhs_dtype,rhs_dtype", _MIXED_FP8_PAIRS)
+    def test_tile_matmul_acc_accepts_fp8_pairs(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32), span)
+        lhs = ir.Var("lhs", ir.TileType([16, 64], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], rhs_dtype), span)
+
+        call = tile.matmul_acc(acc, lhs, rhs)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.FP32
+
+    @pytest.mark.parametrize("lhs_dtype,rhs_dtype", _MIXED_FP8_PAIRS)
+    def test_tile_matmul_bias_accepts_fp8_pairs(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], rhs_dtype), span)
+        bias = ir.Var("bias", ir.TileType([1, 32], DataType.FP32), span)
+
+        call = tile.matmul_bias(lhs, rhs, bias)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.FP32
+
+    @pytest.mark.parametrize("acc_dtype", [DataType.FP16, DataType.INT32, DataType.FP8E4M3FN])
+    def test_tile_matmul_acc_mixed_fp8_requires_fp32_accumulator(self, acc_dtype):
+        """PTOAS leaves acc_in unchecked against dst, so the frontend must hold the line."""
+        span = ir.Span.unknown()
+        acc = ir.Var("acc", ir.TileType([16, 32], acc_dtype), span)
+        lhs = ir.Var("lhs", ir.TileType([16, 64], DataType.FP8E4M3FN), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], DataType.FP8E5M2), span)
+
+        with pytest.raises(ValueError, match="requires accumulator dtype fp32"):
+            tile.matmul_acc(acc, lhs, rhs)
+
+    def test_tile_matmul_bias_mixed_fp8_requires_fp32_bias(self):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], DataType.FP8E5M2), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], DataType.FP8E4M3FN), span)
+        bias = ir.Var("bias", ir.TileType([1, 32], DataType.FP8E4M3FN), span)
+
+        with pytest.raises(ValueError, match="requires bias dtype fp32"):
+            tile.matmul_bias(lhs, rhs, bias)
+
+    @pytest.mark.parametrize(
+        "lhs_dtype,rhs_dtype",
+        [
+            # Mixing widths is not a pair the Cube has: only the FP8 formats pair
+            # with each other.
+            (DataType.FP8E4M3FN, DataType.FP16),
+            (DataType.FP16, DataType.FP8E5M2),
+            (DataType.FP8E4M3FN, DataType.HF8),
+            (DataType.FP8E5M2, DataType.INT8),
+            (DataType.FP8E4M3FN, DataType.FP4E2M1X2),
+            (DataType.FP16, DataType.FP32),
+        ],
+    )
+    def test_tile_matmul_rejects_unpaired_operand_dtypes(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], rhs_dtype), span)
+
+        with pytest.raises(ValueError, match="identical lhs and rhs data types"):
+            tile.matmul(lhs, rhs)
+
+    def test_tile_matmul_mixed_fp8_rejects_tf32_mode(self):
+        """HF32 rounding is an FP32-operand feature; PTOAS rejects it for FP8."""
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], DataType.FP8E4M3FN), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 32], DataType.FP8E5M2), span)
+
+        with pytest.raises(ValueError, match="tf32_mode requires FP32 lhs and rhs"):
+            tile.matmul(lhs, rhs, tf32_mode="round_even")
+
     def test_tile_gemv(self):
         """Test tile.gemv operator - general matrix-vector multiplication."""
 
@@ -2914,7 +3158,7 @@ class TestTileMatMulOps:
                 self,
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -2941,7 +3185,7 @@ class TestTileMatMulOps:
         assert int(ir.AccPhase.Final) == 3
         assert int(ir.STPhase.Unspecified) == 0
         assert int(ir.STPhase.Final) == 3
-        assert not hasattr(ir.STPhase, "Partial")
+        assert int(ir.STPhase.Partial) == 2
         assert dict(default_call.kwargs) == {"acc_phase": int(ir.AccPhase.Unspecified)}
         assert dict(partial_call.kwargs) == {"acc_phase": int(ir.AccPhase.Partial)}
 
@@ -2969,7 +3213,7 @@ class TestTileMatMulOps:
                 acc_in: pl.Tensor[[16, 128], pl.FP32],
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_acc: pl.Tile[[16, 32], pl.FP32] = pl.load(acc_in, [0, 0], [16, 32], valid_shape=[1, 32])
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
@@ -2992,7 +3236,7 @@ class TestTileMatMulOps:
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
                 bias: pl.Tensor[[1, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -3095,7 +3339,94 @@ class TestTileMatMulOps:
         lhs = ir.Var("lhs", ir.TileType([1, 128], DataType.INT16), span)
         rhs = ir.Var("rhs", ir.TileType([128, 128], DataType.INT16), span)
 
+        # A same-dtype pair outside the list clears the "identical lhs and rhs"
+        # arm and is stopped by GEMV's own closed allow-list.
         with pytest.raises(ValueError, match="supports only INT8"):
+            tile.gemv(lhs, rhs)
+
+    # --- A5 FP8 / HF8 operand pairs (pto.tgemv / .acc / .bias) ---------------
+    # GEMV is the M==1 Cube matmul and shares its operand-pair table: all three
+    # `pto.tgemv*` ops verify element types through PTOAS v0.72's
+    # `verifyMatmulTypeTriple`, and their a5 TileLib templates carry the matmul
+    # `MATMUL_*_DTYPES` signature lists. So the four FP8 pairs and HF8 x HF8 are
+    # legal here too, always accumulating in FP32.
+    #
+    # Physical K is a multiple of 32 throughout: that is the 1-byte boxed K
+    # granularity the Left/Right fractals impose.
+    _GEMV_FP8_PAIRS = [
+        (DataType.FP8E4M3FN, DataType.FP8E4M3FN),
+        (DataType.FP8E4M3FN, DataType.FP8E5M2),
+        (DataType.FP8E5M2, DataType.FP8E4M3FN),
+        (DataType.FP8E5M2, DataType.FP8E5M2),
+        (DataType.HF8, DataType.HF8),
+    ]
+
+    @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype"), _GEMV_FP8_PAIRS)
+    def test_tile_gemv_family_accepts_fp8_pairs(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([1, 128], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([128, 64], rhs_dtype), span)
+        # The accumulator carries the GEMV result type: a 16-row physical Acc box
+        # whose logical rectangle is the single [1, N] output row.
+        acc = ir.Var(
+            "acc",
+            ir.TileType([16, 64], DataType.FP32, tile_view=ir.TileView(valid_shape=[1, 64])),
+            span,
+        )
+        bias = ir.Var("bias", ir.TileType([1, 64], DataType.FP32), span)
+
+        for call in (tile.gemv(lhs, rhs), tile.gemv_acc(acc, lhs, rhs), tile.gemv_bias(lhs, rhs, bias)):
+            result_type = call.type
+            assert isinstance(result_type, ir.TileType)
+            assert result_type.dtype == DataType.FP32
+            # The [1, N] logical row still lives in a 16-row physical Acc box.
+            assert [d.value for d in result_type.shape if isinstance(d, ir.ConstInt)] == [16, 64]
+            assert _valid_of(result_type) == [1, 64]
+
+    @pytest.mark.parametrize("acc_dtype", [DataType.FP16, DataType.INT32, DataType.FP8E4M3FN])
+    def test_tile_gemv_acc_fp8_requires_fp32_accumulator(self, acc_dtype):
+        """PTOAS leaves acc_in unchecked against dst, so the frontend must hold the line."""
+        span = ir.Span.unknown()
+        acc = ir.Var("acc", ir.TileType([16, 64], acc_dtype), span)
+        lhs = ir.Var("lhs", ir.TileType([1, 128], DataType.FP8E4M3FN), span)
+        rhs = ir.Var("rhs", ir.TileType([128, 64], DataType.FP8E5M2), span)
+
+        with pytest.raises(ValueError, match="requires accumulator dtype fp32"):
+            tile.gemv_acc(acc, lhs, rhs)
+
+    def test_tile_gemv_bias_fp8_requires_fp32_bias(self):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([1, 128], DataType.FP8E5M2), span)
+        rhs = ir.Var("rhs", ir.TileType([128, 64], DataType.FP8E4M3FN), span)
+        bias = ir.Var("bias", ir.TileType([1, 64], DataType.FP8E4M3FN), span)
+
+        with pytest.raises(ValueError, match="requires bias dtype fp32"):
+            tile.gemv_bias(lhs, rhs, bias)
+
+    @pytest.mark.parametrize(
+        ("lhs_dtype", "rhs_dtype"),
+        [
+            # HF8 pairs only with itself -- `verifyMatmulTypeTriple` requires
+            # `lhsElemTy == rhsElemTy` for the HiFloat8 arm, while the FP8 arm
+            # tests both operands independently. So an HF8 x FP8 mix is not a
+            # pair the Cube has, in either order.
+            (DataType.HF8, DataType.FP8E4M3FN),
+            (DataType.FP8E5M2, DataType.HF8),
+            # Mixing widths is never a pair either.
+            (DataType.FP8E4M3FN, DataType.FP16),
+            (DataType.FP16, DataType.FP8E5M2),
+            (DataType.FP8E5M2, DataType.INT8),
+            (DataType.FP8E4M3FN, DataType.FP4E2M1X2),
+        ],
+    )
+    def test_tile_gemv_rejects_unpaired_operand_dtypes(self, lhs_dtype, rhs_dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([1, 128], lhs_dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([128, 64], rhs_dtype), span)
+
+        # Reported by matmul's shared operand-pair check, which GEMV's type
+        # deduction runs first; either message is a rejection of the same pair.
+        with pytest.raises(ValueError, match="identical lhs and rhs data types"):
             tile.gemv(lhs, rhs)
 
     def test_tile_gemv_rejects_mixed_input_dtypes(self):
@@ -3211,7 +3542,7 @@ class TestTileTransformOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 64], pl.FP32],
-                output: pl.Tensor[[64, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_c: pl.Tile[[16, 32], pl.FP32] = pl.transpose(tile_a, axis1=0, axis2=1)
@@ -3769,7 +4100,7 @@ class TestTileSliceReshapeOps:
             def main(
                 self,
                 a: pl.Tensor[[48, 64], pl.FP32],
-                output: pl.Tensor[[64, 64], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 src: pl.Tile[[48, 64], pl.FP32] = pl.load(a, [0, 0], [48, 64])
                 dst: pl.Tile[[64, 64], pl.FP32] = pl.tile.fillpad_expand(
@@ -3800,6 +4131,14 @@ class TestTileSliceReshapeOps:
         assert isinstance(result_type, ir.TileType)
         assert result_type.dtype == DataType.FP16
         assert len(result_type.shape) == 2
+
+    def test_tile_transpose_swaps_valid_shape(self):
+        source = _partial_tile([64, 32], [48, 16])
+        call = tile.transpose(source, 0, 1)
+        result_type = call.type
+        assert isinstance(result_type, ir.TileType)
+        assert _shape_ints(result_type.shape) == [32, 64]
+        assert _valid_of(result_type) == [16, 48]
 
     def test_tile_transpose_negative_axis(self):
         """Test tile.transpose with negative axis indices."""
@@ -4013,10 +4352,178 @@ class TestTileReinterpretViewIR:
         assert isinstance(call.type, ir.TileType)
         assert self._shape_values(call.type) == [32]
 
+    def test_fp8_byte_alias_after_fp4_decode(self):
+        # FP4 decode introduces explicit dense strides that the subsequent FP8
+        # cast retains. They must not prevent a zero-copy byte alias (#3073).
+        packed = tile.reinterpret_view(self._var([128, 64], DataType.UINT8), DataType.FP4E2M1X2)
+        decoded = tile.cast(packed, DataType.BF16)
+        fp8 = tile.cast(decoded, DataType.FP8E4M3FN, mode="rint")
+        assert isinstance(fp8.type, ir.TileType)
+        assert _shape_ints(fp8.type.get_effective_tile_view().stride) == [128, 1]
+
+        call = tile.reinterpret_view(fp8, DataType.INT8)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.INT8
+        assert self._shape_values(call.type) == [128, 128]
+        assert _valid_of(call.type) == [128, 128]
+        assert not call.type.get_effective_tile_view().stride
+
+    @pytest.mark.parametrize(
+        ("layout", "stride", "expected_shape"),
+        [
+            (ir.TileLayout.row_major, [16, 1], [8, 32]),
+            (ir.TileLayout.col_major, [1, 8], [16, 16]),
+        ],
+    )
+    def test_canonical_explicit_stride_uses_layout_contiguous_axis(self, layout, stride, expected_shape):
+        view = ir.TileView(stride=stride, start_offset=0, blayout=layout)
+
+        call = tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16)
+
+        assert isinstance(call.type, ir.TileType)
+        assert self._shape_values(call.type) == expected_shape
+        result_view = call.type.get_effective_tile_view()
+        assert result_view.blayout == layout
+        assert not result_view.stride
+        assert result_view.start_offset is None
+
+    @pytest.mark.parametrize("stride", [[32, 1], [16, 2], [1, 8], [16], [12, 1]])
+    def test_rejects_noncanonical_explicit_stride(self, stride):
+        # Packedness follows the physical [8, 16] allocation, including when
+        # only [4, 12] is valid; a valid-region pitch of 12 is not sufficient.
+        view = ir.TileView(stride=stride, valid_shape=[4, 12])
+
+        with pytest.raises(ValueError, match="canonical strides"):
+            tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16)
+
+    def test_rejects_unproven_symbolic_stride(self):
+        pitch = ir.Var("pitch", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        view = ir.TileView(stride=[pitch, 1])
+
+        with pytest.raises(ValueError, match="canonical strides"):
+            tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16)
+
+    @pytest.mark.parametrize("dynamic", [False, True])
+    def test_canonical_explicit_stride_still_rejects_start_offset(self, dynamic):
+        offset = ir.Var("offset", ir.ScalarType(DataType.INDEX), ir.Span.unknown()) if dynamic else 1
+        view = ir.TileView(stride=[16, 1], start_offset=offset)
+
+        with pytest.raises(ValueError, match="start_offset"):
+            tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16)
+
+    def test_boxed_mx_scale_byte_alias_rejects_explicit_stride(self):
+        # ND strides do not describe the physical MX-scale box, even when
+        # both layout fields agree and the dtype alias itself is supported.
+        view = ir.TileView(
+            stride=[64, 1],
+            blayout=ir.TileLayout.row_major,
+            slayout=ir.TileLayout.row_major,
+            fractal=32,
+        )
+
+        with pytest.raises(ValueError, match="canonical strides"):
+            tile.reinterpret_view(self._var([16, 64], DataType.UINT8, view), DataType.FP8E8M0)
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.INT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.FP4E2M1X2, DataType.INT8),
+        ],
+    )
+    @pytest.mark.parametrize("shape", [None, [32, 256]])
+    def test_fp4_byte_alias_preserves_carrier_geometry(self, source_dtype, target_dtype, shape):
+        view = ir.TileView(valid_shape=[16, 128], pad=ir.PadValue.zero)
+        source = self._var([32, 256], source_dtype, view)
+        call = tile.reinterpret_view(source, target_dtype, shape=shape)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == target_dtype
+        assert self._shape_values(call.type) == [32, 256]
+        assert isinstance(source.type, ir.TileType)
+        assert source.type.dtype.get_byte() == call.type.dtype.get_byte() == 1
+        result_view = call.type.get_effective_tile_view()
+        assert [_const_int(dim) for dim in result_view.valid_shape] == [16, 128]
+        assert result_view.pad == ir.PadValue.zero
+
+    @pytest.mark.parametrize("shape", [[16, 512], [32, 512], [8192]])
+    def test_fp4_byte_alias_rejects_explicit_reshape(self, shape):
+        with pytest.raises(ValueError, match="FP4E2M1X2 aliases require the same shape"):
+            tile.reinterpret_view(self._var([32, 256], DataType.UINT8), DataType.FP4E2M1X2, shape=shape)
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.INT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.FP4E2M1X2, DataType.INT8),
+        ],
+    )
+    @pytest.mark.parametrize("shape", [[256], [1, 32, 256]])
+    def test_fp4_byte_alias_rejects_non_2d_source(self, source_dtype, target_dtype, shape):
+        with pytest.raises(ValueError, match="FP4 byte alias requires a 2D row_major tile"):
+            tile.reinterpret_view(self._var(shape, source_dtype), target_dtype)
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.INT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.FP4E2M1X2, DataType.INT8),
+        ],
+    )
+    def test_fp4_byte_alias_rejects_col_major(self, source_dtype, target_dtype):
+        view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.none_box)
+        with pytest.raises(ValueError, match="FP4 byte alias requires a 2D row_major tile"):
+            tile.reinterpret_view(self._var([32, 256], source_dtype, view), target_dtype)
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.INT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.FP4E2M1X2, DataType.INT8),
+        ],
+    )
+    def test_fp4_byte_alias_rejects_non_vec_memory(self, source_dtype, target_dtype):
+        source = ir.Var(
+            "src",
+            ir.TileType(
+                [32, 256],
+                source_dtype,
+                tile_view=ir.TileView(blayout=ir.TileLayout.row_major, slayout=ir.TileLayout.none_box),
+                memory_space=ir.MemorySpace.Mat,
+            ),
+            ir.Span.unknown(),
+        )
+        with pytest.raises(ValueError, match="FP4 byte alias requires Vec memory"):
+            tile.reinterpret_view(source, target_dtype)
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.FP16, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.FP16),
+            (DataType.FP8E4M3FN, DataType.FP4E2M1X2),
+        ],
+    )
+    def test_fp4_byte_alias_rejects_other_dtype_pairs(self, source_dtype, target_dtype):
+        with pytest.raises(ValueError, match="FP4E2M1X2 aliases are limited to UINT8/INT8"):
+            tile.reinterpret_view(self._var([32, 256], source_dtype), target_dtype)
+
     @pytest.mark.parametrize(
         ("source_dtype", "target_dtype"),
         [
             (DataType.INT8, DataType.FP8E4M3FN),
+            (DataType.FP8E4M3FN, DataType.INT8),
+            (DataType.INT8, DataType.FP8E5M2),
+            (DataType.FP8E5M2, DataType.INT8),
             (DataType.UINT8, DataType.FP8E8M0),
         ],
     )
@@ -4026,6 +4533,36 @@ class TestTileReinterpretViewIR:
         assert isinstance(call.type, ir.TileType)
         assert call.type.dtype == target_dtype
         assert self._shape_values(call.type) == [16, 64]
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.INT8),
+            (DataType.INT8, DataType.FP4E2M1X2),
+        ],
+    )
+    def test_fp4e2m1x2_byte_alias_preserves_shape(self, source_dtype, target_dtype):
+        call = tile.reinterpret_view(self._var([4, 64], source_dtype), target_dtype)
+
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == target_dtype
+        assert self._shape_values(call.type) == [4, 64]
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "target_dtype"),
+        [
+            (DataType.FP4E2M1X2, DataType.UINT8),
+            (DataType.UINT8, DataType.FP4E2M1X2),
+            (DataType.FP4E2M1X2, DataType.INT8),
+            (DataType.INT8, DataType.FP4E2M1X2),
+        ],
+    )
+    @pytest.mark.parametrize("shape", [[2, 128], [256]])
+    def test_fp4e2m1x2_byte_alias_rejects_shape_change(self, source_dtype, target_dtype, shape):
+        with pytest.raises(ValueError, match="FP4E2M1X2 aliases require the same shape"):
+            tile.reinterpret_view(self._var([4, 64], source_dtype), target_dtype, shape=shape)
 
     @pytest.mark.parametrize("layout", [ir.TileLayout.row_major, ir.TileLayout.col_major])
     def test_complete_mx_scale_byte_alias_preserves_layout(self, layout):
@@ -4038,7 +4575,7 @@ class TestTileReinterpretViewIR:
         assert call.type.get_effective_tile_view().blayout == layout
         assert call.type.get_effective_tile_view().slayout == layout
 
-    @pytest.mark.parametrize("target_dtype", [DataType.FP8E8M0, DataType.FP8E5M2, DataType.HF8])
+    @pytest.mark.parametrize("target_dtype", [DataType.FP8E8M0, DataType.HF8])
     def test_unsupported_byte_sized_float_target_is_rejected(self, target_dtype):
         with pytest.raises(ValueError, match="only supports FP8 reinterpretation"):
             tile.reinterpret_view(self._var([16, 64], DataType.INT8), target_dtype)
@@ -4065,13 +4602,20 @@ class TestTileReinterpretViewIR:
         with pytest.raises(ValueError, match=r"dimension 1 .*not divisible by 2"):
             tile.reinterpret_view(self._var([8, 15], DataType.INT16), DataType.FP32)
 
-    def test_partial_valid_shape_scales_with_auto_shape(self):
-        view = ir.TileView(valid_shape=[4, 12])
+    @pytest.mark.parametrize("stride", [[], [16, 1]])
+    def test_partial_valid_shape_scales_with_auto_shape(self, stride):
+        view = ir.TileView(valid_shape=[4, 12], stride=stride)
         call = tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16)
 
         assert isinstance(call.type, ir.TileType)
         result_view = call.type.get_effective_tile_view()
         assert [dim.value for dim in result_view.valid_shape if isinstance(dim, ir.ConstInt)] == [4, 24]
+
+    def test_canonical_explicit_stride_preserves_partial_reshape_restriction(self):
+        view = ir.TileView(valid_shape=[4, 12], stride=[16, 1])
+
+        with pytest.raises(ValueError, match="cannot preserve a partial valid_shape"):
+            tile.reinterpret_view(self._var([8, 16], DataType.FP32, view), DataType.INT16, shape=[4, 64])
 
     @pytest.mark.parametrize(
         ("source_pad", "expected_pad"),
@@ -4410,7 +4954,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -4433,7 +4977,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.FP32] = pl.tile.create(
@@ -4559,7 +5103,7 @@ class TestTileBitwiseArithmeticOps:
         ],
     )
     def test_tile_remainder_rejects_undersized_tmp(self, op, tmp_shape):
-        """TREM needs two scratch rows; both tmp forms must cover valid columns."""
+        """Scratch must meet PTOAS row and column minima before ISA capacity checks."""
         span = ir.Span.unknown()
         src_view = ir.TileView(valid_shape=[7, 13])
         src = ir.Var("src", ir.TileType([8, 16], DataType.FP32, tile_view=src_view), span)
@@ -4633,7 +5177,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -4653,7 +5197,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.fmods(tile_a, 3.0)
@@ -4673,7 +5217,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -4694,7 +5238,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.INT32] = pl.ands(tile_a, scalar)
@@ -4714,7 +5258,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -4735,7 +5279,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.INT32] = pl.ors(tile_a, scalar)
@@ -4755,7 +5299,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -4779,7 +5323,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.INT32] = pl.tile.create(
@@ -4994,7 +5538,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5015,7 +5559,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.UINT32] = pl.shls(tile_a, scalar)
@@ -5034,10 +5578,10 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
-                tile_c: pl.Tile[[16, 16], pl.FP32] = pl.maximums(tile_a, 0.0)
+                tile_c: pl.Tile[[16, 16], pl.FP32] = pl.maximum(tile_a, 0.0)
                 result: pl.Tensor[[128, 128], pl.FP32] = pl.store(tile_c, [0, 0], output)
                 return result
 
@@ -5053,10 +5597,10 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
-                tile_c: pl.Tile[[16, 16], pl.FP32] = pl.minimums(tile_a, 0.0)
+                tile_c: pl.Tile[[16, 16], pl.FP32] = pl.minimum(tile_a, 0.0)
                 result: pl.Tensor[[128, 128], pl.FP32] = pl.store(tile_c, [0, 0], output)
                 return result
 
@@ -5073,7 +5617,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5094,7 +5638,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.UINT32] = pl.shrs(tile_a, scalar)
@@ -5118,7 +5662,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT16],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT16]],
             ) -> pl.Tensor[[128, 128], pl.UINT16]:
                 tile_a: pl.Tile[[16, 16], pl.UINT16] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5143,7 +5687,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT16],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT16]],
             ) -> pl.Tensor[[128, 128], pl.UINT16]:
                 tile_a: pl.Tile[[16, 16], pl.UINT16] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5163,7 +5707,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_x: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
                 slope: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -5273,7 +5817,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.INT16],
-                output: pl.Tensor[[128, 128], pl.INT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT16]],
             ) -> pl.Tensor[[128, 128], pl.INT16]:
                 tile_a: pl.Tile[[16, 16], pl.INT16] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.INT16] = pl.not_(tile_a)
@@ -5294,7 +5838,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 c: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5317,7 +5861,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 c: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5339,7 +5883,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5360,7 +5904,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5472,7 +6016,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_out: pl.Tile[[32, 32], pl.FP32] = pl.lrelu(tile_a, 0.1)
@@ -5491,7 +6035,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 mask: pl.Tile[[32, 32], pl.UINT8] = pl.cmps(tile_a, 0.0, cmp_type=4)
@@ -5691,7 +6235,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 m: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5703,6 +6247,56 @@ class TestTileBitwiseArithmeticOps:
 
         ir_str = str(Program)
         assert "tile.sel" in ir_str
+
+    @pytest.mark.parametrize(
+        ("src_shape", "src_valid", "mask_valid", "error"),
+        [
+            ([8, 64], [8, 64], [7, 8], "mask carrier"),
+            ([8, 64], [8, 64], [8, 7], "packed bytes"),
+            ([2, 16, 64], [2, 8, 60], [1, 8, 8], "mask carrier"),
+            ([2, 16, 64], [2, 8, 60], [2, 7, 8], "mask carrier"),
+        ],
+        ids=["missing-row", "missing-packed-byte", "missing-nd-batch", "missing-nd-row"],
+    )
+    def test_tile_sel_rejects_insufficient_packed_mask_coverage(
+        self, src_shape, src_valid, mask_valid, error
+    ):
+        """An allocated mask tail cannot supply predicates outside its valid region."""
+        span = ir.Span.unknown()
+        mask = ir.Var(
+            "mask",
+            ir.TileType([*src_shape[:-1], 32], DataType.UINT8, tile_view=ir.TileView(valid_shape=mask_valid)),
+            span,
+        )
+        lhs = _partial_tile(src_shape, src_valid, name="lhs")
+        rhs = _partial_tile(src_shape, src_valid, name="rhs")
+        tmp = ir.Var("tmp", ir.TileType([1, 16], DataType.UINT32), span)
+
+        with pytest.raises(ValueError, match=error):
+            tile.sel(mask, lhs, rhs, tmp)
+
+    @pytest.mark.parametrize(("mask_dtype", "valid_carriers"), [(DataType.UINT8, 8), (DataType.UINT32, 2)])
+    def test_tile_sel_accepts_nd_packed_mask_coverage(self, mask_dtype, valid_carriers):
+        """Each ND row needs eight predicate bytes for 60 initialized data elements."""
+        span = ir.Span.unknown()
+        mask = ir.Var(
+            "mask",
+            ir.TileType(
+                [2, 16, 32],
+                mask_dtype,
+                tile_view=ir.TileView(valid_shape=[2, 8, valid_carriers]),
+            ),
+            span,
+        )
+        lhs = _partial_tile([2, 16, 64], [2, 8, 60], name="lhs")
+        rhs = _partial_tile([2, 16, 64], [2, 8, 60], name="rhs")
+        tmp = ir.Var("tmp", ir.TileType([1, 16], DataType.UINT32), span)
+
+        result = tile.sel(mask, lhs, rhs, tmp)
+
+        assert _tile_result_dtype(result) == DataType.FP32
+        assert _tile_result_shape(result) == [2, 16, 64]
+        assert _valid_of(result.type) == [2, 8, 60]
 
 
 class TestTileScalarOperandDtype:
@@ -6010,9 +6604,8 @@ class TestTileLoadOp:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 M: pl.Scalar[pl.INT64],
                 N: pl.Scalar[pl.INT64],
-            ) -> pl.Tile[[128, 128], pl.FP32]:
-                tile: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128], valid_shape=[M, N])
-                return tile
+            ):
+                _tile: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128], valid_shape=[M, N])
 
         # Just verifying it builds without error
         assert Prog is not None
@@ -6103,7 +6696,7 @@ class TestTileLoadStoreOffsetElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.load(t, [half, 0], [64, 64])
                 return pl.store(a, [0, 0], out)
@@ -6206,7 +6799,7 @@ class TestTileLoadStoreShapeElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a = pl.load(t, [0, 0], [64, 64], pairs)
                 return pl.store(a, [0, 0], out)
@@ -6219,7 +6812,7 @@ class TestTileLoadStoreShapeElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a = pl.load(t, [0, 0], [64, 64], valid_shape=pairs)
                 return pl.store(a, [0, 0], out)
@@ -6333,7 +6926,7 @@ class TestTileScalarOps:
             def main(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP16],
-                dst: pl.Tensor[[16, 16], pl.FP16],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t: pl.Tile[[16, 16], pl.FP16] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP16] = pl.read(t, [0, 0])
@@ -6353,7 +6946,7 @@ class TestTileScalarOps:
             def main(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP16],
-                dst: pl.Tensor[[16, 16], pl.FP16],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t: pl.Tile[[16, 16], pl.FP16] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP16] = pl.tile.read(t, [0, 0])
@@ -6452,18 +7045,20 @@ class TestTileAssembleOp:
         with pytest.raises(ValueError, match="same dtype"):
             tile.assemble(target_var, source_var, [0, 0], pre_relu=True)
 
-    def test_runtime_scale_is_rejected_with_a_reason(self):
-        """The fix-pipe reads its scale from a configuration register written at
-        assembly time, so a runtime scalar genuinely cannot be encoded. Saying so
-        here beats letting it reach codegen as an un-castable kwarg."""
+    @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT64, DataType.UINT64, DataType.FP16])
+    def test_runtime_assemble_control(self, dtype):
+        """Runtime multipliers and register words are SSA operands."""
         span = ir.Span.unknown()
         dim = ir.ConstInt(128, DataType.INT32, span)
         target_var = ir.Var("target", ir.TileType([dim, dim], DataType.FP16), span)
         source_var = ir.Var("source", ir.TileType([dim, dim], DataType.INT32), span)
-        runtime_scale = ir.Var("scale", ir.ScalarType(DataType.FP32), span)
-
-        with pytest.raises(TypeError, match="compile-time constant scale"):
-            tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        runtime_scale = ir.Var("scale", ir.ScalarType(dtype), span)
+        if dtype == DataType.FP16:
+            with pytest.raises(TypeError, match="FP32 multiplier"):
+                tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        else:
+            call = tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+            assert call.args[3] is runtime_scale and "pre_quant" not in dict(call.kwargs)
 
 
 class TestTileExtractOp:
@@ -6481,6 +7076,49 @@ class TestTileExtractOp:
         c = ir.ConstInt(cols, DataType.INT32, span)
         tile_type = ir.TileType([r, c], dtype, memory_space=memory_space)
         return ir.Var("src", tile_type, span)
+
+    def test_extract_channel_scale_uses_original_column(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        scale = self._make_src_var(rows=1, cols=96, dtype=DataType.INT64, memory_space=ir.MemorySpace.Scaling)
+        call = tile.extract(
+            src, 16, 32, [16, 64], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale
+        )
+        assert len(call.args) == 5
+        assert call.args[4] is scale
+        with pytest.raises((TypeError, ValueError), match="aligned to 16 words"):
+            tile.extract(
+                src, 16, 3, [16, 64], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale
+            )
+
+    def test_extract_scaled_acc_window(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        call = tile.extract(
+            src,
+            16,
+            32,
+            [16, 64],
+            target_memory=ir.MemorySpace.Mat,
+            dtype=DataType.FP16,
+            pre_quant=0.5,
+            pre_relu=True,
+        )
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.FP16
+        kwargs = dict(call.kwargs)
+        assert kwargs["pre_quant"] == 0.5
+        assert kwargs["pre_relu"]
+
+    def test_reject_unaligned_scalar_fixpipe_window(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        with pytest.raises((TypeError, ValueError), match="source column offset must be a multiple of 16"):
+            tile.extract(
+                src, 1, 3, [16, 32], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=1
+            )
+
+    def test_reject_extract_scale_on_mat_input(self):
+        src = self._make_src_var(memory_space=ir.MemorySpace.Mat)
+        with pytest.raises((TypeError, ValueError), match="require an Acc-to-Mat window"):
+            tile.extract(src, 0, 0, [16, 32], target_memory=ir.MemorySpace.Left, pre_quant=1.0)
 
     def test_tile_extract_basic(self):
         """tile.extract returns a TileType with the requested shape and src dtype."""
@@ -7273,7 +7911,7 @@ class TestTileConcatOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[32, 16], pl.FP32] = pl.load(b, [0, 0], [32, 16])
@@ -7480,9 +8118,9 @@ class TestTileStoreDistributedDest:
                 self,
                 src: pl.Tensor[[64], pl.FP32],
                 dst: pld.DistributedTensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 local: pl.Tile[[64], pl.FP32] = pl.load(src, [0], [64])
-                return pl.store(local, [0], dst)
+                _result = pl.store(local, [0], dst)
 
         ir_str = str(Program)
         assert "tile.store" in ir_str
@@ -8262,8 +8900,16 @@ class TestWriteValidRegionUnion:
         with pytest.raises(ValueError, match="dimensions 0 and 1 at once"):
             tile.assemble(target, source, [20, 0])
 
+    def test_assemble_column_append_requires_matching_valid_rows(self):
+        """A narrower row prefix leaves a hole below the appended columns."""
+        target = self._partial_tile([8, 64], [8, 32], name="dst")
+        source = self._partial_tile([8, 16], [6, 16], name="src")
+
+        with pytest.raises(ValueError, match="must provably equal the target valid extent"):
+            tile.assemble(target, source, [0, 32])
+
     def test_assemble_validates_the_physical_source_subview(self):
-        """``pto.tinsert`` copies the whole subview, so all of it must fit.
+        """Fallback lowering materializes the physical subview, so all of it must fit.
 
         The tensor.assemble counterpart accepts this same write, because a tensor
         transfer moves only the source's valid region.
@@ -8282,8 +8928,12 @@ class TestWriteValidRegionUnion:
         target = ir.Var("dst", ir.TileType([64, 128], DataType.FP32), span)
         source = self._partial_tile([48, 128], [8, 128], name="src")
 
-        with pytest.raises(ValueError, match="copies the whole source subview"):
+        with pytest.raises(ValueError, match="writes past the end of dimension 0") as exc_info:
             tile.assemble(target, source, [56, 0])
+        message = str(exc_info.value)
+        assert "destination subview with the source's physical shape" in message
+        assert "allocation must fit" in message
+        assert "only the source's valid region is transferred" in message
 
     def test_assemble_keeps_the_target_layout_while_narrowing(self):
         """A partial union must not cost the target its layout metadata."""
@@ -8346,18 +8996,17 @@ class TestWriteValidRegionUnion:
             "st_phase": int(ir.STPhase.Final),
         }
 
-    def test_store_rejects_unsupported_check_only_phase(self):
-        """PTO-ISA's check-only store phase is outside PyPTO's public protocol."""
+    def test_store_rejects_unknown_phase(self):
         span = ir.Span.unknown()
         out = ir.Var("out", ir.TensorType([64, 128], DataType.FP32), span)
         src = self._partial_tile([16, 128], [12, 128], name="src")
 
-        with pytest.raises(ValueError, match="STPhase.Unspecified or STPhase.Final"):
+        with pytest.raises(ValueError, match="STPhase.Unspecified, STPhase.Partial, or STPhase.Final"):
             tile.store(
                 src,
                 [8, 0],
                 out,
-                st_phase=2,  # pyright: ignore[reportArgumentType]
+                st_phase=1,  # pyright: ignore[reportArgumentType]
             )
 
     def test_store_rejects_string_phase(self):
@@ -8596,7 +9245,7 @@ class TestB03TriAndGatherOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[16, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP16]],
             ) -> pl.Tensor[[16, 32], pl.FP16]:
                 result = pl.tile.tri(
                     1,
@@ -8695,7 +9344,7 @@ class TestB03TriAndGatherOps:
                 self,
                 src: pl.Tensor[[16, 64], pl.FP16],
                 offsets: pl.Tensor[[8, 8], pl.UINT32],
-                out: pl.Tensor[[8, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
                 src_tile = pl.load(src, [0, 0], [16, 64])
                 offset_tile = pl.load(offsets, [0, 0], [8, 8], valid_shape=[5, 5])
@@ -8806,7 +9455,7 @@ class TestB03TriAndGatherOps:
                 mem: pl.Tensor[[64, 32], pl.FP16],
                 idx: pl.Tensor[[1, 16], pl.INT32],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,
@@ -8833,7 +9482,7 @@ class TestB03TriAndGatherOps:
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,
@@ -8861,7 +9510,7 @@ class TestB03TriAndGatherOps:
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,
@@ -9224,6 +9873,300 @@ class TestB03TriAndGatherOps:
                 target_memory=ir.MemorySpace.Mat,
                 scratch=scratch,
             )
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_packed_fp4_move_preserves_logical_shape_across_packing_axes(dtype):
+    span = ir.Span.unknown()
+    source = ir.Var("source", ir.TileType([32, 64], dtype, None, None, ir.MemorySpace.Vec), span)
+    with pytest.raises(ValueError, match="require matching source and destination layouts"):
+        tile.move(source, target_memory=ir.MemorySpace.Mat)
+    boxed = tile.move(
+        source,
+        target_memory=ir.MemorySpace.Vec,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+    )
+    assert isinstance(boxed.type, ir.TileType)
+    assert [_const_int(dim) for dim in boxed.type.shape] == [16, 128]
+    moved = tile.move(boxed, target_memory=ir.MemorySpace.Mat)
+    assert isinstance(moved.type, ir.TileType)
+    assert [_const_int(dim) for dim in moved.type.shape] == [16, 128]
+    assert moved.type.tile_view is None or moved.type.tile_view.blayout == ir.TileLayout.col_major
+    # L0B packs columns: the same logical [32,128] tile becomes [32,64]
+    # carriers, without changing its byte footprint.
+    right = tile.move(moved, target_memory=ir.MemorySpace.Right)
+    assert isinstance(right.type, ir.TileType)
+    assert [_const_int(dim) for dim in right.type.shape] == [32, 64]
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_packed_fp4_mat_load_preserves_gm_window_and_converts_tile_geometry(dtype):
+    span = ir.Span.unknown()
+    source = ir.Var("source", ir.TensorType([64, 128], dtype), span)
+    loaded = tile.load(source, [32, 32], [32, 64], valid_shape=[16, 32], target_memory=ir.MemorySpace.Mat)
+    assert isinstance(loaded.type, ir.TileType)
+    assert [_const_int(dim) for dim in loaded.type.shape] == [16, 128]
+    assert loaded.type.tile_view is not None
+    assert [_const_int(dim) for dim in loaded.type.tile_view.valid_shape] == [8, 64]
+    # The source partition remains in ND carrier coordinates.
+    assert isinstance(loaded.args[2], ir.MakeTuple)
+    assert [_const_int(dim) for dim in loaded.args[2].elements] == [32, 64]
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+@pytest.mark.parametrize("layout_pair", ["nd_to_nd", "nd_to_zn", "nz_to_nz"])
+def test_packed_fp4_vec_moves_reject_native_byte_stride_mismatch(dtype, layout_pair):
+    span = ir.Span.unknown()
+    source_nz = layout_pair == "nz_to_nz"
+    source_layout = ir.TileView(
+        blayout=ir.TileLayout.col_major if source_nz else ir.TileLayout.row_major,
+        slayout=ir.TileLayout.row_major if source_nz else ir.TileLayout.none_box,
+    )
+    source = ir.Var(
+        "source",
+        ir.TileType([16, 128] if source_nz else [32, 64], dtype, None, source_layout, ir.MemorySpace.Vec),
+        span,
+    )
+    dst_blayout = ir.TileLayout.col_major if source_nz else ir.TileLayout.row_major
+    dst_slayout = (
+        ir.TileLayout.col_major
+        if layout_pair == "nd_to_zn"
+        else ir.TileLayout.row_major
+        if source_nz
+        else ir.TileLayout.none_box
+    )
+    with pytest.raises(ValueError, match="Vec-to-Vec moves support only ND-to-NZ"):
+        tile.move(source, target_memory=ir.MemorySpace.Vec, blayout=dst_blayout, slayout=dst_slayout)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_packed_fp4_extract_and_assemble_native_boundaries(dtype):
+    span = ir.Span.unknown()
+    nd = ir.Var("nd", ir.TileType([32, 64], dtype, None, None, ir.MemorySpace.Vec), span)
+    with pytest.raises(ValueError, match="Vec-to-Vec extraction uses incorrect packed-byte strides"):
+        tile.extract(nd, 0, 0, [16, 32], target_memory=ir.MemorySpace.Vec)
+    with pytest.raises(ValueError, match="native packed FP4 insertion requires matching NZ layouts"):
+        tile.assemble(nd, nd, [0, 0])
+
+    nz = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major)
+    boxed = ir.Var("boxed", ir.TileType([16, 128], dtype, None, nz, ir.MemorySpace.Vec), span)
+    target = ir.Var("target", ir.TileType([32, 256], dtype, None, nz, ir.MemorySpace.Vec), span)
+    assembled = tile.assemble(target, boxed, [0, 64])
+    assert _tile_result_shape(assembled) == [32, 256]
+    with pytest.raises(ValueError, match="insertion requires zero offset on the packed axis"):
+        tile.assemble(target, boxed, [1, 64])
+
+    mat = ir.Var("mat", ir.TileType([32, 128], dtype, None, nz, ir.MemorySpace.Mat), span)
+    extracted = tile.extract(mat, 0, 64, [16, 64], target_memory=ir.MemorySpace.Left)
+    assert _tile_result_shape(extracted) == [16, 64]
+    assert isinstance(extracted.type, ir.TileType)
+    assert extracted.type.get_effective_tile_view().blayout == ir.TileLayout.col_major
+    with pytest.raises(ValueError, match="extraction requires zero offset on the packed axis"):
+        tile.extract(mat, 1, 64, [16, 64], target_memory=ir.MemorySpace.Left)
+    with pytest.raises(ValueError, match="cannot change the packed FP4 packing axis"):
+        tile.extract(mat, 0, 0, [16, 64], target_memory=ir.MemorySpace.Right)
+
+
+@pytest.mark.parametrize("namespace", ["tensor", "tile"])
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize(
+    "mode,dtype,rank,message",
+    [
+        ("nearest", DataType.FP32, 2, "tf32_mode must be"),
+        ("", DataType.FP32, 2, "tf32_mode must be"),
+        ("round_even", DataType.FP16, 2, "requires FP32"),
+        ("round_away", DataType.BF16, 2, "requires FP32"),
+        ("round_even", DataType.FP32, 3, "requires 2D"),
+    ],
+)
+def test_matmul_tf32_mode_rejects_unsupported_inputs(namespace, accumulate, mode, dtype, rank, message):
+    span = ir.Span.unknown()
+    type_cls = ir.TensorType if namespace == "tensor" else ir.TileType
+    shape = [32] * rank
+    lhs = ir.Var("lhs", type_cls(shape, dtype), span)
+    rhs = ir.Var("rhs", type_cls(shape, dtype), span)
+    ops = ir.op.tensor if namespace == "tensor" else ir.op.tile
+    with pytest.raises(ValueError, match=message):
+        if accumulate:
+            acc = ir.Var("acc", type_cls(shape, DataType.FP32), span)
+            ops.matmul_acc(acc, lhs, rhs, tf32_mode=mode)
+        else:
+            ops.matmul(lhs, rhs, tf32_mode=mode)
+
+
+@pytest.mark.parametrize("policy", [-1, 8, 255, 256])
+def test_load_rejects_invalid_cache_policy(policy):
+    src = ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
+    with pytest.raises(ValueError, match="invalid CachePolicy value"):
+        tile.load(src, [0, 0], [32, 32], cache=policy)
+
+
+@pytest.mark.parametrize("policy", [-1, 8, 255, 256])
+def test_store_rejects_invalid_cache_policy(policy):
+    src = _partial_tile([32, 32], [32, 32])
+    dst = ir.Var("dst", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
+    with pytest.raises(ValueError, match="invalid CachePolicy value"):
+        tile.store(src, [0, 0], dst, cache=policy)
+
+
+@pytest.mark.parametrize("policy", [pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP])
+def test_store_rejects_load_only_cache_policy(policy):
+    src = pl.Tile(expr=_partial_tile([32, 32], [32, 32]))
+    dst = pl.Tensor(expr=ir.Var("dst", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    with pytest.raises(ValueError, match="load-only CachePolicy"):
+        pl.store(src, [0, 0], dst, cache=policy)
+
+
+@pytest.mark.parametrize("policy", list(pl.CachePolicy))
+def test_dsl_load_preserves_semantic_cache_policy(policy):
+    src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    call = pl.load(src, [0, 0], [32, 32], cache=policy).unwrap()
+    assert isinstance(call, ir.Call)
+    assert dict(call.kwargs)["cache"] == int(policy)
+    assert "l2_hint" not in dict(call.kwargs)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        p
+        for p in list(pl.CachePolicy)
+        if p not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
+    ],
+)
+def test_dsl_store_preserves_semantic_cache_policy(policy):
+    src = pl.Tile(expr=_partial_tile([32, 32], [32, 32]))
+    dst = pl.Tensor(expr=ir.Var("dst", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    call = pl.store(src, [0, 0], dst, cache=policy).unwrap()
+    assert isinstance(call, ir.Call)
+    assert dict(call.kwargs)["cache"] == int(policy)
+    assert "l2_hint" not in dict(call.kwargs)
+
+
+def test_dsl_cache_rejects_unrelated_enum_types():
+    src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    value = pl.load(src, [0, 0], [32, 32])
+    for hint in (pl.AtomicType.Add, pl.STPhase.Final):
+        with pytest.raises(TypeError, match="cache must be CachePolicy"):
+            pl.load(src, [0, 0], [32, 32], cache=cast(Any, hint))
+        with pytest.raises(TypeError, match="cache must be CachePolicy"):
+            pl.store(value, [0, 0], src, cache=cast(Any, hint))
+
+
+def test_cache_policy_unifies_all_modes_and_keeps_legacy_values():
+    assert {policy.name: int(policy) for policy in pl.CachePolicy} == {
+        "DEFAULT": 0,
+        "BYPASS": 1,
+        "NORMAL_FIRST_VICTIM": 2,
+        "NORMAL_LAST_VICTIM": 3,
+        "NORMAL_PERSISTENT": 4,
+        "NOT_ALLOC_KEEP": 5,
+        "NOT_ALLOC_CLEAN": 6,
+        "NOT_ALLOC_DROP": 7,
+    }
+    assert not hasattr(pl, "A2A3CachePolicy")
+    assert not hasattr(pl, "A5CachePolicy")
+    assert not hasattr(pl, "LoadL2Hint")
+    assert not hasattr(pl, "StoreL2Hint")
+
+
+def test_omitted_cache_policy_stays_absent():
+    src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    value = pl.load(src, [0, 0], [32, 32])
+    load_call = value.unwrap()
+    store_call = pl.store(value, [0, 0], src).unwrap()
+    assert isinstance(load_call, ir.Call)
+    assert isinstance(store_call, ir.Call)
+    assert "cache" not in dict(load_call.kwargs)
+    assert "cache" not in dict(store_call.kwargs)
+
+
+def test_move_to_fixpipe_scaling_requires_one_aligned_i64_row():
+    for shape, dtype in [([2, 16], DataType.INT64), ([1, 8], DataType.INT64), ([1, 16], DataType.FP32)]:
+        src = ir.Var("params", ir.TileType(shape, dtype, memory_space=ir.MemorySpace.Mat), ir.Span.unknown())
+        with pytest.raises((TypeError, ValueError), match="Fixpipe Scaling"):
+            ir.op.tile.move(src, ir.MemorySpace.Scaling)
+
+
+def test_fixpipe_assemble_requires_an_aligned_window_and_scale_coverage():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
+    mat = ir.Var("mat", ir.TileType([32, 64], DataType.FP16, memory_space=ir.MemorySpace.Mat), span)
+    scale = ir.Var("scale", ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    short = ir.Var("short", ir.TileType([1, 16], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    result = ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=scale)
+    assert result.args[-1] is scale
+    # A dynamic column offset carries the same alignment precondition as a
+    # scalar-scaled insert.
+    column = ir.Var("column", ir.ScalarType(DataType.INDEX), span)
+    assert ir.op.tile.assemble(mat, acc, [0, column], pre_quant=scale).args[-1] is scale
+    narrow = ir.op.tile.set_validshape(acc, 32, 15)
+    with pytest.raises(ValueError, match="valid width aligned to 16"):
+        ir.op.tile.assemble(mat, narrow, [0, 16], pre_quant=scale)
+    with pytest.raises(ValueError, match="column offset aligned to 16"):
+        ir.op.tile.assemble(mat, acc, [0, 1], pre_quant=scale)
+    with pytest.raises(ValueError, match="valid scale word"):
+        ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=short)
+
+
+def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
+    acc = ir.Var(
+        "acc",
+        ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc),
+        ir.Span.unknown(),
+    )
+    short_scale = ir.Var(
+        "short",
+        ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling),
+        ir.Span.unknown(),
+    )
+    scale = ir.Var(
+        "params",
+        ir.TileType([1, 64], DataType.UINT64, memory_space=ir.MemorySpace.Scaling),
+        ir.Span.unknown(),
+    )
+    with pytest.raises((TypeError, ValueError), match="valid scale word"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=short_scale)
+    with pytest.raises((TypeError, ValueError), match="does not support FIXPIPE"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP32, pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="target_memory=Mat"):
+        ir.op.tile.move(acc, ir.MemorySpace.Vec, dtype=DataType.FP16, pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="no unscaled FIXPIPE conversion"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16)
+    bad_scalar = ir.Var("bad_scalar", ir.ScalarType(DataType.INT32), ir.Span.unknown())
+    with pytest.raises((TypeError, ValueError), match="FP32 multiplier"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=bad_scalar)
+    out = ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale)
+    assert isinstance(out.type, ir.TileType)
+    assert out.type.dtype == DataType.FP16
+    assert out.type.memory_space == ir.MemorySpace.Mat
+
+
+def test_store_channel_scale_partition_and_transfer_options():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
+    scale = ir.Var("scale", ir.TileType([1, 64], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    out = ir.Var("out", ir.TensorType([32, 64], DataType.FP16), span)
+    assert tile.store(acc, [0, 0], out, shapes=[32, 64], pre_quant=scale).args[-1] is scale
+    with pytest.raises(ValueError, match="one matrix matching"):
+        tile.store(acc, [0, 0], out, shapes=[16, 64], pre_quant=scale)
+    for phase in (ir.STPhase.Partial, ir.STPhase.Final):
+        phased = tile.store(acc, [0, 0], out, st_phase=phase, pre_quant=scale)
+        assert phased.args[-1] is scale and phased.kwargs["st_phase"] == int(phase)
+    combined = tile.store(acc, [0, 0], out, atomic=1, cache=4, pre_quant=scale)
+    assert combined.kwargs["atomic"] == 1 and combined.kwargs["cache"] == 4
+
+
+@pytest.mark.parametrize("dst_dtype", [DataType.UINT8, DataType.HF8, DataType.FP8E4M3FN])
+def test_fixpipe_atomic_add_checks_converted_destination_dtype(dst_dtype):
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 64], DataType.FP32, memory_space=ir.MemorySpace.Acc), span)
+    scale = ir.Var("scale", ir.TileType([1, 64], DataType.INT64, memory_space=ir.MemorySpace.Scaling), span)
+    out = ir.Var("out", ir.TensorType([32, 64], dst_dtype), span)
+    tile.store(acc, [0, 0], out, pre_quant=scale)
+    with pytest.raises(ValueError, match="destination tensor .*hardware atomic-add dtypes"):
+        tile.store(acc, [0, 0], out, pre_quant=scale, atomic=int(ir.AtomicType.Add))
 
 
 if __name__ == "__main__":

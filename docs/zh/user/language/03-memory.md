@@ -78,6 +78,8 @@ def mm(a: pl.Tensor[[32, 32], pl.FP16],
 
 `pl.MemorySpace` 与 `pl.Mem` 是同一个枚举的两个名字。
 
+在 `pl.reg_scope()` 内，`pl.reg.load` 从 Vec Tile 读取数据到向量寄存器，`pl.reg.store` 将结果写入 Vec Tile 并返回 Tile 别名。在 `pl.reg_scope()` 外准备这些 Tile。后续 Tile 操作可以直接使用写回返回的别名，也可以用 `pl.store` 将结果写回 DDR。 [寄存器作用域用户手册](07-reg-scope.md)
+
 这是数据流而非包含关系 —— 两个矩阵乘操作数**汇合**到 `Acc`，所以这是一张图，不是一棵树：
 
 ```text
@@ -93,7 +95,7 @@ DDR ──────────► Vec ────────────�
      (default)
 ```
 
-当消费方需要 `Left` / `Right` / `Acc` / `Bias` 时，生产方停在 `Mat`（或 `Vec`），由 [InferTileMemorySpace](../../dev/passes/20-infer_tile_memory_space.md) 插入 `tile.move` —— 你显式写出来，是为了控制它发生在哪里。
+当消费方需要 `Left` / `Right` / `Acc` / `Bias` 时，生产方停在 `Mat`（或 `Vec`），由 [InferTileMemorySpace](../../dev/passes/22-infer_tile_memory_space.md) 插入 `tile.move` —— 你显式写出来，是为了控制它发生在哪里。
 
 ### 搬运数据
 
@@ -226,7 +228,7 @@ m = pl.row_max(t)                              # pad value decides what the tail
 
 ### 让数据留在片上
 
-为循环的每一块 tile 重复加载同一个操作数，是最常见的可避免开销。当操作数是循环不变量时把 load 提到循环外；对在 K 轴循环中被反复使用的矩阵乘操作数，优先让它常驻 `Mat`。编译器在这里做与不做什么 —— 缓冲区复用、地址分配 —— 由 [MemoryReuse](../../dev/passes/36-memory_reuse.md) 与 [AllocateMemoryAddr](../../dev/passes/37-allocate_memory_addr.md) 决定；如何驾驭它们见 [内存](../performance/05-memory.md)。
+为循环的每一块 tile 重复加载同一个操作数，是最常见的可避免开销。当操作数是循环不变量时把 load 提到循环外；对在 K 轴循环中被反复使用的矩阵乘操作数，优先让它常驻 `Mat`。编译器在这里做与不做什么 —— 缓冲区复用、地址分配 —— 由 [MemoryReuse](../../dev/passes/40-memory_reuse.md) 与 [AllocateMemoryAddr](../../dev/passes/41-allocate_memory_addr.md) 决定；如何驾驭它们见 [内存](../performance/05-memory.md)。
 
 ## 边界情况
 
@@ -245,8 +247,8 @@ m = pl.row_max(t)                              # pad value decides what the tail
 
 | 示例 | 展示 |
 | ---- | ---- |
-| `examples/intermediate/05_assemble.py` | 按偏移把 tile 写进目标，不经过 GM 往返 |
-| `examples/intermediate/01_fused_linear.py` | 一个中间结果跨 cube 与 vector 操作留在片上 |
+| `examples/kernels/05_assemble.py` | 按偏移把 tile 写进目标，不经过 GM 往返 |
+| `examples/kernels/01_fused_linear.py` | 一个中间结果跨 cube 与 vector 操作留在片上 |
 | `examples/runtime/multi_program_kv_cache.py` | 跨多个程序共享的设备常驻 buffer |
 
 ## See Also
@@ -255,6 +257,6 @@ m = pl.row_max(t)                              # pad value decides what the tail
 - [作用域与放置](04-scopes.md) —— `pl.spmd` 的 block，以及你在断言什么样的独立性。
 - [作用域与放置](04-scopes.md) —— 代码在哪里执行，以及跨核环深度。
 - [算子](../ops/01-catalog.md) —— 搬运、规约与广播家族。
-- [InferTileMemorySpace](../../dev/passes/20-infer_tile_memory_space.md) —— 替你插入 move 的那个 pass。
-- [MemoryReuse](../../dev/passes/36-memory_reuse.md) —— 缓冲区如何按生命周期共享。
+- [InferTileMemorySpace](../../dev/passes/22-infer_tile_memory_space.md) —— 替你插入 move 的那个 pass。
+- [MemoryReuse](../../dev/passes/40-memory_reuse.md) —— 缓冲区如何按生命周期共享。
 - [Memory Map](../../dev/07-memory-map.md) —— 可视化最终落在片上的东西。

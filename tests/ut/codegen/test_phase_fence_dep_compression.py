@@ -9,6 +9,7 @@
 
 """Focused codegen tests for manual_scope phase-fence dependency compression."""
 
+import importlib
 import re
 import sys
 from pathlib import Path
@@ -28,7 +29,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from examples.utils.phase_fence_dep_compression import build_chained_snapshot_phase_fence  # noqa: E402
+_example = importlib.import_module("examples.orchestration.04_phase_fence_dep_compression")
+build_chained_snapshot_phase_fence = _example.build_chained_snapshot_phase_fence
 
 
 def _generate_orch_code(program) -> str:
@@ -40,7 +42,7 @@ def _generate_orch_code(program) -> str:
 
 def _compile_program(program_cls) -> str:
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     transformed = pm.run_passes(program_cls)
     return _generate_orch_code(transformed)
@@ -48,7 +50,7 @@ def _compile_program(program_cls) -> str:
 
 def _compile_program_with_auto_deps(program_cls) -> str:
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     pm = PassManager.get_strategy(
         OptimizationStrategy.Default,
         analyze_auto_scopes_for_deps=True,
@@ -302,11 +304,11 @@ class TestPhaseFenceDepCompressionCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.AIV)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried_iter, last_tid_iter) in pl.range(
@@ -317,8 +319,7 @@ class TestPhaseFenceDepCompressionCodegen:
                     carried_iter, last_tid_iter = pl.submit(self.fill, carried_iter)
                     carried, last_tid = pl.yield_(carried_iter, last_tid_iter)
                 for _j in pl.range(0, 4):
-                    carried = self.consume(carried)
-                return carried
+                    self.consume(carried)
 
         code = _compile_program_with_auto_deps(Prog)
 
@@ -343,15 +344,15 @@ class TestPhaseFenceDepCompressionCodegen:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 gate: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            ):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 gate_scratch: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried_iter, last_tid_iter) in pl.range(
@@ -364,8 +365,7 @@ class TestPhaseFenceDepCompressionCodegen:
 
                 gate, _gate_tid = pl.submit(self.fill, gate_scratch)
                 for _j in pl.range(0, 4):
-                    carried = self.consume(carried, gate)
-                return carried
+                    self.consume(carried, gate)
 
         code = _compile_program_with_auto_deps(Prog)
 

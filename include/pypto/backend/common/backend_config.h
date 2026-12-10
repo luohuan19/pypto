@@ -16,6 +16,7 @@
 #include <optional>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 
 namespace pypto {
 namespace backend {
@@ -37,7 +38,7 @@ class BackendConfig {
    * times with the same type (idempotent), but will throw an error if
    * attempting to change to a different type.
    *
-   * \param type The backend type to use (Ascend910B or Ascend950)
+   * \param type The registered backend type to use
    * \throws pypto::ValueError if attempting to change an already-set type
    */
   static void SetBackendType(BackendType type);

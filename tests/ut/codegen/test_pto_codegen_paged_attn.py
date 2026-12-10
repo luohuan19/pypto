@@ -64,7 +64,7 @@ class PagedAttention:
         self,
         qi: pl.Tensor[[16, 128], pl.BF16],
         kj: pl.Tensor[[128, 128], pl.BF16],
-        s_ij: pl.Tensor[[16, 128], pl.FP32],
+        s_ij: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
     ) -> pl.Tensor[[16, 128], pl.FP32]:
         q_tile: pl.Tile[[16, 128], pl.BF16] = pl.load(qi, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat)
         k_nat: pl.Tile[[128, 128], pl.BF16] = pl.load(
@@ -80,7 +80,7 @@ class PagedAttention:
         self,
         pij: pl.Tensor[[16, 128], pl.BF16],
         vj: pl.Tensor[[128, 128], pl.BF16],
-        oij: pl.Tensor[[16, 128], pl.FP32],
+        oij: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
     ) -> pl.Tensor[[16, 128], pl.FP32]:
         p_tile: pl.Tile[[16, 128], pl.BF16] = pl.load(
             pij, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat
@@ -171,7 +171,7 @@ class PagedAttention:
 
 def test_tile_ops_codegen():
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     program = PagedAttention
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -225,7 +225,7 @@ def test_unaligned_tile_ops_codegen():
     """Test that unaligned paged attention emits dynamic-validShape alloc_tiles
     with explicit valid_row/valid_col operands."""
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     program = UnalignedPagedAttention
     pm = PassManager.get_strategy(OptimizationStrategy.Default)

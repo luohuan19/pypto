@@ -86,11 +86,14 @@ result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], dumps=[...],
 
 被调方之后的位置槽是 kernel 自己的实参；其余都是可选关键字。被调方**必须**写成 `self.<kernel>`，其他任何表达式都是解析错误。
 
+显式传入被调函数的所有参数，包括 `Out` 张量。需要临时输出时用 `pl.create_tensor(...)` 分配。
+省略尾部 `Out` 参数会触发 `SubmitOmittedOut`（1007），编译在降级前失败。
+
 可用的解包形状：
 
 ```python
-a, tid = pl.submit(self.k1, x)          # 结果与 TaskId
-res    = pl.submit(self.k1, x)          # 整个扁平元组绑到一个名字
+a, tid = pl.submit(self.k1, x, out)          # 结果与 TaskId
+res    = pl.submit(self.k1, x, out)          # 整个扁平元组绑到一个名字
 ```
 
 对那个扁平元组做下标取到的 TaskId **不能**喂给 `deps=` —— 依赖必须是 TaskId 变量或 TASK_ID 数组元素，所以要按名字绑定。
@@ -100,8 +103,10 @@ res    = pl.submit(self.k1, x)          # 整个扁平元组绑到一个名字
 SPMD 版本：一个编排任务，由运行时在 `core_num` 个逻辑 block 上展开，每个 kernel 通过 `pl.tile.get_block_idx()` 读自己的下标。它仍然只返回一个生产者 TaskId，因此整个展开可以作为一条依赖被点名。
 
 ```python
-a, tid = pl.spmd_submit(self.k1, x, core_num=8)
+a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
+
+`pl.spmd_submit` 同样要求显式传入输出，省略时会触发编译错误 `SubmitOmittedOut`（1007）。
 
 `core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
 
@@ -170,9 +175,9 @@ out, _ = pl.submit(self.consumer, data, out, deps=[tids])
 
 | 示例 | 展示 |
 | ---- | ---- |
-| `examples/intermediate/07_task_graph.py` | 一条推断出的边与一条声明的边并排对照 |
-| `examples/models/02_vector_dag.py` | 三个 InCore kernel 由一个入口连成 DAG |
-| `examples/utils/phase_fence_dep_compression.py` | 四个扇出阶段，每一级用上一级的整个 TaskId 数组设门 |
+| `examples/orchestration/01_task_graph.py` | 一条推断出的边与一条声明的边并排对照 |
+| `examples/orchestration/02_vector_dag.py` | 三个 InCore kernel 由一个入口连成 DAG |
+| `examples/orchestration/04_phase_fence_dep_compression.py` | 四个扇出阶段，每一级用上一级的整个 TaskId 数组设门 |
 
 ## See Also
 

@@ -26,7 +26,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -114,8 +113,8 @@ class CompleteVarUseCollector : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     if (op->condition_) VisitExpr(op->condition_);
-    if (op->then_body_) VisitStmt(op->then_body_);
-    if (op->else_body_.has_value() && *op->else_body_) VisitStmt(*op->else_body_);
+    if (op->then_body_) VisitControlFlowBody(op->then_body_);
+    if (op->HasElse() && op->else_body_) VisitControlFlowBody(op->else_body_);
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
@@ -125,7 +124,7 @@ class CompleteVarUseCollector : public IRVisitor {
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -133,7 +132,7 @@ class CompleteVarUseCollector : public IRVisitor {
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
   }
 
  private:
@@ -271,14 +270,16 @@ class LoopResidencyInventory : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
     if (current_loop_) {
       VarUseCollector collector;
-      for (const auto& value : op->value_) collector.VisitExpr(value);
+      for (const auto& value : op->yield_values_) collector.VisitExpr(value);
       auto& yielded = loop_info_[current_loop_].yielded_values;
       yielded.insert(collector.GetUses().begin(), collector.GetUses().end());
     }
-    IRVisitor::VisitStmt_(op);
+    for (const auto& value : op->yield_values_) VisitExpr(value);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -314,7 +315,7 @@ class LoopResidencyInventory : public IRVisitor {
       defining_loop_[iter_arg.get()] = op.get();
       if (iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     if (is_pipeline) --pipeline_depth_;
     current_loop_ = parent;
 
@@ -407,6 +408,12 @@ class LoopResidencyInventory : public IRVisitor {
     if (IsOp(call, "tile.matmul_acc")) {
       return call->args_.size() >= 3 ? std::optional<std::pair<size_t, size_t>>({1, 2}) : std::nullopt;
     }
+    if (IsOp(call, "tile.matmul_mx") || IsOp(call, "tile.matmul_mx_bias")) {
+      return call->args_.size() >= 4 ? std::optional<std::pair<size_t, size_t>>({0, 2}) : std::nullopt;
+    }
+    if (IsOp(call, "tile.matmul_mx_acc")) {
+      return call->args_.size() >= 5 ? std::optional<std::pair<size_t, size_t>>({1, 3}) : std::nullopt;
+    }
     return std::nullopt;
   }
 
@@ -415,6 +422,11 @@ class LoopResidencyInventory : public IRVisitor {
     if (!operand_indices.has_value()) return false;
     if (space == MemorySpace::Left) return use.arg_index == operand_indices->first;
     if (space == MemorySpace::Right) return use.arg_index == operand_indices->second;
+    // MX operands interleave each payload with its scale.
+    if (operand_indices->second - operand_indices->first == 2) {
+      if (space == MemorySpace::LeftScale) return use.arg_index == operand_indices->first + 1;
+      if (space == MemorySpace::RightScale) return use.arg_index == operand_indices->second + 1;
+    }
     return false;
   }
 
@@ -871,7 +883,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
     // backend-neutral mode instead of making the whole pass require a target.
     if (backend::BackendConfig::IsConfigured()) {
       const auto* ctx = PassContext::Current();
-      handler_ = ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
+      backend_ = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
       allocation_policy_ = pypto::backend::GetBackend()->CreateMemoryAllocatorPolicy();
       BuildFunctionFootprints();
     }
@@ -897,9 +909,9 @@ class LoopInvariantTileLoadHoister : public IRMutator {
     // every preceding iteration even when that operation is textually after
     // the load. Reject any known or potentially hidden boundary in the loop
     // subtree.
-    if (!loop_info || !handler_ || loop_info->has_ordering_boundary) return IRMutator::VisitStmt_(op);
+    if (!loop_info || !backend_ || loop_info->has_ordering_boundary) return IRMutator::VisitStmt_(op);
 
-    auto stmts = DirectStatements(op->body_);
+    auto stmts = op->body_->stmts_->stmts_;
     std::vector<bool> hoist(stmts.size(), false);
     std::unordered_set<const Expr*> invariant_chain;
     bool changed = false;
@@ -950,7 +962,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
     }
 
     auto new_loop = MutableCopy(op);
-    new_loop->body_ = SeqStmts::Flatten(std::move(body), op->body_->span_);
+    new_loop->body_ = op->body_->WithStmts(std::move(body));
     // Invoke the base implementation directly for this loop so only its
     // remaining body is recursively rewritten; do not re-enter this override
     // and reconsider the same direct statements.
@@ -965,7 +977,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
   std::unordered_map<const Expr*, ParamDirection> param_directions_;
   std::unordered_map<const Var*, const Var*> buffer_roots_;
   std::unordered_set<const Var*> write_roots_;
-  const backend::BackendHandler* handler_{nullptr};
+  const backend::Backend* backend_{nullptr};
   MemoryAllocatorPolicyPtr allocation_policy_;
   std::map<MemorySpace, uint64_t> function_footprints_;
   std::set<MemorySpace> invalid_footprints_;
@@ -1020,11 +1032,9 @@ class LoopInvariantTileLoadHoister : public IRMutator {
   [[nodiscard]] std::optional<uint64_t> Capacity(MemorySpace space) const {
     switch (space) {
       case MemorySpace::Mat:
-        return handler_->GetMatCapacityBytes();
       case MemorySpace::Left:
-        return handler_->GetL0aCapacityBytes();
       case MemorySpace::Right:
-        return handler_->GetL0bCapacityBytes();
+        return backend_->GetMemSize(space);
       default:
         return std::nullopt;
     }

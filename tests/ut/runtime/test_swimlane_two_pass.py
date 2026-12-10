@@ -20,13 +20,47 @@ host-register mappings between DFX runs. These tests drive
 import ctypes
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pypto.runtime.runner as _runner
 import pytest
 import torch
-from pypto.runtime import _dep_gen_capture
+from pypto.runtime import _dep_gen_capture, _execution_mode
 from pypto.runtime.device_tensor import DeviceTensor
 from pypto.runtime.runner import DfxOptions, _build_args_spec, _execute_dfx_passes, _generate_swimlane
+
+
+@pytest.fixture(autouse=True)
+def isolated_mode_gate(monkeypatch):
+    monkeypatch.setattr(_execution_mode, "_gate", _execution_mode._ModeGate())
+
+
+@pytest.mark.parametrize("swimlane", [False, True])
+def test_kernel_mode_blocks_program_before_capture_or_worker(tmp_path, monkeypatch, device_runner, swimlane):
+    from pypto.runtime.worker import ChipWorker  # noqa: PLC0415
+
+    # Keep the real runner and device-dispatch path, stubbing only compilation
+    # and native/process boundaries. Previously swimlane spawned a child with
+    # independent mode state before the timing pass rejected the parent call.
+    monkeypatch.setattr(
+        device_runner, "_compile_and_assemble", lambda *a: (object(), "tensormap_and_ringbuffer", {})
+    )
+    subprocess_run = MagicMock()
+    worker = MagicMock()
+    monkeypatch.setattr(_runner.subprocess, "run", subprocess_run)
+    monkeypatch.setattr(device_runner, "Worker", worker)
+    monkeypatch.setattr(device_runner, "CallConfig", MagicMock())
+    monkeypatch.setattr(ChipWorker, "current", lambda **kw: None)
+    _execution_mode.claim_kernel_mode()
+
+    with pytest.raises(RuntimeError, match="already claimed kernel"):
+        _runner._execute_compiled(
+            tmp_path, [], platform="a2a3", device_id=0, dfx=DfxOptions(enable_chip_swimlane=swimlane)
+        )
+
+    subprocess_run.assert_not_called()
+    worker.assert_not_called()
+    worker.return_value.init.assert_not_called()
 
 
 def _drive(dfx: DfxOptions, platform: str) -> tuple[list[DfxOptions], int]:
@@ -78,13 +112,14 @@ def test_onboard_swimlane_with_explicit_dep_gen_still_one_capture():
     assert seen[0].enable_chip_swimlane == 4 and seen[0].enable_dep_gen is False
 
 
-def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass():
+@pytest.mark.parametrize("level", [1, 2, 3])
+def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass(level):
     # PMU / args-dump / scope-stats are timing-sensitive: they ride the clean
     # in-process timing pass (the subprocess capture is dep_gen-only).
     dfx = DfxOptions(
         enable_chip_swimlane=True,
         enable_pmu=2,
-        enable_dump_args=1,
+        enable_dump_args=level,
         enable_scope_stats=True,
     )
     seen, captures = _drive(dfx, "a2a3")
@@ -92,7 +127,7 @@ def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass():
     assert len(seen) == 1
     timing = seen[0]
     assert timing.enable_pmu == 2
-    assert timing.enable_dump_args == 1
+    assert timing.enable_dump_args == level
     assert timing.enable_scope_stats is True
 
 

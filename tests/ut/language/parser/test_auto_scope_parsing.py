@@ -39,6 +39,8 @@ def _first_runtime_scope(stmt):
 
 
 def _first_if(stmt):
+    if isinstance(stmt, ir.ControlFlowBody):
+        return _first_if(stmt.stmts)
     if isinstance(stmt, ir.IfStmt):
         return stmt
     if isinstance(stmt, ir.SeqStmts):
@@ -55,14 +57,19 @@ def test_scope_auto_requires_opt_out_and_round_trips():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.scope():
-                a = self.k1(x)
-            return a
+                k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                a = self.k1(x, k1_out)
+            return pl.assemble(destination, a, [0])
 
     fn = Prog.get_function("main")
     assert fn is not None
@@ -105,6 +112,43 @@ def test_runtime_scope_name_is_structural():
     assert not ir.structural_equal(named, unnamed)
 
 
+@pytest.mark.parametrize("mode", ["AUTO", "MANUAL"])
+def test_empty_runtime_scope_roundtrip(mode):
+    """Folding the sole yield leaves a real scope with an empty body."""
+    Original = pl.parse(f"""
+@pl.program
+class Original:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self):
+        with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="empty"):
+            pass
+""")
+    ir.assert_structural_equal(Original, pl.parse(python_print(Original, format=False)))
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "MANUAL"])
+def test_trailing_runtime_scope_preserves_branch_result_bindings(mode):
+    """A prefix statement must not hide the scope's enclosing phi bindings."""
+    Original = pl.parse(f"""
+@pl.program
+class Original:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.BOOL], x: pl.Tensor[[16], pl.FP32]):
+        if flag:
+            a = pl.tensor.add(x, 1.0)
+            with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="then"):
+                first, second = pl.yield_(a, x)
+        else:
+            b = pl.tensor.add(x, 2.0)
+            with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="else"):
+                first, second = pl.yield_(x, b)
+        return first, second
+""")
+    restored = pl.parse(python_print(Original, format=False))
+    ir.assert_structural_equal(Original, restored)
+    assert ir.structural_hash(Original) == ir.structural_hash(restored)
+
+
 @pytest.mark.parametrize("header", ["if flag:", "for i in pl.range(4):", "while flag:"])
 def test_named_auto_scope_in_control_flow_body_roundtrip(header):
     """Preserve a named AUTO scope when it is the only control-flow body statement."""
@@ -130,7 +174,9 @@ def test_named_auto_scopes_preserve_nested_control_flow_yields():
     @pl.program
     class Original:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (acc,) in pl.range(4, init_values=(x,)):
                 with pl.scope(name_hint="iteration"):
                     if i == 0:
@@ -140,7 +186,7 @@ def test_named_auto_scopes_preserve_nested_control_flow_yields():
                         with pl.scope(name_hint="later iteration"):
                             value = pl.yield_(acc)
                     acc = pl.yield_(value)
-            return acc
+            return pl.assemble(destination, acc, [0])
 
     restored = pl.parse_program(python_print(Original, format=False))
     ir.assert_structural_equal(Original, restored)
@@ -187,14 +233,19 @@ def test_scope_manual_mode_round_trips():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.scope(mode=pl.ScopeMode.MANUAL):
-                a = self.k1(x)
-            return a
+                k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                a = self.k1(x, k1_out)
+            return pl.assemble(destination, a, [0])
 
     fn = Prog.get_function("main")
     assert fn is not None
@@ -210,14 +261,13 @@ def test_manual_scope_alias_parses_to_same_ir():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             with pl.manual_scope():
-                a = self.k1(x)
-            return a
+                self.k1(x)
 
     fn = Prog.get_function("main")
     assert fn is not None
@@ -282,9 +332,9 @@ def test_loop_carried_yield_outside_scope_ok():
     # The scope wraps the per-iteration work; the yield stays a direct for-body
     # child (not swallowed into the scope).
     for_stmt = next(s for s in _flatten_seq(orch.body) if isinstance(s, ir.ForStmt))
-    body_stmts = _flatten_seq(for_stmt.body)
+    body_stmts = for_stmt.body.stmts.stmts
     assert isinstance(body_stmts[0], ir.ScopeStmt)
-    assert isinstance(body_stmts[-1], ir.YieldStmt)
+    assert len(for_stmt.body.yield_values) == 1
     assert len(for_stmt.iter_args) == 1
 
 
@@ -296,22 +346,28 @@ def test_manual_scope_in_if_branch_registers_yield_var():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (acc,) in pl.range(4, init_values=(x,)):
                 if i == 0:
                     with pl.manual_scope():
-                        a: pl.Tensor[[64], pl.FP32] = self.k1(acc)
+                        k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                        a: pl.Tensor[[64], pl.FP32] = self.k1(acc, k1_out)
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(a)
                 else:
                     with pl.manual_scope():
-                        b: pl.Tensor[[64], pl.FP32] = self.k1(acc)
+                        k1_out_2 = pl.create_tensor([64], dtype=pl.FP32)
+                        b: pl.Tensor[[64], pl.FP32] = self.k1(acc, k1_out_2)
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(b)
                 acc = pl.yield_(val)
-            return acc
+            return pl.assemble(destination, acc, [0])
 
     fn = Prog.get_function("main")
     assert fn is not None

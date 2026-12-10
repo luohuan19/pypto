@@ -169,14 +169,13 @@ def submit(*args: Any, **kwargs: Any) -> Any:
 
     The optional ``dumps=[...]`` kwarg is the submit-side selective tensor
     dump surface (symmetric with ``deps=``): it lists tensor arguments of
-    this submit to mark for dump (simpler#844), so an enabled dump pipeline
-    filters down to just those bindings. Each entry must be a tensor passed
+    this submit to mark for dump (simpler#844), so the runtime can collect
+    those bindings in partial and hybrid modes. Each entry must be a tensor passed
     positionally to the submitted kernel. ``dumps=`` is the explicit dump
     surface on a submit; the declarative ``pl.dump_tag(t)`` statement feeds the
-    same ``dump_vars`` set. These marks only take effect under partial dump
-    (``RunConfig.enable_dump_args == 1``); they are a no-op when dump is off
-    (``0``) and irrelevant under full dump (``2``), which captures every
-    binding regardless.
+    same ``dump_vars`` set. Partial dump (1/partial) collects marked bindings.
+    Hybrid dump (2/hybrid) also records metadata for every task argument. Full dump
+    (3/full) collects all task inputs and outputs.
 
     The optional ``allow_early_resolve=True`` kwarg (default ``False``) opts
     this task in as a speculative early-dispatch producer (simpler#1065): the
@@ -211,6 +210,11 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     **Contract:** the operand tensor's producer must be one of this submit's
     ``deps=`` (the parser enforces this where statically provable), so the
     dispatch-point read observes the current value.
+
+    The optional ``calendar_hash=<int-expr>`` kwarg is valid when submitting a
+    ``@pl.jit.graph`` / ``FunctionType.Graph`` callee and passes an explicit
+    ``uint64_t`` bucket ID to A5 Graph Calendar online PGO via
+    ``simpler::hbg::GraphSubmitOptions``.
 
     The return annotation is ``Any`` (not ``NoReturn``) because the parser
     intercepts the call and binds a 2-tuple to the LHS — downstream code
@@ -264,4 +268,40 @@ def spmd_submit(*args: Any, **kwargs: Any) -> Any:
     )
 
 
-__all__ = ["ScopeMode", "manual_scope", "scope", "submit", "spmd_submit"]
+class reg_scope:
+    """Implicitly capture inputs for a non-nested A5 register region.
+
+    Register and local scalar values cannot escape; store results can.
+    ``auto_sync=False`` disables PTOAS automatic intra-scope memory barriers;
+    callers must supply necessary ordering with ``pl.reg.mem_bar``.
+    """
+
+    def __init__(self, *, auto_sync: bool = True) -> None:
+        if type(auto_sync) is not bool:
+            raise TypeError("reg_scope auto_sync must be a compile-time bool")
+
+    def __enter__(self) -> None:
+        raise RuntimeError("pl.reg_scope() is only valid inside a parsed PyPTO function")
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+class simt_scope:
+    """Run a scalar body on a static three-dimensional SIMT thread block.
+
+    Captured storage remains owned by the enclosing AIV function. Scalar
+    bindings created or assigned in this region are private to each thread.
+    """
+
+    def __init__(self, *, dims: tuple[int, int, int]) -> None:
+        self.dims = dims
+
+    def __enter__(self) -> None:
+        raise RuntimeError("pl.simt_scope() is only valid inside a parsed PyPTO function")
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+__all__ = ["ScopeMode", "manual_scope", "reg_scope", "simt_scope", "scope", "submit", "spmd_submit"]

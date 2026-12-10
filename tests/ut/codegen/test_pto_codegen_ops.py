@@ -7,24 +7,29 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """
-910B PTO Backend: Block-level Operations Codegen Test.
+910 PTO Backend: Block-level Operations Codegen Test.
 
 This test validates code generation for all supported tile-level operations
-(Tile-Tile and Tile-Scalar) in the 910B PTO backend. It creates kernels for
+(Tile-Tile and Tile-Scalar) in the 910 PTO backend. It creates kernels for
 each operation type, compiles them through the PassManager and PTOCodegen,
 and verifies the generated orchestration code.
 """
 
 import re
+import subprocess
+import textwrap
 import warnings
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from _pto_loc_common import strip_loc
 from pypto import DataType, backend, codegen, ir, passes
-from pypto.backend import BackendType
+from pypto.backend import BackendType, pto_backend
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.diagnostics import InvalidOperationError
 
 # ============================================================================
 # Operation to PTO API Mapping
@@ -192,7 +197,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise addition: output = lhs + rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -206,7 +211,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise subtraction: output = lhs - rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -220,7 +225,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise multiplication: output = lhs * rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -234,7 +239,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise division: output = lhs / rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -250,7 +255,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar addition: output = tensor + scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -263,7 +268,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar subtraction: output = tensor - scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -276,7 +281,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar multiplication: output = tensor * scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -289,7 +294,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar division: output = tensor / scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -303,7 +308,7 @@ class BlockOperationsTest:
     def kernel_neg(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise negation: output = -input."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -315,7 +320,7 @@ class BlockOperationsTest:
     def kernel_exp(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise exponential: output = exp(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -327,7 +332,7 @@ class BlockOperationsTest:
     def kernel_sqrt(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise square root: output = sqrt(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -339,7 +344,7 @@ class BlockOperationsTest:
     def kernel_rsqrt(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise reciprocal square root: output = 1/sqrt(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -351,7 +356,7 @@ class BlockOperationsTest:
     def kernel_recip(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise reciprocal: output = 1/input."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -363,7 +368,7 @@ class BlockOperationsTest:
     def kernel_log(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise natural logarithm: output = log(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -375,7 +380,7 @@ class BlockOperationsTest:
     def kernel_abs(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise absolute value: output = abs(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -387,7 +392,7 @@ class BlockOperationsTest:
     def kernel_relu(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise ReLU: output = max(0, input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -402,7 +407,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise maximum: output = max(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -416,7 +421,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise minimum: output = min(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -430,7 +435,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise comparison: output = cmp(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -448,7 +453,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Matmul: output = matmul(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(
@@ -466,7 +471,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Matmul_acc: output = matmul_acc(matmul(lhs, rhs), lhs, rhs).
 
@@ -506,14 +511,14 @@ def build_tile_ops_test_program(dtype: DataType = DataType.FP32):
     return BlockOperationsTest
 
 
-class Test910BBlockOpsCodegen:
-    """Tests for 910B PTO backend tile-level operations code generation."""
+class TestBlockOpsCodegen910:
+    """Tests for 910 PTO backend tile-level operations code generation."""
 
     def test_tile_ops_codegen(self):
         """Test code generation for all tile-level operations."""
         # Set backend type for testing
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         dtype = DataType.FP32
 
@@ -567,7 +572,7 @@ class TestCarryFamilyCodegen:
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 src1: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 src1_tile = pl.load(src1, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -581,7 +586,7 @@ class TestCarryFamilyCodegen:
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 src1: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 src1_tile = pl.load(src1, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -594,7 +599,7 @@ class TestCarryFamilyCodegen:
                 self,
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 carry_tile = pl.load(carry, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -606,7 +611,7 @@ class TestCarryFamilyCodegen:
                 self,
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 carry_tile = pl.load(carry, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -614,7 +619,7 @@ class TestCarryFamilyCodegen:
                 return pl.store(result, [0, 0], out)
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(CarryPrograms)
         expected_ops = {
             "kernel_addc": "pto.taddc",
@@ -663,7 +668,7 @@ class TestBitwiseScalarFamilyCodegen:
             def kernel_ands(
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 src_tile = pl.load(src, [0, 0], [16, 32])
                 return pl.store(pl.tile.ands(src_tile, 0x55), [0, 0], out)
@@ -673,7 +678,7 @@ class TestBitwiseScalarFamilyCodegen:
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
                 scalar_src: pl.Tensor[[1], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 scalar: pl.Scalar[scalar_dtype] = pl.cast(pl.read(scalar_src, [0]), scalar_dtype)
                 src_tile = pl.load(src, [0, 0], [16, 32])
@@ -684,7 +689,7 @@ class TestBitwiseScalarFamilyCodegen:
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
                 scalar_src: pl.Tensor[[1], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 scalar: pl.Scalar[scalar_dtype] = pl.cast(pl.read(scalar_src, [0]), scalar_dtype)
                 src_tile = pl.load(src, [0, 0], [16, 32])
@@ -692,7 +697,7 @@ class TestBitwiseScalarFamilyCodegen:
                 return pl.store(pl.tile.xors(src_tile, scalar, tmp), [0, 0], out)
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(BitwiseScalarPrograms)
         expected_ops = {
             "kernel_ands": "pto.tands",
@@ -721,9 +726,9 @@ class TestBitwiseScalarFamilyCodegen:
 class TestRsqrtHighPrecisionCodegen:
     """Tests for the high-precision path of tile.rsqrt (2-arg form)."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -733,8 +738,9 @@ class TestRsqrtHighPrecisionCodegen:
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_tile_rsqrt_with_tmp_emits_two_operand_trsqrt(self):
-        """pl.tile.rsqrt(src, tmp=...) emits pto.trsqrt with two ins operands."""
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_tile_rsqrt_with_tmp_emits_two_operand_trsqrt(self, backend_type):
+        """pl.tile.rsqrt(src, tmp=..., high_precision=True) emits two ins operands."""
 
         @pl.program
         class Prog:
@@ -742,21 +748,24 @@ class TestRsqrtHighPrecisionCodegen:
             def kernel_rsqrt_hp(
                 self,
                 input_tensor: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[16, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
                     [16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                 )
-                result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.rsqrt(input_tile, tmp=tmp_tile)
+                result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.rsqrt(
+                    input_tile, tmp=tmp_tile, high_precision=True
+                )
                 updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
                 return updated_output
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.trsqrt" in mlir
         # Two ins operands separated by a comma must appear inside a single ins(...) clause.
         trsqrt_line = next((line for line in mlir.splitlines() if "pto.trsqrt" in line), "")
         assert trsqrt_line, f"pto.trsqrt not found in MLIR:\n{mlir}"
+        assert strip_loc(trsqrt_line).endswith("{precisionType = #pto<rsqrt_precision high_precision>}")
         ins_start = trsqrt_line.find("ins(")
         assert ins_start != -1, f"ins(...) clause not found in: {trsqrt_line}"
         ins_end = trsqrt_line.find(")", ins_start)
@@ -767,7 +776,8 @@ class TestRsqrtHighPrecisionCodegen:
             f"Expected 2 ins operands for high-precision pto.trsqrt, got: {trsqrt_line}"
         )
 
-    def test_tensor_rsqrt_high_precision_end_to_end(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_tensor_rsqrt_high_precision_end_to_end(self, backend_type):
         """pl.rsqrt(x, high_precision=True) at the tensor level also emits the 2-operand form."""
 
         @pl.program
@@ -776,14 +786,16 @@ class TestRsqrtHighPrecisionCodegen:
             def kernel_rsqrt_hp_tensor(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 y: pl.Tensor[[16, 16], pl.FP32] = pl.rsqrt(x, high_precision=True)
-                return y
+                out = pl.assemble(out, y, [0, 0])
+                return out
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.trsqrt" in mlir
         trsqrt_line = next((line for line in mlir.splitlines() if "pto.trsqrt" in line), "")
+        assert strip_loc(trsqrt_line).endswith("{precisionType = #pto<rsqrt_precision high_precision>}")
         ins_start = trsqrt_line.find("ins(")
         ins_end = trsqrt_line.find(")", ins_start)
         ins_body = trsqrt_line[ins_start + len("ins(") : ins_end]
@@ -792,11 +804,58 @@ class TestRsqrtHighPrecisionCodegen:
             f"Expected 2 ins operands for tensor-level high_precision rsqrt, got: {trsqrt_line}"
         )
 
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+    @pytest.mark.parametrize("entry", ["tensor", "tile"])
+    @pytest.mark.parametrize("high_precision", [False, True])
+    def test_rsqrt_algorithm_in_generated_cpp(self, tmp_path, backend_type, dtype, entry, high_precision):
+        """Scratch alone used to leave A5 on DEFAULT; check the actual ISA selector."""
+        if entry == "tensor":
+
+            @pl.program
+            class Prog:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(self, x: pl.Tensor[[16, 32], dtype], out: pl.Out[pl.Tensor[[16, 32], dtype]]):
+                    y = pl.rsqrt(x, high_precision=high_precision)
+                    return pl.tensor.assemble(out, y, [0, 0])
+
+        elif high_precision:
+
+            @pl.program
+            class Prog:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(self, x: pl.Tensor[[16, 32], dtype], out: pl.Out[pl.Tensor[[16, 32], dtype]]):
+                    a = pl.load(x, [0, 0], [16, 32])
+                    tmp = pl.tile.create([16, 32], dtype=dtype, target_memory=pl.MemorySpace.Vec)
+                    return pl.store(pl.tile.rsqrt(a, tmp=tmp, high_precision=True), [0, 0], out)
+
+        else:
+
+            @pl.program
+            class Prog:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(self, x: pl.Tensor[[16, 32], dtype], out: pl.Out[pl.Tensor[[16, 32], dtype]]):
+                    a = pl.load(x, [0, 0], [16, 32])
+                    return pl.store(pl.tile.rsqrt(a), [0, 0], out)
+
+        mlir = self._generate_mlir(Prog, backend_type)
+        line = next(line for line in mlir.splitlines() if "pto.trsqrt" in line)
+        assert ("#pto<rsqrt_precision high_precision>" in line) == high_precision
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        if high_precision:
+            assert "TRSQRT<pto::RsqrtAlgorithm::HIGH_PRECISION>" in cpp
+        else:
+            assert "TRSQRT(" in cpp
+            assert "RsqrtAlgorithm::HIGH_PRECISION" not in cpp
+
 
 class TestB01PrecisionAndRowExpandAddCodegen:
     """Exact PTOAS forms added for the first op batch."""
 
-    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910B) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
 
@@ -828,7 +887,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 lhs: pl.Tensor[[16, 16], pl.FP32],
                 rhs: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
                 rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
@@ -842,7 +901,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 lhs: pl.Tensor[[16, 16], pl.FP32],
                 rhs: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
                 rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
@@ -852,9 +911,43 @@ class TestB01PrecisionAndRowExpandAddCodegen:
         default_line = self._op_line(self._generate_mlir(DefaultProg), "pto.tdiv")
         high_precision_line = self._op_line(self._generate_mlir(HighPrecisionProg), "pto.tdiv")
         assert "precisionType" not in default_line
-        assert strip_loc(high_precision_line).endswith("{precisionType = #pto<div_precision high_precision>}")
+        # PTOAS v0.70 maps high-precision division to diff_compensation.
+        assert strip_loc(high_precision_line).endswith(
+            "{precisionType = #pto<div_precision diff_compensation>}"
+        )
         assert ") outs(" in high_precision_line
         assert high_precision_line.index("outs(") < high_precision_line.index("precisionType")
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("enable_buffer_ir", [False, True])
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+    def test_high_precision_division_compiles_with_current_ptoas(self, tmp_path, dtype, enable_buffer_ir):
+        """Keep both division emitters compatible with the pinned PTOAS release."""
+
+        @pl.program
+        class PreciseDivision:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[16, 32], dtype],
+                rhs: pl.Tensor[[16, 32], dtype],
+                out: pl.Out[pl.Tensor[[16, 32], dtype]],
+            ) -> pl.Tensor[[16, 32], dtype]:
+                a = pl.load(lhs, [0, 0], [16, 32])
+                b = pl.load(rhs, [0, 0], [16, 32])
+                return pl.store(pl.tile.div(a, b, high_precision=True), [0, 0], out)
+
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+        with passes.PassContext([], enable_buffer_ir=enable_buffer_ir):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(PreciseDivision)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TDIV<pto::DivAlgorithm::HIGH_PRECISION>" in cpp
+        # PTOAS v0.70 renamed the MLIR selector for high-precision division.
+        assert "#pto<div_precision diff_compensation>" in mlir
 
     def test_tlog_emits_exact_high_precision_attr(self):
         @pl.program
@@ -863,10 +956,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.log(src, high_precision=True)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         log_line = self._op_line(self._generate_mlir(LogProg), "pto.tlog")
         assert strip_loc(log_line).endswith("{precisionType = #pto<log_precision high_precision>}")
@@ -878,10 +972,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.recip(src)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         @pl.program
         class HighPrecisionProg:
@@ -889,10 +984,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.recip(src, high_precision=True)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         backend_type = BackendType.Ascend950
         default_line = self._op_line(self._generate_mlir(DefaultProg, backend_type), "pto.trecip")
@@ -912,7 +1008,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row: pl.Tensor[[16, 1], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row, [0, 0], [16, 1])
@@ -926,7 +1022,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row: pl.Tensor[[16, 1], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row, [0, 0], [16, 1])
@@ -945,7 +1041,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
 class TestB02SelectionAndPreluCodegen:
     """Exact PTOAS forms for TSELS and TPRELU."""
 
-    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910B) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
 
@@ -994,7 +1090,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.INT32],
-                out: pl.Tensor[[16, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             ) -> pl.Tensor[[16, 16], pl.INT32]:
                 src_tile: pl.Tile[[16, 16], pl.INT32] = pl.load(src, [0, 0], [16, 16])
                 # eq, not an ordering mode: A2/A3 has no int32 ordering compare
@@ -1005,7 +1101,7 @@ class TestB02SelectionAndPreluCodegen:
                 result: pl.Tile[[16, 16], pl.INT32] = pl.tile.sels(mask, src_tile, tmp, -3)
                 return pl.store(result, [0, 0], out)
 
-        for backend_type in (BackendType.Ascend910B, BackendType.Ascend950):
+        for backend_type in (BackendType.Ascend910, BackendType.Ascend950):
             mlir = self._generate_mlir(Prog, backend_type)
             line = self._op_line(mlir, "pto.tsels")
             ins, outs = self._ins_outs_ssas(line)
@@ -1023,7 +1119,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.UINT32],
-                out: pl.Tensor[[16, 16], pl.UINT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.UINT32]],
             ) -> pl.Tensor[[16, 16], pl.UINT32]:
                 src_tile: pl.Tile[[16, 16], pl.UINT32] = pl.load(src, [0, 0], [16, 16])
                 mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=4)
@@ -1056,7 +1152,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 32], pl.INT8],
-                out: pl.Tensor[[16, 32], pl.INT8],
+                out: pl.Out[pl.Tensor[[16, 32], pl.INT8]],
             ) -> pl.Tensor[[16, 32], pl.INT8]:
                 src_tile: pl.Tile[[16, 32], pl.INT8] = pl.load(src, [0, 0], [16, 32])
                 mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=4)
@@ -1084,7 +1180,7 @@ class TestB02SelectionAndPreluCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     src_tile: pl.Tile[[16, 16], pl.INT32] = pl.load(src, [0, 0], [16, 16])
                     mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=cmp_type)
@@ -1096,10 +1192,10 @@ class TestB02SelectionAndPreluCodegen:
 
         for ordering in (2, 3, 4, 5):  # lt, le, gt, ge
             with pytest.raises(ValueError, match="ordering comparison"):
-                self._generate_mlir(build(ordering), BackendType.Ascend910B)
+                self._generate_mlir(build(ordering), BackendType.Ascend910)
 
         for equality in (0, 1):  # eq, ne
-            assert "pto.tcmps" in self._generate_mlir(build(equality), BackendType.Ascend910B)
+            assert "pto.tcmps" in self._generate_mlir(build(equality), BackendType.Ascend910)
         assert "pto.tcmps" in self._generate_mlir(build(4), BackendType.Ascend950)
 
     def test_tsels_tmp_may_alias_src_only_on_a5(self):
@@ -1110,7 +1206,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src_tile: pl.Tile[[2, 16], pl.INT32] = pl.load(src, [0, 0], [2, 16])
@@ -1118,7 +1214,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="tmp overlaps src"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         a5_line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend950), "pto.tsels")
         a5_ins, a5_outs = self._ins_outs_ssas(a5_line)
@@ -1133,7 +1229,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src_tile: pl.Tile[[2, 16], pl.INT32] = pl.load(src, [0, 0], [2, 16])
@@ -1141,7 +1237,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="tmp overlaps mask"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         a5_line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend950), "pto.tsels")
         a5_ins, a5_outs = self._ins_outs_ssas(a5_line)
@@ -1156,7 +1252,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 24], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 base: pl.Tile[[2, 24], pl.INT32] = pl.load(src, [0, 0], [2, 24])
@@ -1166,7 +1262,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="tmp overlaps src"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         assert "pto.tsels" in self._generate_mlir(Prog, BackendType.Ascend950)
 
@@ -1181,7 +1277,7 @@ class TestB02SelectionAndPreluCodegen:
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src_in: pl.Tensor[[2, 16], pl.INT32],
                 tmp_in: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src: pl.Tile[[2, 16], pl.INT32] = pl.load(src_in, [0, 0], [2, 16])
@@ -1190,7 +1286,7 @@ class TestB02SelectionAndPreluCodegen:
                 keep_src_live: pl.Tile[[2, 16], pl.INT32] = pl.tile.add(src, result)
                 return pl.store(keep_src_live, [0, 0], out)
 
-        mlir = self._generate_mlir(Prog, BackendType.Ascend910B)
+        mlir = self._generate_mlir(Prog, BackendType.Ascend910)
         line = self._op_line(mlir, "pto.tsels")
         ins, outs = self._ins_outs_ssas(line)
         self._assert_named_ssas(ins[:3], ["mask", "src", "tmp"])
@@ -1204,7 +1300,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1212,7 +1308,7 @@ class TestB02SelectionAndPreluCodegen:
                 result: pl.Tile[[16, 16], pl.FP32] = pl.tile.prelu(src_tile, slope_tile, tmp)
                 return pl.store(result, [0, 0], out)
 
-        a3_line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend910B), "pto.tprelu")
+        a3_line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend910), "pto.tprelu")
         a3_ins, a3_outs = self._ins_outs_ssas(a3_line)
         self._assert_named_ssas(a3_ins, ["prelu_src_view", "prelu_slope_view", "prelu_tmp_view"])
         self._assert_named_ssas(a3_outs, ["prelu_dst_view"])
@@ -1233,7 +1329,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1242,7 +1338,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="UINT8 tmp scratch"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         a5_line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend950), "pto.tprelu")
         a5_ins, a5_outs = self._ins_outs_ssas(a5_line)
@@ -1256,7 +1352,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 24], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 base: pl.Tile[[16, 24], pl.FP32] = pl.load(src, [0, 0], [16, 24])
                 src_view: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(base, [16, 16], [0, 0])
@@ -1266,7 +1362,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="src overlaps slope"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         mlir = self._generate_mlir(Prog, BackendType.Ascend950)
         line = self._op_line(mlir, "pto.tprelu")
@@ -1288,7 +1384,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1299,7 +1395,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="physical rows"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend950), "pto.tprelu")
         ins, outs = self._ins_outs_ssas(line)
@@ -1317,7 +1413,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1326,7 +1422,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="valid columns"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
         line = self._op_line(self._generate_mlir(Prog, BackendType.Ascend950), "pto.tprelu")
         ins, outs = self._ins_outs_ssas(line)
@@ -1342,7 +1438,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 rows: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
@@ -1354,7 +1450,7 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="physical rows"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
     def test_tprelu_a2a3_rejects_unproven_dynamic_tmp_columns(self):
         @pl.program
@@ -1365,7 +1461,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16], valid_shape=[16, cols])
@@ -1377,14 +1473,14 @@ class TestB02SelectionAndPreluCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="valid columns"):
-            self._generate_mlir(Prog, BackendType.Ascend910B)
+            self._generate_mlir(Prog, BackendType.Ascend910)
 
 
 class TestRemainderFamilyCodegen:
     """The four public tile APIs lower to their exact PTOAS instructions."""
 
     @staticmethod
-    def _generate_mlir(program_cls, backend_type=BackendType.Ascend910B) -> str:
+    def _generate_mlir(program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
@@ -1419,11 +1515,11 @@ class TestRemainderFamilyCodegen:
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                 rhs_tile = pl.load(rhs, [0, 0], [16, 16])
-                tmp2: pl.Tile[[2, 16], pl.FP32] = pl.tile.create(
-                    [2, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                tmp2: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
+                    [2, 272], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                 )
-                tmp1: pl.Tile[[1, 16], pl.FP32] = pl.tile.create(
-                    [1, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                tmp1: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
+                    [2, 272], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                 )
                 out = pl.store(pl.tile.rem(lhs_tile, rhs_tile, tmp2), [0, 0], out)
                 out = pl.store(pl.tile.rems(lhs_tile, -3.0, tmp1), [0, 0], out)
@@ -1459,12 +1555,12 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.FP32],
                     rhs: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
-                    tmp: pl.Tile[[2, 16], pl.FP32] = pl.tile.create(
-                        [2, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 912], pl.FP32] = pl.tile.create(
+                        [2, 912], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rem(lhs_tile, rhs_tile, tmp, high_precision=high_precision)
                     return pl.store(result, [0, 0], out)
@@ -1479,7 +1575,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.FP32],
                     rhs: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1516,12 +1612,12 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
-                    tmp: pl.Tile[[2, 16], dtype] = pl.tile.create(
-                        [2, 16], dtype=dtype, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], dtype] = pl.tile.create(
+                        [2, 272], dtype=dtype, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rem(lhs_tile, rhs_tile, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1537,11 +1633,11 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
-                    tmp: pl.Tile[[1, 16], dtype] = pl.tile.create(
-                        [1, 16], dtype=dtype, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], dtype] = pl.tile.create(
+                        [2, 272], dtype=dtype, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rems(lhs_tile, 3, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1557,7 +1653,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1575,7 +1671,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     result = pl.tile.fmods(lhs_tile, pl.const(3.0, dtype))
@@ -1586,8 +1682,9 @@ class TestRemainderFamilyCodegen:
         with pytest.raises(ValueError, match=r"not supported on A2/A3"):
             self._generate_mlir(program_cls)
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("op_name", ["rem", "rems"])
-    def test_a2a3_accepts_int32_floor_remainder(self, op_name):
+    def test_a2a3_accepts_int32_floor_remainder(self, tmp_path, op_name):
         if op_name == "rem":
 
             @pl.program
@@ -1597,12 +1694,12 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.INT32],
                     rhs: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
-                    tmp: pl.Tile[[2, 16], pl.INT32] = pl.tile.create(
-                        [2, 16], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], pl.INT32] = pl.tile.create(
+                        [2, 272], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rem(lhs_tile, rhs_tile, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1618,11 +1715,11 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.INT32],
                     rhs: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
-                    tmp: pl.Tile[[1, 16], pl.INT32] = pl.tile.create(
-                        [1, 16], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], pl.INT32] = pl.tile.create(
+                        [2, 272], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rems(lhs_tile, 3, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1632,19 +1729,12 @@ class TestRemainderFamilyCodegen:
         pto_name = "pto.trem" if op_name == "rem" else "pto.trems"
         mlir = self._generate_mlir(program_cls)
         assert pto_name in mlir
-        if op_name == "rem":
-            assert mlir.count("pto.tcvt") == 1
-            assert mlir.index("pto.trem") < mlir.index("pto.tcvt")
-            tcvt_line = self._op_line(mlir, "pto.tcvt")
-            assert "%trem_rhs_fp32_view" in tcvt_line
-            assert "f32" in tcvt_line and "i32" in tcvt_line
-            assert "#pto<round_mode ROUND>" in tcvt_line
-            # Stamped, not left to the assembler's default for an omitted satmode --
-            # PTOAS v0.63 flipped that default from OFF to ON. INT32 is an integer
-            # destination, so the policy default (and what this restore wants) is ON.
-            assert "satmode = #pto<saturation_mode ON>" in tcvt_line, tcvt_line
-        else:
-            assert "pto.tcvt" not in mlir
+        # The ISA never writes TREM/TREMS sources, so no restore cast follows.
+        assert "pto.tcvt" not in mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TCVT(" not in cpp
 
     @pytest.mark.parametrize("scalar", [-(2**24) - 1, 2**24 + 1])
     def test_a2a3_rejects_out_of_domain_int32_rems_constant(self, scalar):
@@ -1654,11 +1744,11 @@ class TestRemainderFamilyCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.INT32],
-                out: pl.Tensor[[16, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             ) -> pl.Tensor[[16, 16], pl.INT32]:
                 src_tile = pl.load(src, [0, 0], [16, 16])
-                tmp: pl.Tile[[1, 16], pl.INT32] = pl.tile.create(
-                    [1, 16], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
+                tmp: pl.Tile[[2, 272], pl.INT32] = pl.tile.create(
+                    [2, 272], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec
                 )
                 result = pl.tile.rems(src_tile, scalar, tmp)
                 return pl.store(result, [0, 0], out)
@@ -1682,11 +1772,11 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=valid_shape)
-                    tmp: pl.Tile[[1, 16], pl.FP32] = pl.tile.create(
-                        [1, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
+                        [2, 272], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rems(src_tile, 3.0, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1701,7 +1791,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=valid_shape)
                     result = pl.tile.fmods(src_tile, 3.0)
@@ -1710,7 +1800,7 @@ class TestRemainderFamilyCodegen:
             program_cls = ZeroFmodsProgram
 
         with pytest.raises(ValueError, match="valid_shape extent to be provably positive"):
-            self._generate_mlir(program_cls, BackendType.Ascend910B)
+            self._generate_mlir(program_cls, BackendType.Ascend910)
         assert "pto." in self._generate_mlir(program_cls, BackendType.Ascend950)
 
     @pytest.mark.parametrize("op_name", ["rems", "fmods"])
@@ -1724,12 +1814,12 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
-                    tmp: pl.Tile[[1, 16], pl.FP32] = pl.tile.create(
-                        [1, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
+                        [2, 272], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rems(src_tile, 3.0, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1744,12 +1834,12 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     columns: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[16, columns])
-                    tmp: pl.Tile[[1, 16], pl.FP32] = pl.tile.create(
-                        [1, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                    tmp: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
+                        [2, 272], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
                     )
                     result = pl.tile.rems(src_tile, 3.0, tmp)
                     return pl.store(result, [0, 0], out)
@@ -1764,7 +1854,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
@@ -1781,7 +1871,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     columns: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[16, columns])
@@ -1791,7 +1881,7 @@ class TestRemainderFamilyCodegen:
             program_cls = DynamicColumnFmodsProgram
 
         with pytest.raises(ValueError, match="valid_shape extent to be provably positive"):
-            self._generate_mlir(program_cls, BackendType.Ascend910B)
+            self._generate_mlir(program_cls, BackendType.Ascend910)
 
     @pytest.mark.parametrize("capacity_kind", ["physical-cols", "dynamic-rows", "independent-cols"])
     def test_a2a3_remainder_requires_proven_scratch_capacity(self, capacity_kind):
@@ -1805,7 +1895,7 @@ class TestRemainderFamilyCodegen:
                     lhs: pl.Tensor[[1, 64], pl.FP32],
                     rhs: pl.Tensor[[1, 64], pl.FP32],
                     tmp_in: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[1, 64], pl.FP32],
+                    out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
                     cols: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[1, 64], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [1, 64], valid_shape=[1, cols])
@@ -1825,13 +1915,13 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[8, 16], pl.FP32],
                     rhs: pl.Tensor[[8, 16], pl.FP32],
-                    tmp_in: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[8, 16], pl.FP32],
+                    tmp_in: pl.Tensor[[2, 32], pl.FP32],
+                    out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
                     tmp_rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[8, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [8, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [8, 16])
-                    tmp = pl.load(tmp_in, [0, 0], [2, 16], valid_shape=[tmp_rows, 16])
+                    tmp = pl.load(tmp_in, [0, 0], [2, 32], valid_shape=[tmp_rows, 32])
                     result = pl.tile.rem(lhs_tile, rhs_tile, tmp)
                     return pl.store(result, [0, 0], out)
 
@@ -1846,14 +1936,14 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[8, 64], pl.FP32],
                     rhs: pl.Tensor[[8, 64], pl.FP32],
-                    tmp_in: pl.Tensor[[2, 64], pl.FP32],
-                    out: pl.Tensor[[8, 64], pl.FP32],
+                    tmp_in: pl.Tensor[[2, 80], pl.FP32],
+                    out: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
                     src_cols: pl.Scalar[pl.INDEX],
                     tmp_cols: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[8, 64], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [8, 64], valid_shape=[8, src_cols])
                     rhs_tile = pl.load(rhs, [0, 0], [8, 64], valid_shape=[8, src_cols])
-                    tmp = pl.load(tmp_in, [0, 0], [2, 64], valid_shape=[2, tmp_cols])
+                    tmp = pl.load(tmp_in, [0, 0], [2, 80], valid_shape=[2, tmp_cols])
                     result = pl.tile.rem(lhs_tile, rhs_tile, tmp)
                     return pl.store(result, [0, 0], out)
 
@@ -1861,7 +1951,7 @@ class TestRemainderFamilyCodegen:
             match = "tmp valid columns"
 
         with pytest.raises(ValueError, match=match):
-            self._generate_mlir(program_cls, BackendType.Ascend910B)
+            self._generate_mlir(program_cls, BackendType.Ascend910)
         assert "pto." in self._generate_mlir(program_cls, BackendType.Ascend950)
 
     @pytest.mark.parametrize("op_name", ["rem", "rems"])
@@ -1875,7 +1965,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[2, 16], pl.FP32],
                     rhs: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[2, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
                 ) -> pl.Tensor[[2, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [2, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -1892,7 +1982,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[2, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
                 ) -> pl.Tensor[[2, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [2, 16])
                     result = pl.tile.rems(src_tile, 3.0, src_tile)
@@ -1901,7 +1991,7 @@ class TestRemainderFamilyCodegen:
             program_cls = ExactAliasRemsProgram
 
         with pytest.raises(ValueError, match="tmp not to overlap source operand 0"):
-            self._generate_mlir(program_cls, BackendType.Ascend910B)
+            self._generate_mlir(program_cls, BackendType.Ascend910)
         assert "pto." in self._generate_mlir(program_cls, BackendType.Ascend950)
 
     def test_a2a3_rem_rejects_overlapping_tmp_subview(self):
@@ -1912,7 +2002,7 @@ class TestRemainderFamilyCodegen:
                 self,
                 base_in: pl.Tensor[[2, 24], pl.FP32],
                 rhs: pl.Tensor[[2, 16], pl.FP32],
-                out: pl.Tensor[[2, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
             ) -> pl.Tensor[[2, 16], pl.FP32]:
                 base = pl.load(base_in, [0, 0], [2, 24])
                 rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -1922,7 +2012,34 @@ class TestRemainderFamilyCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="tmp not to overlap source operand 0"):
-            self._generate_mlir(Program, BackendType.Ascend910B)
+            self._generate_mlir(Program, BackendType.Ascend910)
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("dtype", [pl.INT32, pl.FP32])
+    @pytest.mark.parametrize("rhs_offset", [0, 8], ids=["same-view", "partial-overlap"])
+    def test_remainder_source_alias_contract(self, backend_type, dtype, rhs_offset):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[2, 24], dtype],
+                out: pl.Out[pl.Tensor[[2, 16], dtype]],
+                source_after: pl.Out[pl.Tensor[[2, 16], dtype]],
+            ) -> tuple[pl.Tensor[[2, 16], dtype], pl.Tensor[[2, 16], dtype]]:
+                base = pl.load(source, [0, 0], [2, 24])
+                a = pl.tile.slice(base, [2, 16], [0, 0])
+                b = pl.tile.slice(base, [2, 16], [0, rhs_offset])
+                tmp = pl.tile.create([2, 64], dtype=dtype, target_memory=pl.MemorySpace.Vec)
+                value = pl.tile.rem(a, b, tmp)
+                out = pl.store(value, [0, 0], out)
+                source_after = pl.store(a, [0, 0], source_after)
+                return out, source_after
+
+        # The ISA never writes TREM sources, so overlapping sources are legal.
+        mlir = self._generate_mlir(Program, backend_type)
+        assert "pto.trem " in mlir
+        assert "pto.tcvt " not in mlir
 
     def test_a2a3_rem_rejects_tmp_aliasing_rhs(self):
         @pl.program
@@ -1932,7 +2049,7 @@ class TestRemainderFamilyCodegen:
                 self,
                 lhs: pl.Tensor[[2, 16], pl.FP32],
                 rhs: pl.Tensor[[2, 16], pl.FP32],
-                out: pl.Tensor[[2, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
             ) -> pl.Tensor[[2, 16], pl.FP32]:
                 lhs_tile = pl.load(lhs, [0, 0], [2, 16])
                 rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -1940,16 +2057,96 @@ class TestRemainderFamilyCodegen:
                 return pl.store(result, [0, 0], out)
 
         with pytest.raises(ValueError, match="tmp not to overlap source operand 1"):
-            self._generate_mlir(Program, BackendType.Ascend910B)
+            self._generate_mlir(Program, BackendType.Ascend910)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        "op_name,dtype,width,high_precision,required_cols",
+        [
+            ("rem", pl.FP32, 64, False, 80),
+            ("rems", pl.FP32, 64, False, 80),
+            # INT32 keeps three (TREM) or two (TREMS) data areas in tmp.
+            ("rem", pl.INT32, 64, False, 208),
+            ("rems", pl.INT32, 64, False, 144),
+            ("rem", pl.FP32, 64, True, 912),
+            ("rem", pl.FP32, 128, True, 1680),
+            ("rem", pl.FP32, 256, True, 3344),
+            ("rem", pl.FP32, 576, True, 6880),  # Nine vectors share an eight-vector compensation batch.
+        ],
+    )
+    @pytest.mark.parametrize("shortfall", [0, 1])
+    def test_a2a3_remainder_scratch_workspace(
+        self, tmp_path, capfd, op_name, dtype, width, high_precision, required_cols, shortfall
+    ):
+        # A one-column shortfall must fail even when physical UB padding would
+        # supply those bytes: PTO-ISA also checks tmp's valid column extent.
+        scratch_cols = required_cols - shortfall
+        is_rem = op_name == "rem"
+        scratch_rows = 2 if is_rem else 1
+        scalar = 3 if dtype == pl.INT32 else 3.0
+
+        if is_rem:
+
+            @pl.program
+            class RemProgram:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    lhs: pl.Tensor[[4, width], dtype],
+                    rhs: pl.Tensor[[4, width], dtype],
+                    out: pl.Out[pl.Tensor[[4, width], dtype]],
+                ) -> pl.Tensor[[4, width], dtype]:
+                    a = pl.load(lhs, [0, 0], [4, width])
+                    b = pl.load(rhs, [0, 0], [4, width])
+                    tmp = pl.tile.create(
+                        [scratch_rows, scratch_cols], dtype=dtype, target_memory=pl.MemorySpace.Vec
+                    )
+                    value = pl.tile.rem(a, b, tmp, high_precision=high_precision)
+                    return pl.store(value, [0, 0], out)
+
+            program_cls = RemProgram
+
+        else:
+
+            @pl.program
+            class RemsProgram:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    lhs: pl.Tensor[[4, width], dtype],
+                    out: pl.Out[pl.Tensor[[4, width], dtype]],
+                ) -> pl.Tensor[[4, width], dtype]:
+                    a = pl.load(lhs, [0, 0], [4, width])
+                    tmp = pl.tile.create(
+                        [scratch_rows, scratch_cols], dtype=dtype, target_memory=pl.MemorySpace.Vec
+                    )
+                    value = pl.tile.rems(a, scalar, tmp)
+                    return pl.store(value, [0, 0], out)
+
+            program_cls = RemsProgram
+
+        if shortfall:
+            with pytest.raises(ValueError, match=r"tmp (physical|valid) columns"):
+                self._generate_mlir(program_cls)
+        else:
+            mlir = self._generate_mlir(program_cls)
+            assert ("pto.trem " if op_name == "rem" else "pto.trems ") in mlir
+            if high_precision:
+                assert "#pto<rem_precision high_precision>" in mlir
+                assert "[HighPrecisionIgnored]" not in capfd.readouterr().err
+            if find_ptoas_binary() is None:
+                pytest.skip("PTOAS is not available")
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert ("  TREM" if is_rem else "  TREMS") in cpp
 
 
 class TestTileReadWriteOffsetCodegen:
-    """Tests verifying tile.read/write multi-dimensional indices generate correct flat offsets."""
+    """Scalar element offsets for tiles and GM tensor descriptors."""
 
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -1958,6 +2155,87 @@ class TestTileReadWriteOffsetCodegen:
         assert funcs, "Program has no functions"
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single)
+
+    @pytest.mark.parametrize(
+        ("layout", "steps", "expected_offset"),
+        [("ND", [2, 2], 18), ("ND", [1, 1], 9), ("DN", [2, 1], 10)],
+    )
+    def test_tensor_window_scalar_read_write_and_alias(self, tmp_path, layout, steps, expected_offset):
+        program = pl.parse_program(f"""
+@pl.program
+class Window:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[8, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.{layout})],
+               condition: pl.Scalar[pl.INDEX]):
+        v = pl.tensor.view(x, [2, 3], offsets=[1, 1], steps={steps})
+        value = pl.tensor.read(v, [1, 1])
+        if condition == 1:
+            updated = pl.tensor.write(v, [1, 1], value)
+        else:
+            updated = v
+        after = pl.tensor.read(updated, [1, 1])
+        pl.tensor.write(updated, [0, 0], after)
+""")
+        mlir = self._generate_mlir(program)
+        base = re.search(r"(%\w+) = pto.addptr %arg0, %c9_index", mlir)
+        assert base is not None, mlir
+        # Both branches return the same descriptor. Scalar consumers use its
+        # adjusted GM pointer, and add only the coordinate displacement to it.
+        address = f"{base[1]}[%c{expected_offset}_index]"
+        assert mlir.count(f"pto.load {address}") == 2, mlir
+        assert re.search(r"pto.store %\w+, " + re.escape(address), mlir), mlir
+        assert f"{base[1]}[%c0_index]" in mlir
+        if find_ptoas_binary() is not None:
+            pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+    def test_tensor_window_dim_step_preserves_loaded_value(self, tmp_path):
+        @pl.program
+        class Window:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8, 8], pl.FP32]):
+                v = pl.tensor.view(x, [2, 2], steps=[pl.tensor.dim(x, 0) // 4, 1])
+                value = pl.tensor.read(v, [1, 1])
+                pl.tensor.write(x, [0, 0], value)
+
+        mlir = self._generate_mlir(Window)
+        load = re.search(r"(%\w+) = pto.load .* -> f32", mlir)
+        assert load is not None, mlir
+        assert f"pto.store {load[1]}, " in mlir, mlir
+        if find_ptoas_binary() is not None:
+            pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+    def test_tensor_window_scalar_read_with_runtime_step_and_index(self):
+        @pl.program
+        class Window:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[8, 8], pl.FP32], step: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX]
+            ):
+                v = pl.tensor.view(x, [2, 3], offsets=[1, 1], steps=[1, step])
+                value = pl.tensor.read(v, [1, col])
+                pl.tensor.write(x, [0, 0], value)
+
+        mlir = self._generate_mlir(Window)
+        product = re.search(r"(%\w+) = arith.muli %arg2, %arg1 : index", mlir)
+        assert product is not None, mlir
+        offset = re.search(rf"(%\w+) = arith.addi %c8_index, {product[1]} : index", mlir)
+        assert offset is not None, mlir
+        assert re.search(rf"pto.load %\w+\[{offset[1]}\]", mlir), mlir
+
+    def test_tensor_window_rank_one_bare_scalar_index(self):
+        @pl.program
+        class Window:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8], pl.FP32]):
+                v = pl.tensor.view(x, [3], offsets=[1], steps=[2])
+                value = pl.tensor.read(v, 1)
+                pl.tensor.write(x, 3, value)
+
+        mlir = self._generate_mlir(Window)
+        base = re.search(r"(%\w+) = pto.addptr %arg0, %c1_index", mlir)
+        assert base is not None, mlir
+        assert f"pto.load {base[1]}[%c2_index]" in mlir
+        assert re.search(r"pto.store %\w+, %arg0\[%c3_index\]", mlir), mlir
 
     def test_tile_read_constant_1d(self):
         """1D-like slice of 2D tile [1, 16], tile.read(t, [0, 3]) -> flat offset 3 -> pto.tgetval."""
@@ -1968,7 +2246,7 @@ class TestTileReadWriteOffsetCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 t: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [0, 3])
@@ -1988,7 +2266,7 @@ class TestTileReadWriteOffsetCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [1, 3])
@@ -2008,7 +2286,7 @@ class TestTileReadWriteOffsetCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [0, 0])
@@ -2029,7 +2307,7 @@ class TestTileReadWriteOffsetCodegen:
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
                 config: pl.Tensor[[2], pl.INT64],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 row: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2054,7 +2332,7 @@ class TestTileReadWriteOffsetCodegen:
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
                 config: pl.Tensor[[2], pl.INT64],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 row: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2100,17 +2378,21 @@ class TestTileReadWriteOffsetCodegen:
         )
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         mlir = codegen.PTOCodegen().generate(ir.Program([func], "dynamic_shape_tile_read_program", span))
 
         assert "pto.tgetval" in mlir, f"Expected pto.tgetval for tile.read, got:\n{mlir}"
-        assert "arith.muli" in mlir, f"Expected arith.muli for dynamic flat offset, got:\n{mlir}"
         assert "arith.addi" in mlir, f"Expected arith.addi for dynamic flat offset, got:\n{mlir}"
-        assert "%cols_idx = arith.index_cast" in mlir, f"Expected i64 shape dim cast to index, got:\n{mlir}"
-        assert "%cols_idx" in next(
-            (line for line in mlir.splitlines() if "arith.muli" in line and "flat_offset_mul" in line),
-            "",
-        ), f"Expected dynamic stride multiply to use the casted cols index, got:\n{mlir}"
+        # The tile descriptor and flat offset can use separate casts of the same shape argument.
+        ssa = r"%[\w.$-]+"
+        cols_indices = re.findall(rf"({ssa}) = arith\.index_cast %arg2 : i64 to index\b", mlir)
+        row_indices = re.findall(rf"({ssa}) = arith\.index_cast %arg3 : i64 to index\b", mlir)
+        assert cols_indices, f"Expected i64 cols shape dim cast to index, got:\n{mlir}"
+        mul = re.search(rf"%flat_offset_mul[\w.$-]* = arith\.muli ({ssa}), ({ssa}) : index\b", mlir)
+        assert mul, f"Expected arith.muli for dynamic flat offset, got:\n{mlir}"
+        assert mul[1] in row_indices and mul[2] in cols_indices, (
+            f"Expected dynamic stride multiply to use the casted row and cols indices, got:\n{mlir}"
+        )
 
     def test_tile_read_variable_2d_partial(self):
         """2D tile [1, 8], tile.read(t, [0, col]) with variable col -> arith.muli/arith.addi still emitted.
@@ -2126,7 +2408,7 @@ class TestTileReadWriteOffsetCodegen:
                 self,
                 src: pl.Tensor[[1, 8], pl.FP32],
                 config: pl.Tensor[[1], pl.INT64],
-                dst: pl.Tensor[[1, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 8], pl.FP32]],
             ) -> pl.Tensor[[1, 8], pl.FP32]:
                 t: pl.Tile[[1, 8], pl.FP32] = pl.load(src, [0, 0], [1, 8])
                 col: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2157,7 +2439,7 @@ class TestTileReadWriteOffsetCodegen:
                 self,
                 src: pl.Tensor[[1, 8], pl.FP32],
                 config: pl.Tensor[[1], pl.INT32],
-                out: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 offset: pl.Scalar[pl.INT32] = pl.read(config, [0])
                 ones: pl.Tile[[1, 8], pl.FP32] = pl.load(src, [0, 0], [1, 8])
@@ -2173,7 +2455,7 @@ class TestBroadcastOpsCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -2193,7 +2475,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2213,7 +2495,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2233,7 +2515,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2253,7 +2535,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2273,7 +2555,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2302,7 +2584,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row_vec_tensor: pl.Tensor[[16, 1], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row_vec_tensor, [0, 0], [16, 1])
@@ -2334,7 +2616,7 @@ class TestTileSliceCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -2353,7 +2635,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(src_tile, [16, 16], [0, 0])
@@ -2381,7 +2663,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 8], pl.FP32],
-                dst: pl.Tensor[[16, 1], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
             ) -> pl.Tensor[[16, 1], pl.FP32]:
                 local: pl.Tile[[16, 8], pl.FP32] = pl.load(src, [0, 0], [16, 8])
                 head: pl.Tile[[16, 1], pl.FP32] = pl.tile.slice(local, [16, 1], [0, 1])
@@ -2454,7 +2736,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2474,7 +2756,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2494,7 +2776,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2514,7 +2796,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2578,7 +2860,7 @@ class TestTileSliceCodegen:
                 self,
                 x: pl.Tensor[[16, 128], pl.FP32],
                 gamma: pl.Tensor[[1, 64], pl.FP32],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 t: pl.Tile[[16, 128], pl.FP32] = pl.load(x, [0, 0], [16, 128])
                 gamma_t: pl.Tile[[1, 64], pl.FP32] = pl.load(gamma, [0, 0], [1, 64])
@@ -2636,7 +2918,7 @@ class TestTileSliceCodegen:
                 x: pl.Tensor[[16, 32], pl.FP32],
                 gamma: pl.Tensor[[1, 32], pl.FP32],
                 row: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[1, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 t: pl.Tile[[16, 32], pl.FP32] = pl.load(x, [0, 0], [16, 32])
                 gamma_t: pl.Tile[[1, 32], pl.FP32] = pl.load(gamma, [0, 0], [1, 32])
@@ -2663,7 +2945,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
-                dst: pl.Tensor[[1, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
@@ -2679,7 +2961,8 @@ class TestTileSliceCodegen:
             f"subview sizes attribute must be [1, 32], got:\n{subview_lines}"
         )
 
-    def test_tile_slice_codegen_with_valid_shape(self):
+    @pytest.mark.parametrize("valid_dtype", [pl.INDEX, pl.INT64])
+    def test_tile_slice_codegen_with_valid_shape(self, valid_dtype):
         """tile.slice(..., valid_shape=...) emits a single pto.subview with a `valid [...]` clause.
 
         tile.slice is a pure view; the explicit valid_shape is encoded directly
@@ -2696,8 +2979,8 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
-                valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                valid_cols: pl.Scalar[valid_dtype],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(
@@ -2710,10 +2993,10 @@ class TestTileSliceCodegen:
         assert len(subview_lines) == 1, (
             f"tile.slice with valid_shape should emit exactly one pto.subview, got:\n{mlir}"
         )
-        assert "valid [" in subview_lines[0], (
-            f"pto.subview should carry a `valid [...]` clause when valid_shape is explicit, got:\n"
-            f"{subview_lines[0]}"
-        )
+        valid = re.search(r"valid \[[^,]+, (%[\w.$-]+)\]", subview_lines[0])
+        assert valid, subview_lines[0]
+        if valid_dtype == pl.INT64:
+            assert re.search(rf"{re.escape(valid[1])} = arith.index_cast %\S+ : i64 to index", mlir)
         tmov_lines = [line for line in mlir.splitlines() if "pto.tmov" in line]
         assert not tmov_lines, "tile.slice must not emit pto.tmov (pure view), got:\n" + "\n".join(tmov_lines)
         set_vs_lines = [line for line in mlir.splitlines() if "pto.set_validshape" in line]
@@ -2744,7 +3027,7 @@ class TestTileSliceCodegen:
                 self,
                 src: pl.Tensor[[16, 64], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src_tile: pl.Tile[[16, 64], pl.FP32] = pl.load(src, [0, 0], [16, 64])
                 sliced: pl.Tile[[16, 64], pl.FP32] = pl.tile.slice(
@@ -2786,7 +3069,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[1, 512], pl.FP32],
-                dst: pl.Tensor[[4, 128], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 128], pl.FP32]],
             ) -> pl.Tensor[[4, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 512], pl.FP32] = pl.load(src, [0, 0], [1, 512])
                 reshaped: pl.Tile[[4, 128], pl.FP32] = pl.tile.reshape(tile_a, [4, 128])
@@ -2825,7 +3108,7 @@ class TestTileSliceCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 row_off: pl.Scalar[pl.INDEX],
                 col_off: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(src_tile, [16, 16], [row_off, col_off])
@@ -2862,7 +3145,7 @@ class TestTileSliceCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Tensor[[8, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
             ) -> pl.Tensor[[8, 8], pl.FP32]:
                 narrow_parent: pl.Tile[
                     [16, 16], pl.FP32, pl.MemorySpace.Vec, pl.TileView(valid_shape=[12, 12])
@@ -2886,16 +3169,13 @@ class TestTileSliceCodegen:
             f"valid [6,6] (min(size, valid - offset)) on the materialized result; got:\n{alloc_line}"
         )
 
-    def test_tile_slice_with_zero_valid_sentinel_parent_does_not_emit_zero_result_valid(self):
-        """Regression for issue #1507: subview must not emit static v_row=0, v_col=0
-        when the parent's IR carries the lane1 [0, 0] valid_shape sentinel.
+    @pytest.mark.parametrize("window_cols", [8, 32])
+    def test_tile_slice_with_zero_valid_sentinel_parent_does_not_emit_zero_result_valid(self, window_cols):
+        """Empty contiguous slices avoid static zero masks; strided ones diagnose.
 
-        The parent's static type string always renders v_row=?, v_col=? (per
-        ExtractTileTypeInfo in pto_type_utils.cpp), so PTOAS infers the
-        subview's result valid from the slice's `sizes`. Our inference must
-        align — reading the parent's tile_view_.valid_shape (which can be the
-        sentinel [0, 0] after SplitVectorKernel's WithZeroValidShape) would
-        produce v_row=0, v_col=0 that PTOAS rejects.
+        The lane1 [0, 0] sentinel must survive as initialized dynamic validity.
+        A column-cropped multi-row subview retains its parent's physical pitch,
+        so emitting a descriptor reshape for it is not supported by PTOAS.
         """
 
         @pl.program
@@ -2903,15 +3183,22 @@ class TestTileSliceCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Tensor[[16, 8], pl.FP32],
-            ) -> pl.Tensor[[16, 8], pl.FP32]:
+                dst: pl.Out[pl.Tensor[[16, window_cols], pl.FP32]],
+            ) -> pl.Tensor[[16, window_cols], pl.FP32]:
                 sentinel_tile: pl.Tile[
                     [16, 32], pl.FP32, pl.MemorySpace.Vec, pl.TileView(valid_shape=[0, 0])
                 ] = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
-                sliced: pl.Tile[[16, 8], pl.FP32] = pl.tile.slice(sentinel_tile, [16, 8], [0, 0])
+                sliced: pl.Tile[[16, window_cols], pl.FP32] = pl.tile.slice(
+                    sentinel_tile, [16, window_cols], [0, 0]
+                )
                 return pl.store(sliced, [0, 0], dst)
 
+        if window_cols < 32:
+            with pytest.raises(ValueError, match="contiguous slice ancestry"):
+                self._generate_mlir(Prog)
+            return
         mlir = self._generate_mlir(Prog)
+        assert "pto.set_validshape %slice_empty" in mlir, mlir
         subview_lines = [line for line in mlir.splitlines() if "pto.subview" in line]
         assert subview_lines, f"no pto.subview line emitted; got:\n{mlir}"
         result_type = subview_lines[0].split("->", 1)[-1]
@@ -2925,7 +3212,7 @@ class TestTileSliceCodegen:
         InCore (AIC/AIV) leaf function, skipping the Group/orchestration wrapper that
         a mixed (cube+vector) kernel splits into (those are not PTOCodegen targets)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
         return "\n".join(
             codegen.PTOCodegen().generate(ir.Program([func], func.name, optimized.span))
@@ -2944,7 +3231,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 64], pl.FP32],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src_mat = pl.tile.load(src, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
                 sliced = pl.tile.slice(src_mat, [16, 64], [16, 0])
@@ -2962,19 +3249,355 @@ class TestTileSliceCodegen:
 
 
 class TestTileAssembleCodegen:
-    """Tests for tile.assemble PTO code generation (pto.subview + pto.tmov).
+    """Tests for destination preservation and target-specific tile insertion."""
 
-    tile.assemble lowers to:
-      1. (optional) pto.tmov target → dst when buffer reuse did not merge them.
-      2. %dst_view = pto.subview %dst[row, col] sizes [...] : ... -> ...
-      3. pto.tmov ins(%src) outs(%dst_view)
-    The historical pto.tinsert copy op is no longer emitted.
-    """
+    def _nz_vec_mat_program(
+        self,
+        offsets=((16, 0),),
+        valid_shape=(16, 256),
+        result_base="l1",
+        dtype="BF16",
+        source_cols=256,
+        *,
+        function_type="AIV",
+        before_insert="",
+        loop_update="",
+    ):
+        """Explicit storage isolates instruction selection from memory planning."""
+        layout = "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512"
+        element_bytes = getattr(pl, dtype).get_byte()
+        source_bytes = 16 * source_cols * element_bytes
+        target_type = (
+            f'pl.Tile[[128, 256], pl.{dtype}, pl.MemRef("l1", 0, {128 * 256 * element_bytes}), '
+            f"pl.Mem.Mat, pl.TileView({layout})]"
+        )
+        result_type = target_type.replace('"l1"', f'"{result_base}"')
+        source_type = (
+            f'pl.Tile[[16, {source_cols}], pl.{dtype}, pl.MemRef("ub", 0, {source_bytes}), '
+            f"pl.Mem.Vec, pl.TileView({layout}, valid_shape={list(valid_shape)})]"
+        )
+        # Distinct SSA results reuse the same Mat allocation across all writes.
+        writes = []
+        target = "target"
+        for index, (row, col) in enumerate(offsets):
+            result = f"result_{index}"
+            writes.append(
+                f"        {result}: {result_type} = pl.tile.assemble({target}, source, [{row}, {col}])"
+            )
+            target = result
+        body = before_insert + "\n".join(writes) + "\n"
+        if loop_update:
+            body = "        for i in pl.range(2):\n" + textwrap.indent(body + loop_update, "    ")
+        return pl.parse_program(
+            "@pl.program\n"
+            "class Repro:\n"
+            f"    @pl.function(type=pl.FunctionType.{function_type})\n"
+            "    def kernel(self, width: pl.Scalar[pl.INDEX]):\n"
+            f"        target: {target_type} = pl.tile.create([128, 256], dtype=pl.{dtype}, "
+            "target_memory=pl.Mem.Mat)\n"
+            f"        source: {source_type} = pl.tile.create([16, {source_cols}], dtype=pl.{dtype}, "
+            "target_memory=pl.Mem.Vec)\n" + body
+        )
+
+    @pytest.mark.parametrize(
+        ("before", "loop_update"),
+        [
+            ("        narrowed = pl.tile.set_validshape(source, 16, 255)\n", ""),
+            ("        narrowed = pl.tile.set_validshape(source, 16, width)\n", ""),
+            ("        narrowed = pl.tile.set_validshape(source, width, 1)\n", ""),
+            (
+                "        if width > 0:\n"
+                "            pl.tile.set_validshape(source, 16, 255)\n"
+                "        else:\n"
+                "            pl.tile.set_validshape(source, 16, 128)\n",
+                "",
+            ),
+            ("", "        narrowed = pl.tile.set_validshape(source, 16, 255)\n"),
+        ],
+        ids=["original_alias", "dynamic_width", "dynamic_rows", "branch", "loop_backedge"],
+    )
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    @pytest.mark.parametrize("dtype, block_cols", [("BF16", 16), ("FP32", 8)])
+    def test_a5_nz_insert_rejects_unsafe_descriptor_updates(
+        self, before, loop_update, planner, dtype, block_cols
+    ):
+        """An old IR alias must not conceal the source handle's live width."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(before_insert=before, loop_update=loop_update, dtype=dtype)
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        with pytest.raises(ValueError, match=rf"every valid column update.*multiple of {block_cols}"):
+            codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_a5_bf16_nz_insert_assignment_descriptor_identity(self, planner):
+        """Equal storage alone is not proof of shared mutable descriptor validity."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            before_insert="        alias = source\n"
+            "        narrowed = pl.tile.set_validshape(alias, 16, 255)\n"
+        )
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        if planner == passes.MemoryPlanner.PTOAS:
+            # Address-free codegen shares one handle, so the old source sees 255.
+            with pytest.raises(ValueError, match="every valid column update.*multiple of 16"):
+                codegen.PTOCodegen().generate(optimized, emit_tile_addr=False)
+        else:
+            # Baked-address codegen creates two descriptors over the same bytes.
+            mlir = codegen.PTOCodegen().generate(optimized)
+            update = re.search(r"pto.set_validshape (%\w+),", mlir)
+            insert = re.search(r"pto.tinsert ins\((%\w+),", mlir)
+            assert update is not None and insert is not None, mlir
+            assert update[1] != insert[1]
+            for handle in (update[1], insert[1]):
+                assert f"{handle} = pto.alloc_tile" in mlir
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dtype, updated_width", [("BF16", 128), ("BF16", 256), ("FP32", 8)])
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_a5_nz_insert_accepts_aligned_descriptor_updates(self, tmp_path, dtype, updated_width, planner):
+        """Aligned shared-handle updates remain valid through the default pipeline."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            dtype=dtype,
+            before_insert=f"        narrowed = pl.tile.set_validshape(source, 16, {updated_width})\n",
+        )
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        assert "pto.kernel_kind<vector>" in mlir
+        assert "pto.set_validshape" in mlir and "pto.tinsert" in mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TINSERT(" in cpp
+
+    def test_a5_bf16_nz_insert_ignores_other_descriptor_updates(self):
+        """An unrelated mutable descriptor cannot taint the insert's source."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            before_insert="        other = pl.tile.create([16, 256], dtype=pl.BF16)\n"
+            "        pl.tile.set_validshape(other, 16, 255)\n"
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert "pto.set_validshape" in mlir and "pto.tinsert" in mlir
+
+    @pytest.mark.parametrize("vector_work", [False, True])
+    @pytest.mark.parametrize("dtype", ["BF16", "FP32"])
+    def test_a5_nz_insert_rejects_automatic_mixed_expansion(self, vector_work, dtype):
+        """Both shared inputs and a vector-produced source must avoid AIC placement."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            function_type="InCore",
+            dtype=dtype,
+            before_insert="        source = pl.tile.add(source, source)\n" if vector_work else "",
+        )
+        with pytest.raises(ValueError, match=rf"A5 {dtype} NZ.*use an explicit FunctionType.AIV"):
+            PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+
+    def test_a5_bf16_nz_insert_rejects_explicit_aic(self):
+        """The emitter also rejects callers that bypass mixed-core expansion."""
+        backend.set_backend_type(BackendType.Ascend950)
+        with pytest.raises(ValueError, match="requires an explicit FunctionType.AIV"):
+            codegen.PTOCodegen().generate(self._nz_vec_mat_program(function_type="AIC"))
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dtype", ["FP32", "BF16"])
+    @pytest.mark.parametrize(
+        "valid_shape,col_offset", [((0, 128), 0), ((16, 0), 0), ((0, 0), 0), ((0, 1), 1)]
+    )
+    def test_a5_nz_vec_mat_assemble_skips_empty_window(self, tmp_path, dtype, valid_shape, col_offset):
+        """An empty source preserves the Mat tile even at an unaligned offset."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(((16, col_offset),), valid_shape, dtype=dtype, source_cols=128)
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert all(op not in mlir for op in ("pto.tinsert", "pto.tmov", "pto.subview")), mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TINSERT(" not in cpp
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    @pytest.mark.parametrize(
+        "valid_shape,before_insert,loop_update",
+        [
+            ((16, 0), "        if width > 0:\n            pl.tile.set_validshape(source, 16, 128)\n", ""),
+            ((0, 1), "", "        pl.tile.set_validshape(source, 16, 128)\n"),
+            ((16, 128), "        if width > 0:\n            pl.tile.set_validshape(source, 0, 1)\n", ""),
+            ((16, 128), "        if width > 0:\n            pl.tile.set_validshape(source, 0, width)\n", ""),
+        ],
+        ids=["reopen_branch", "reopen_backedge", "empty_unaligned", "empty_dynamic_width"],
+    )
+    def test_a5_nz_vec_mat_assemble_checks_live_empty_window(
+        self, tmp_path, planner, valid_shape, before_insert, loop_update
+    ):
+        """Only the live, nonempty window needs a whole number of NZ panels."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            valid_shape=valid_shape,
+            dtype="FP32",
+            before_insert=before_insert,
+            loop_update=loop_update,
+        )
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        update = re.search(r"pto.set_validshape (%\w+),", mlir)
+        assert update and f"pto.get_validshape {update[1]} :" in mlir
+        assert re.search(rf"scf\.if %\w+ \{{\s*pto\.tinsert ins\({update[1]},", mlir), mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "GetValidRow()" in cpp and "GetValidCol()" in cpp and "TINSERT(" in cpp
+
+    def test_a5_nz_empty_source_ignores_unrelated_descriptor_update(self):
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            ((16, 1),),
+            (16, 0),
+            dtype="FP32",
+            source_cols=128,
+            before_insert="        other = pl.tile.create([16, 128], dtype=pl.FP32)\n"
+            "        pl.tile.set_validshape(other, 16, 64)\n",
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert "pto.set_validshape" in mlir and "pto.tinsert" not in mlir
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        ("offsets", "valid_shape", "source_cols"),
+        [
+            (((16, 0),), (16, 256), 256),
+            (tuple((row, 0) for row in range(0, 128, 16)), (16, 256), 256),
+            (((16, 0),), (16, 128), 256),
+            (((16, 16),), (16, 128), 128),
+        ],
+        ids=["single", "eight_chunks", "narrow_valid_columns", "column_offset"],
+    )
+    def test_a5_bf16_nz_vec_mat_assemble_ptoas(self, tmp_path, offsets, valid_shape, source_cols):
+        """Issue #3458: insert directly into the parent Mat tile, retaining NZ pitch."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(offsets, valid_shape, source_cols=source_cols)
+        mlir = codegen.PTOCodegen().generate(program)
+        inserts = [line for line in mlir.splitlines() if "pto.tinsert" in line]
+        assert len(inserts) == len(offsets), mlir
+        assert "pto.subview" not in mlir
+        assert "pto.tmov" not in mlir
+        # No private result allocations or preservation copies: all writes use
+        # the original target and source, including the eight-insertion chain.
+        assert mlir.count("pto.alloc_tile") == 2
+        constants = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", mlir))
+        source_valid = re.search(r"%source = pto.alloc_tile .*valid_col = (%\w+)", mlir)
+        assert source_valid is not None, mlir
+        assert int(constants[source_valid[1]]) == valid_shape[1]
+        for line, (row, col) in zip(inserts, offsets):
+            operands = re.search(r"ins\(%source, (%\w+), (%\w+) :", line)
+            assert operands is not None, line
+            assert int(constants[operands[1]]) == row
+            assert int(constants[operands[2]]) == col
+            assert "outs(%target : !pto.tile_buf<loc=mat, dtype=bf16, rows=128, cols=256" in line
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert cpp.count("TINSERT(") == len(offsets)
+        assert "TMOV(" not in cpp
+
+    def _generate_fp32_nz_insert(self, source_shape, target_shape, offset, *, padded=False):
+        nz = "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major"
+        compact = ", compact=pl.CompactMode.row_plus_one" if padded else ""
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        target: pl.Tile[{target_shape}, pl.FP32, pl.Mem.Mat, pl.TileView({nz})] = pl.tile.create(
+            {target_shape}, pl.FP32, target_memory=pl.Mem.Mat)
+        source: pl.Tile[{source_shape}, pl.FP32, pl.Mem.Vec, pl.TileView({nz}{compact})] = pl.tile.create(
+            {source_shape}, pl.FP32, target_memory=pl.Mem.Vec)
+        target = pl.tile.assemble(target, source, {offset})
+""")
+        backend.set_backend_type(BackendType.Ascend950)
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        return codegen.PTOCodegen().generate(optimized)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("padded", [False, True], ids=["dense", "row_plus_one"])
+    @pytest.mark.parametrize("cols, col_offset", [(512, 0), (8, 8)])
+    def test_a5_fp32_nz_vec_mat_assemble_ptoas(self, tmp_path, padded, cols, col_offset):
+        mlir = self._generate_fp32_nz_insert([16, cols], [32, 512], [16, col_offset], padded=padded)
+        assert "pto.subview" not in mlir and "pto.tmov" not in mlir
+        (insert,) = [line for line in mlir.splitlines() if "pto.tinsert" in line]
+        assert re.search(rf"ins\(%source\w*, %c16_index, %c{col_offset}_index :", insert)
+        source, target = insert.split("outs(")
+        assert f"loc=vec, dtype=f32, rows=16, cols={cols}," in source
+        assert ("compact=2" in source) == padded
+        assert re.match(r"%target\w* : !pto\.tile_buf<loc=mat, dtype=f32, rows=32, cols=512,", target)
+        assert "compact=2" not in target
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert cpp.count("TINSERT(") == 1
+        assert ("CompactMode::RowPlusOne" in cpp) == padded
+
+    @pytest.mark.parametrize("col_offset", [65528, 65536])
+    def test_a5_fp32_nz_insert_offset_fits_uint16(self, col_offset):
+        # A single-row Mat can fit in L1 even when its column offset would wrap in EmitC.
+        if col_offset == 65528:
+            assert "pto.tinsert" in self._generate_fp32_nz_insert([1, 8], [1, 65544], [0, col_offset])
+        else:
+            with pytest.raises(ValueError, match="TINSERT offset 1 to fit uint16"):
+                self._generate_fp32_nz_insert([1, 8], [1, 65544], [0, col_offset])
+
+    @pytest.mark.parametrize("panels", [4095, 4096])
+    def test_a5_fp32_nz_insert_burst_count(self, panels):
+        shape = [1, panels * 8]
+        if panels == 4095:
+            assert "pto.tinsert" in self._generate_fp32_nz_insert(shape, shape, [0, 0])
+        else:
+            with pytest.raises(ValueError, match="4095 NZ panels"):
+                self._generate_fp32_nz_insert(shape, shape, [0, 0])
+
+    def test_a5_bf16_nz_vec_mat_assemble_requires_target_reuse(self):
+        """A fresh Mat result cannot preserve the target through a Mat->Mat copy."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(result_base="separate_l1")
+        with pytest.raises(ValueError, match="BF16 NZ Vec->Mat.*reuse the Mat target"):
+            codegen.PTOCodegen().generate(program)
+
+    @pytest.mark.parametrize("valid_columns", [127, 255])
+    def test_a5_bf16_nz_vec_mat_assemble_rejects_unaligned_valid_columns(self, valid_columns):
+        """NZ block copies must not overwrite columns beyond the valid window."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(valid_shape=(16, valid_columns))
+        with pytest.raises(ValueError, match="BF16 NZ Vec->Mat.*multiple of 16"):
+            codegen.PTOCodegen().generate(program)
+
+    @pytest.mark.parametrize("dtype, block_cols", [("BF16", 16), ("FP32", 8)])
+    def test_a5_nz_vec_mat_assemble_rejects_unaligned_column_offset(self, dtype, block_cols):
+        """A block-aligned width cannot compensate for a shifted NZ column block."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(((16, 1),), (16, 128), source_cols=128, dtype=dtype)
+        with pytest.raises(ValueError, match=rf"{dtype} NZ Vec->Mat.*multiple of {block_cols}"):
+            codegen.PTOCodegen().generate(program)
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("dtype", ["BF16", "FP32", "FP16"])
+    def test_nz_vec_mat_assemble_tinsert_scope(self, backend_type, dtype):
+        """The new selection must not broaden A2/A3 or other dtype contracts."""
+        backend.set_backend_type(backend_type)
+        mlir = codegen.PTOCodegen().generate(self._nz_vec_mat_program(dtype=dtype))
+        selected = backend_type == BackendType.Ascend950 and dtype in ("BF16", "FP32")
+        assert ("pto.tinsert" in mlir) == selected
 
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -2985,7 +3608,7 @@ class TestTileAssembleCodegen:
         return codegen_instance.generate(single)
 
     def test_tile_assemble_codegen(self):
-        """tile.assemble lowers to pto.subview + pto.tmov, never pto.tinsert."""
+        """ND Vec insertion keeps the destination pitch through pto.tinsert."""
 
         @pl.program
         class Prog:
@@ -3002,33 +3625,94 @@ class TestTileAssembleCodegen:
                 return pl.store(result, [0, 0], out)
 
         mlir = self._generate_mlir(Prog)
-        assert "pto.tinsert" not in mlir, f"tile.assemble no longer emits pto.tinsert, got:\n{mlir}"
-        # Exactly one pto.subview should carve out the destination window.
-        subview_lines = [line.strip() for line in mlir.splitlines() if "pto.subview" in line]
-        assert len(subview_lines) == 1, (
-            f"Expected one pto.subview for tile.assemble, got {len(subview_lines)}:\n"
-            + "\n".join(subview_lines)
-        )
-        sv = subview_lines[0]
-        assert "sizes [16, 64]" in sv, f"subview sizes must equal source shape: {sv}"
-        assert "valid [" in sv, f"subview must carry explicit valid operands: {sv}"
-        valid_clause = sv.split("valid [", 1)[1].split("]", 1)[0]
-        assert "%" in valid_clause, f"subview valid operands must be SSA/index values, got: {sv}"
-        assert "v_row=16" in sv and "v_col=64" in sv, (
-            f"subview result type must preserve the source tile valid_shape: {sv}"
-        )
-        # The actual data write is a pto.tmov from src into the subview SSA.
-        view_ssa = sv.split(" = ", 1)[0].strip()
-        assert any("pto.tmov" in line and f"outs({view_ssa}" in line for line in mlir.splitlines()), (
-            f"tile.assemble should pto.tmov into the subview SSA {view_ssa!r}, got:\n{mlir}"
-        )
+        insert_lines = [line for line in mlir.splitlines() if "pto.tinsert" in line]
+        assert len(insert_lines) == 1, mlir
+        source, destination = insert_lines[0].split("outs(")
+        assert "rows=16, cols=64" in source
+        assert "rows=16, cols=128" in destination
+        assert "pto.subview" not in mlir
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("dtype", [pl.FP32, pl.FP16, pl.BF16])
+    @pytest.mark.parametrize(
+        ("rows", "cols", "row_offset", "col_offset", "valid_rows", "valid_cols"),
+        [
+            (16, 512, 0, 128, 16, 128),
+            (16, 512, 0, 0, 16, 128),
+            (32, 512, 16, 128, 8, 96),
+            (16, 128, 0, 0, 16, 128),
+            (16, 512, 0, 1, 16, 128),
+        ],
+        ids=["columns", "zero_offset", "narrow_valid", "whole_tile", "unaligned_offset"],
+    )
+    def test_vec_assemble_ptoas(
+        self, tmp_path, backend_type, dtype, rows, cols, row_offset, col_offset, valid_rows, valid_cols
+    ):
+        """Issue #2717: a destination window must retain its parent's row pitch."""
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 128], dtype],
+                initial: pl.Tensor[[rows, cols], dtype],
+                out: pl.Out[pl.Tensor[[rows, cols], dtype]],
+            ) -> pl.Tensor[[rows, cols], dtype]:
+                source = pl.load(x, [0, 0], [16, 128], valid_shape=[valid_rows, valid_cols])
+                target = pl.load(initial, [0, 0], [rows, cols])
+                result = pl.assemble(target, source, [row_offset, col_offset])
+                return pl.store(result, [0, 0], out)
+
+        backend.set_backend_type(backend_type)
+        # Exercise the tile emitter even when a whole-tile copy is eligible for
+        # Buffer IR; runtime tests separately cover the default pipeline.
+        with passes.PassContext([], enable_buffer_ir=False):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
+        if backend_type == BackendType.Ascend910 and col_offset == 1:
+            # A5 supports unaligned insertion; A2/A3 would assert on device.
+            with pytest.raises(ValueError, match="32-byte-aligned column offset"):
+                codegen.PTOCodegen().generate(optimized)
+            return
+        mlir = codegen.PTOCodegen().generate(optimized)
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        # Checking only the logical subview types missed the failure: PTOAS
+        # restores the destination's physical dimensions before verifying TMOV.
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TINSERT(" in cpp
+
+    @pytest.mark.parametrize("dtype", [pl.INT8, pl.UINT8, pl.INT16, pl.INT32])
+    def test_integer_whole_tile_assemble_retains_tmov(self, tmp_path, dtype):
+        """Integer TMOVs must not inherit the narrower TINSERT type contract."""
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 128], dtype],
+                initial: pl.Tensor[[16, 128], dtype],
+                out: pl.Out[pl.Tensor[[16, 128], dtype]],
+            ) -> pl.Tensor[[16, 128], dtype]:
+                source = pl.load(x, [0, 0], [16, 128])
+                target = pl.load(initial, [0, 0], [16, 128])
+                result = pl.assemble(target, source, [0, 0])
+                return pl.store(result, [0, 0], out)
+
+        mlir = self._generate_mlir(Prog)
+        assert "pto.tinsert" not in mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TMOV(" in cpp
 
     def _generate_mlir_all_incore(self, program_cls) -> str:
         """Like ``_generate_mlir`` but concatenates PTOCodegen output for every
         InCore (AIC/AIV) leaf function, skipping the Group/orchestration wrapper that
         a mixed (cube+vector) kernel splits into (those are not PTOCodegen targets)."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
         return "\n".join(
             codegen.PTOCodegen().generate(ir.Program([func], func.name, optimized.span))
@@ -3230,7 +3914,7 @@ class TestFixpipeEpilogueCodegen:
     # an independent check on `EncodeFixpipePreQuant`'s bit layout.
     SCALE_WORD = 0x3A800000
 
-    def _generate_mlir_all_incore(self, program_cls, *, backend_type=BackendType.Ascend910B) -> str:
+    def _generate_mlir_all_incore(self, program_cls, *, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
         with ir.PassContext([], ir.VerificationLevel.BASIC):
@@ -3241,8 +3925,260 @@ class TestFixpipeEpilogueCodegen:
             if ir.is_incore_type(func.func_type)
         )
 
-    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910B, BackendType.Ascend950])
-    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type):
+    @pytest.mark.parametrize(
+        "layout,shape,arch",
+        [
+            ("NHWC", [1, 2, 16, 32], BackendType.Ascend950),
+            ("NCHW", [1, 32, 2, 16], BackendType.Ascend950),
+            ("NCDHW", [1, 32, 1, 2, 16], BackendType.Ascend950),
+            ("NC1HWC0", [1, 2, 2, 16, 16], BackendType.Ascend910),
+        ],
+    )
+    @pytest.mark.parametrize("per_column", [False, True])
+    def test_conv_store_preserves_destination_layout(self, layout, shape, arch, per_column, tmp_path):
+        scale = (
+            "pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)"
+            if per_column
+            else "0.5"
+        )
+        # Exercise both parameter and explicitly reshaped convolution views.
+        reshaped = layout == "NCHW" and not per_column
+        destination = "pl.tensor.view(out, shape=[1, 32, 1, 32])" if reshaped else "out"
+        view = (
+            "pl.TensorView(stride=[1536, 768, 48, 1], layout=pl.NHWC)" if layout == "NHWC" else f"pl.{layout}"
+        )
+        program = pl.parse_program(f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64],
+             out: pl.Out[pl.Tensor[{shape}, pl.FP16, {view}]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, {[0] * len(shape)}, {destination}, pre_quant={scale})
+""")
+        mlir = self._generate_mlir_all_incore(program, backend_type=arch)
+        assert f"#pto.conv_layout<{layout.lower()}>" in mlir
+        if reshaped:
+            assert (
+                sum(
+                    "pto.make_tensor_view" in line and "#pto.conv_layout<nchw>" in line
+                    for line in mlir.splitlines()
+                )
+                == 2
+            )
+        if find_ptoas_binary() is not None:
+            source = tmp_path / "store.pto"
+            output = tmp_path / "store.cpp"
+            source.write_text(mlir)
+            pto_arch = "a5" if arch == BackendType.Ascend950 else "a3"
+            pto_backend._run_ptoas(str(source), str(output), [f"--pto-arch={pto_arch}", "--pto-level=level3"])
+            cpp = output.read_text()
+            if layout == "NHWC":
+                assert "1536, 768, 48, 1>" in cpp
+            store = re.search(r"TSTORE(?:_FP|<[^\n]+>)\((\w+),", cpp)
+            assert store and f"Layout::{layout}> {store[1]} =" in cpp
+
+    @pytest.mark.parametrize(
+        "arch,layout,gm,window,offsets,error",
+        [
+            (BackendType.Ascend910, "NHWC", [1, 2, 16, 32], [1, 2, 16, 32], [0, 0, 0, 0], "target"),
+            (BackendType.Ascend950, "NCHW", [1, 32, 2, 32], [1, 16, 2, 16], [0, 0, 0, 0], "valid Acc"),
+            (BackendType.Ascend950, "NHWC", [1, 2, 32, 32], [1, 2, 16, 32], [0, 0, 0, 0], "full GM width"),
+            (BackendType.Ascend950, "NCHW", [1, 32, 2, 16], [1, 32, 2, 16], [0, 1, 0, 0], "exceeds"),
+        ],
+    )
+    def test_invalid_conv_store(self, arch, layout, gm, window, offsets, error):
+        source = f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, out: pl.Out[pl.Tensor[{gm}, pl.FP16, pl.{layout}]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, {offsets}, out, shapes={window}, pre_quant=0.5)
+"""
+        with pytest.raises((ValueError, InvalidOperationError), match=error):
+            self._generate_mlir_all_incore(pl.parse_program(source), backend_type=arch)
+
+    @pytest.mark.parametrize("per_column", [False, True])
+    def test_conv_store_preserves_window_and_runtime_scale(self, per_column):
+        scale = (
+            "pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)"
+            if per_column
+            else "control"
+        )
+        program = pl.parse_program(f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64], control: pl.Scalar[pl.UINT64],
+                  out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant={scale})
+""")
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        store = next(line for line in mlir.splitlines() if "pto.tstore ins(" in line)
+        assert "!pto.partition_tensor_view<1x32x2x16xf16" in store
+        if per_column:
+            assert re.search(r" fp %.*loc=scaling", store)
+        else:
+            assert re.search(r", %\w+ : i64\) outs", store)
+
+    def test_a5_per_column_extract_to_hif8(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.FP16],
+                y: pl.Tensor[[64, 32], pl.FP16],
+                scale: pl.Tensor[[1, 32], pl.UINT64],
+                weights: pl.Tensor[[32, 32], pl.HF8],
+                output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+            ):
+                a = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(y, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                words = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                fp = pl.tile.move(words, pl.Mem.Scaling)
+                window = pl.tile.extract(
+                    acc, 16, 0, [16, 32], target_memory=pl.Mem.Mat, dtype=pl.HF8, pre_quant=fp
+                )
+                w = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), pl.tile.move(w, pl.Mem.Right))
+                return pl.tile.store(result, [0, 0], output)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        extract = next(line for line in mlir.splitlines() if "pto.textract ins(" in line and " fp " in line)
+        assert "loc=acc, dtype=f32" in extract
+        assert "loc=scaling, dtype=ui64" in extract
+        assert "loc=mat, dtype=!pto.hif8" in extract
+
+    @pytest.fixture
+    def vector_fixpipe_program(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[32, 64], pl.INT8],
+                rhs: pl.Tensor[[64, 32], pl.INT8],
+                scale: pl.Tensor[[1, 32], pl.UINT64],
+                identity: pl.Tensor[[32, 32], pl.FP16],
+                gm: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+                out_mat: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+                out_window: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+                out_insert: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+            ):
+                fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
+                a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                gm = pl.tile.store(c, [0, 0], gm, pre_quant=fp, pre_relu=True)
+                c_mat = pl.tile.move(c, pl.Mem.Mat, dtype=pl.FP16, pre_quant=fp, pre_relu=True)
+                eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                copied = pl.tile.matmul(pl.tile.move(c_mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+                out_mat = pl.tile.store(copied, [0, 0], out_mat)
+                window = pl.tile.extract(
+                    c,
+                    16,
+                    16,
+                    [16, 16],
+                    target_memory=pl.Mem.Mat,
+                    dtype=pl.FP16,
+                    pre_quant=fp,
+                    pre_relu=True,
+                )
+                small_eye = pl.tile.extract(eye, 0, 0, [16, 16], target_memory=pl.Mem.Right)
+                result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), small_eye)
+                out_window = pl.tile.store(result, [0, 0], out_window)
+                mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.assemble(mat, c, [0, 0], pre_quant=fp, pre_relu=True)
+                product = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+                out_insert = pl.tile.store(product, [0, 0], out_insert)
+                return gm, out_mat, out_window, out_insert
+
+        return Prog
+
+    def test_a2a3_vector_fixpipe(self, vector_fixpipe_program):
+        mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend910)
+        assert re.search(r"pto\.tmov ins\(.*loc=acc.*loc=scaling", mlir)
+        assert re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+        assert re.search(r"pto\.textract ins\(.* fp %.*loc=scaling", mlir)
+
+    @pytest.mark.parametrize("columns", [256, 272, 512])
+    def test_a2a3_fbuf_capacity(self, columns):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, words: pl.Tensor[[1, columns], pl.INT64], out: pl.Out[pl.Tensor[[16, 32], pl.FP16]]
+            ):
+                packed = pl.tile.load(words, [0, 0], [1, columns], target_memory=pl.Mem.Mat)
+                acc = pl.tile.create([16, 32], pl.INT32, target_memory=pl.Mem.Acc)
+                return pl.tile.store(acc, [0, 0], out, pre_quant=pl.tile.move(packed, pl.Mem.Scaling))
+
+        if columns > 256:
+            with pytest.raises(
+                (pypto.Error, ValueError), match=r"Scaling buffer usage .* exceeds platform limit \(2048"
+            ):
+                self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend910)
+        else:
+            assert "pto.tstore" in self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend910)
+        assert "pto.tstore" in self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    def test_a5_vector_fixpipe_assembles(self, tmp_path, vector_fixpipe_program):
+        mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling.*reluPreMode", mlir), mlir
+        assert re.search(r"pto\.tmov ins\(.*loc=acc.*, %.*loc=scaling.*loc=mat.*reluPreMode", mlir), mlir
+        src = tmp_path / "vector_fixpipe.pto"
+        dst = tmp_path / "vector_fixpipe.cpp"
+        src.write_text(mlir)
+        ptoas = find_ptoas_binary()
+        if not ptoas:
+            pytest.skip("PTOAS is required for the vector FIXPIPE assembly check")
+        subprocess.run([ptoas, "--pto-arch=a5", "--pto-level=level3", str(src), "-o", str(dst)], check=True)
+        cpp = dst.read_text()
+        assert "TSTORE_FP" in cpp
+        assert "TEXTRACT_FP" in cpp
+        assert "TINSERT_FP" in cpp
+        assert "TMOV_FP" in cpp
+        assert "TileType::Scaling" in cpp
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_vector_fixpipe_distributed_store(self, backend_type):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[32, 64], pl.INT8],
+                rhs: pl.Tensor[[64, 32], pl.INT8],
+                scale: pl.Tensor[[1, 32], pl.UINT64],
+                out: pl.InOut[pld.DistributedTensor[[32, 32], pl.FP16]],
+            ):
+                fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
+                a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                return pl.tile.store(c, [0, 0], out, pre_quant=fp)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling", mlir), mlir
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize(
+        ("control", "word"),
+        [
+            ("1.0 / 1024", SCALE_WORD),
+            ("2", 0x40000000),
+            ("-2", 0xC0000000),
+            ("pl.const(0x3e800000, pl.INT64)", 0x3E800000),
+            ("pl.const(0x4000003e800001, pl.UINT64)", 0x4000003E800001),
+        ],
+    )
+    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type, control, word):
         """An INT32 accumulator dequantized into an FP16 Mat scratch, then read by
         a second matmul — the whole chain stays on the cube.
 
@@ -3276,13 +4212,21 @@ class TestFixpipeEpilogueCodegen:
                 )
                 return pl.tile.store(y, [0, 0], out)
 
-        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        # Substitute the DSL spelling at the same real Acc writeback site so this
+        # checks parsing and reprinting of both Python literals and typed words.
+        source, count = re.subn(r"pre_quant=[^,)]+", f"pre_quant={control}", ir.python_print(Prog), count=1)
+        assert count == 1
+        program = pl.parse_program(source)
+        printed = ir.python_print(program)
+        if control.startswith("pl.const"):
+            assert "pre_quant=pl.const(" in printed
+        reparsed = pl.parse_program(printed)
+        ir.assert_structural_equal(program, reparsed)
+        mlir = self._generate_mlir_all_incore(reparsed, backend_type=backend_type)
         tinserts = [line for line in mlir.splitlines() if "pto.tinsert" in line]
         assert len(tinserts) == 1, f"one Acc->Mat writeback expected, got {len(tinserts)}:\n{mlir}"
         line = tinserts[0]
-        assert f"arith.constant {self.SCALE_WORD} : i64" in mlir, (
-            f"pre_quant=1/1024 must encode as the FP32 bit pattern {self.SCALE_WORD:#x}:\n{mlir}"
-        )
+        assert f"arith.constant {word} : i64" in mlir, mlir
         assert "index, index pre_quant %" in line and " : i64)" in line, (
             f"pre_quant belongs inside ins(...) after the type list:\n{line}"
         )
@@ -3294,6 +4238,275 @@ class TestFixpipeEpilogueCodegen:
         assert "loc=acc, dtype=i32" in line and "loc=mat, dtype=f16" in line, (
             f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
         )
+
+    def test_folded_fp32_assemble_operand_roundtrips(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+                scale: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
+                target = pl.tile.assemble(target, acc, [0, 0], pre_quant=scale)
+
+        folded = passes.simplify()(Program)
+        replayed = pl.parse_program(folded.as_python())
+        ir.assert_structural_equal(folded, replayed)
+
+    @pytest.mark.parametrize(
+        ("dtype", "packing"),
+        [("FP32", "arith.bitcast"), ("INT64", None), ("UINT64", "ui64 to i64")],
+    )
+    def test_assemble_runtime_scalar_control(self, dtype, packing):
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            f"    def kernel(self, control: pl.Scalar[pl.{dtype}]):\n"
+            "        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)\n"
+            "        mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)\n"
+            "        mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=control)\n"
+        )
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tinsert ins\(.*pre_quant %\w+ : i64", mlir)
+        if packing:
+            assert packing in mlir
+        else:
+            assert "pre_quant %arg0 : i64" in mlir
+        assert ("arith.ori" in mlir) == (dtype == "FP32")
+
+    @pytest.mark.parametrize(
+        ("width", "offset", "accepted"),
+        [
+            (65568, "65536", False),
+            (65568, "col", False),
+            (65568, "65504", True),
+            (65568, "pl.const(65504, pl.UINT64)", True),
+            (65568, "(col % 2048) * 32", True),
+            (65536, "col", True),
+        ],
+    )
+    def test_scaled_assemble_offset_fits_native_tinsert(self, width, offset, accepted):
+        # A single-row NZ Mat can fit in L1 even when its column coordinate
+        # exceeds uint16. Prior EmitC truncated 65536 to zero on the device.
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[1, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               col: pl.Scalar[pl.INDEX]):
+        lhs = pl.tile.load(a, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(lhs, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
+        target: pl.Tile[[1, {width}], pl.INT8, pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)
+                        ] = pl.tile.create([1, {width}], pl.INT8, target_memory=pl.Mem.Mat)
+        target = pl.tile.assemble(target, acc, [0, {offset}], pre_quant=1.0)
+""")
+        if accepted:
+            assert "pto.tinsert" in self._generate_mlir_all_incore(
+                program, backend_type=BackendType.Ascend950
+            )
+        else:
+            with pytest.raises(ValueError, match="TINSERT offset 1 to fit uint16"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+
+    def test_scaled_assemble_rejects_an_unaligned_nz_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 64], pl.INT8, target_memory=pl.Mem.Mat)
+                target = pl.tile.assemble(target, acc, [0, 1], pre_quant=1.0)
+
+        with pytest.raises(ValueError, match="column offset aligned to 32 elements"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    @pytest.mark.parametrize(
+        ("destination", "scale", "valid_rows", "valid_cols", "expected"),
+        [
+            ("INT8", "0.5", 32, 16, "live Acc valid columns.*multiple of 32"),
+            ("FP16", "fp", 32, 17, "live Acc valid columns.*multiple of 16"),
+            ("FP16", "0.5", 16, 32, "live shape.*physical Acc rows"),
+            ("FP16", "fp", 32, 16, None),
+        ],
+    )
+    def test_scaled_assemble_checks_live_acc_valid_shape(
+        self, destination, scale, valid_rows, valid_cols, expected
+    ):
+        # The discarded set_validshape result and the original Acc share the
+        # descriptor observed by TINSERT, even though their IR types differ.
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], scales: pl.Tensor[[1, 32], pl.UINT64]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        acc = pl.tile.matmul(left, pl.tile.move(panel, pl.Mem.Right))\n"
+            "        scale_mat = pl.tile.load(scales, [0, 0], [1, 32], target_memory=pl.Mem.Mat)\n"
+            "        fp = pl.tile.move(scale_mat, pl.Mem.Scaling)\n"
+            f"        pl.tile.set_validshape(acc, {valid_rows}, {valid_cols})\n"
+            f"        mat = pl.tile.create([32, 64], pl.{destination}, target_memory=pl.Mem.Mat)\n"
+            f"        mat = pl.tile.assemble(mat, acc, [0, 32], pre_quant={scale})\n"
+        )
+        if expected:
+            with pytest.raises(ValueError, match=expected):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.set_validshape" in mlir and re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "after_insert",
+            "restored",
+            "other_branch",
+            "zero_iterations",
+            "one_iteration",
+            "loop_local",
+            "loop_backedge",
+            "loop_local_stale",
+        ],
+    )
+    def test_scaled_assemble_uses_reaching_acc_shape(self, order):
+        make_acc = "acc = pl.tile.matmul(left, right)\n"
+        insert = (
+            "mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)\n"
+            "mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)\n"
+            "result = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(mat, pl.Mem.Right))\n"
+            "out = pl.tile.store(result, [0, 0], out)\n"
+        )
+        narrow = "tail = pl.tile.set_validshape(acc, 16, 32)\nraw = pl.tile.store(tail, [0, 0], raw)\n"
+        restore = "pl.tile.set_validshape(acc, 32, 32)\n"
+        loop = "for _ in pl.range(2):\n"
+        body = {
+            "after_insert": make_acc + insert + narrow,
+            "restored": make_acc + narrow + restore + insert,
+            "other_branch": make_acc
+            + "if condition:\n"
+            + textwrap.indent(narrow, "    ")
+            + "else:\n"
+            + textwrap.indent(insert, "    "),
+            "zero_iterations": make_acc
+            + "for _ in pl.range(0):\n"
+            + textwrap.indent(narrow + insert, "    ")
+            + insert,
+            "one_iteration": make_acc + "for _ in pl.range(1):\n" + textwrap.indent(insert + narrow, "    "),
+            "loop_local": loop + textwrap.indent(make_acc + insert + narrow, "    "),
+            "loop_backedge": make_acc + loop + textwrap.indent(insert + narrow, "    "),
+            "loop_local_stale": loop + textwrap.indent(make_acc + narrow + insert, "    "),
+        }[order]
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], condition: pl.Scalar[pl.BOOL],\n"
+            "               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],\n"
+            "               raw: pl.Out[pl.Tensor[[32, 32], pl.INT32]]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        right = pl.tile.move(panel, pl.Mem.Right)\n" + textwrap.indent(body, "        ")
+        )
+        if order in ("loop_backedge", "loop_local_stale"):
+            with pytest.raises(ValueError, match="preserve the physical Acc rows"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.tinsert" in mlir
+            if order != "zero_iterations":
+                assert "pto.set_validshape" in mlir
+
+    def test_scaled_assemble_rejects_growing_past_the_verified_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                prefix = pl.tile.set_validshape(acc, 32, 16)
+                pl.tile.set_validshape(acc, 32, 32)
+                mat = pl.tile.create([32, 64], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.tile.assemble(mat, prefix, [0, 16], pre_quant=0.5)
+
+        with pytest.raises(ValueError, match="fit the verified insertion window"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    def test_scaled_assemble_separate_destination_requires_full_live_acc(self):
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self):
+                acc: pl.Tile[[32, 32], pl.INT32, pl.MemRef("acc", 0, 4096), pl.Mem.Acc] = pl.tile.create(
+                    [32, 32], pl.INT32, target_memory=pl.Mem.Acc
+                )
+                mat: pl.Tile[[32, 32], pl.FP16, pl.MemRef("first", 0, 2048), pl.Mem.Mat] = pl.tile.create(
+                    [32, 32], pl.FP16, target_memory=pl.Mem.Mat
+                )
+                pl.tile.set_validshape(acc, 32, 16)
+                _result: pl.Tile[[32, 32], pl.FP16, pl.MemRef("second", 0, 2048), pl.Mem.Mat] = (
+                    pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)
+                )
+
+        with pytest.raises(ValueError, match="requires a full-width Acc"):
+            codegen.PTOCodegen().generate(Prog)
+
+    @pytest.mark.parametrize("control_dtype", [pl.FP32, pl.INT64, pl.UINT64])
+    def test_runtime_scalar_store_controls(self, control_dtype):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                k: pl.Tensor[[32, 64], pl.INT8],
+                q: pl.Tensor[[64, 32], pl.INT8],
+                control: pl.Scalar[control_dtype],
+                out: pl.Out[pl.Tensor[[32, 32], pl.INT8]],
+            ) -> pl.Tensor[[32, 32], pl.INT8]:
+                a = pl.tile.load(k, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(q, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                return pl.tile.store(acc, [0, 0], out, pre_quant=control)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tstore ins\(.*?, %[^ ]+ : i64\) outs", mlir), mlir
+        if control_dtype == pl.FP32:
+            assert "arith.bitcast" in mlir and "arith.extui" in mlir and "arith.ori" in mlir
+            assert str(1 << 46) in mlir
+        else:
+            assert "arith.bitcast" not in mlir and "arith.ori" not in mlir
+
+    @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_chained_store_aliases_distinguish_numeric_and_packed_scale(self, arch):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[32, 32], pl.INT8],
+                b: pl.Tensor[[32, 32], pl.INT8],
+                out: pl.InOut[pl.Tensor[[32, 64], pl.FP16]],
+            ) -> pl.Tensor[[32, 64], pl.FP16]:
+                lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(lhs, rhs)
+                first = pl.store(acc, [0, 0], out, pre_quant=pl.const(0x3F800000, pl.INT64))
+                return pl.tile.store(acc, [0, 32], first, pre_quant=0x3F800000)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=arch)
+        words = dict(re.findall(r"(%[\w]+) = arith.constant (\d+) : i64", mlir))
+        stores = re.findall(r"pto.tstore ins\(.*?, (%[\w]+) : i64\) outs\((%[\w]+)", mlir)
+        # An explicitly typed word is 1.0f's bits, while a Python integer
+        # denotes a numerical multiplier that is itself converted to FP32.
+        assert [int(words[scale]) for scale, _ in stores] == [0x3F800000, 0x4E7E0000]
+        partitions = dict(re.findall(r"(%[\w]+) = pto.partition_view (%[\w]+)", mlir))
+        assert partitions[stores[0][1]] == partitions[stores[1][1]]
 
     def test_acc_to_gm_store_emits_pre_quant_operand_and_relu_attr(self):
         """The same epilogue on the direct-to-GM path, where the packed scale is a
@@ -3393,6 +4606,122 @@ class TestFixpipeEpilogueCodegen:
         assert "pre_quant" not in mlir, f"an epilogue-free kernel must emit no pre_quant:\n{mlir}"
         assert "relu_pre_mode" not in mlir, f"an epilogue-free kernel must emit no relu:\n{mlir}"
 
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("use_move", [False, True])
+    def test_acc_to_mat_emits_pre_quant_and_relu(self, backend_type, use_move):
+        """An INT32 accumulator dequantized into an FP16 Mat scratch, then read by
+        a second matmul — the whole chain stays on the cube.
+
+        PTOAS 0.65 fixes the scaled ``TINSERT`` overload ambiguity, so this runs
+        with verification enabled on both A2/A3 and A5. The assertions also pin
+        the ``.pto`` spelling consumed by that corrected toolchain.
+        """
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                k: pl.Tensor[[128, 64], pl.INT8],
+                q: pl.Tensor[[128, 64], pl.INT8],
+                w: pl.Tensor[[128, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[128, 32], pl.FP32]],
+            ) -> pl.Tensor[[128, 32], pl.FP32]:
+                k_mat = pl.tile.load(k, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+                q_mat = pl.tile.load(q, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(
+                    pl.tile.move(k_mat, target_memory=pl.Mem.Left),
+                    pl.tile.move(pl.tile.transpose_view(q_mat), target_memory=pl.Mem.Right),
+                )
+                if use_move:
+                    s_mat = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=1.0 / 1024, pre_relu=True)
+                else:
+                    s_mat = pl.tile.create([128, 128], pl.FP16, target_memory=pl.Mem.Mat)
+                    s_mat = pl.tile.assemble(s_mat, acc, [0, 0], pre_quant=1.0 / 1024, pre_relu=True)
+                w_mat = pl.tile.load(w, [0, 0], [128, 32], target_memory=pl.Mem.Mat)
+                y = pl.tile.matmul(
+                    pl.tile.move(s_mat, target_memory=pl.Mem.Left),
+                    pl.tile.move(w_mat, target_memory=pl.Mem.Right),
+                )
+                return pl.tile.store(y, [0, 0], out)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        assert f"arith.constant {self.SCALE_WORD} : i64" in mlir
+        mnemonic = '"pto.tmov"' if use_move else "pto.tinsert"
+        [line] = [line for line in mlir.splitlines() if mnemonic in line]
+        if use_move:
+            assert "operandSegmentSizes = array<i32: 1, 1, 0, 1>" in line
+            assert ", i64) -> ()" in line
+        else:
+            assert "index, index pre_quant %" in line and " : i64)" in line
+        assert "reluPreMode = #pto<relu_pre_mode normal_relu>" in line
+        assert "loc=acc, dtype=i32" in line and "loc=mat, dtype=f16" in line, (
+            f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
+        )
+
+    @pytest.mark.parametrize("scale", ["0.5", "fp"])
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "stale",
+            "restored",
+            "after_move",
+            "loop_backedge",
+            "loop_local",
+            "loop_local_stale",
+            "separate_arms",
+            "loop_restored",
+            "loop_conditional_restore",
+            "one_iteration",
+            "branch_restored",
+        ],
+    )
+    def test_scaled_move_uses_live_acc_shape(self, scale, order):
+        move = (
+            f"mat = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant={scale})\n"
+            "left_mat = pl.tile.move(mat, pl.Mem.Left)\n"
+            "result = pl.tile.matmul(left_mat, pl.tile.move(mat, pl.Mem.Right))\n"
+            "out = pl.tile.store(result, [0, 0], out)\n"
+        )
+        narrow = "pl.tile.set_validshape(acc, 32, 16)\n"
+        restore = "pl.tile.set_validshape(acc, 32, 32)\n"
+        make_acc = "acc = pl.tile.matmul(left, pl.tile.move(panel, pl.Mem.Right))\n"
+        body = {
+            "stale": narrow + move,
+            "restored": narrow + restore + move,
+            "after_move": move + narrow,
+            "separate_arms": "if condition:\n"
+            + textwrap.indent(narrow, "    ")
+            + "else:\n"
+            + textwrap.indent(move, "    "),
+            "loop_backedge": "for _ in pl.range(2):\n" + textwrap.indent(move + narrow, "    "),
+            "loop_local": "for _ in pl.range(2):\n" + textwrap.indent(make_acc + move + narrow, "    "),
+            "loop_local_stale": "for _ in pl.range(2):\n" + textwrap.indent(make_acc + narrow + move, "    "),
+            "loop_restored": "for _ in pl.range(2):\n" + textwrap.indent(move + narrow + restore, "    "),
+            "loop_conditional_restore": "for _ in pl.range(2):\n"
+            + textwrap.indent(move + narrow + "if condition:\n" + textwrap.indent(restore, "    "), "    "),
+            "one_iteration": "for _ in pl.range(1):\n" + textwrap.indent(move + narrow, "    "),
+            "branch_restored": "if condition:\n" + textwrap.indent(narrow + restore, "    ") + move,
+        }[order]
+        if order not in ("loop_local", "loop_local_stale"):
+            body = make_acc + body
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], words: pl.Tensor[[1, 32], pl.UINT64],\n"
+            "               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]], condition: pl.Scalar[pl.BOOL]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        params = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)\n"
+            "        fp = pl.tile.move(params, pl.Mem.Scaling)\n" + textwrap.indent(body, "        ")
+        )
+        if order in ("stale", "loop_backedge", "loop_conditional_restore", "loop_local_stale"):
+            with pytest.raises(ValueError, match="live Acc valid shape"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            assert "pto.tmov" in self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+
 
 class TestSetValidShapeCodegen:
     """Tests for tile.set_validshape PTO code generation."""
@@ -3400,7 +4729,7 @@ class TestSetValidShapeCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -3421,7 +4750,7 @@ class TestSetValidShapeCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[32, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 narrowed: pl.Tile[[32, 32], pl.FP32] = pl.tile.set_validshape(
@@ -3447,7 +4776,7 @@ class TestSetValidShapeCodegen:
                 self,
                 src: pl.Tensor[[1, 2048], pl.FP32],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[1, 1024], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 1024], pl.FP32]],
             ) -> pl.Tensor[[1, 1024], pl.FP32]:
                 src_tile: pl.Tile[[1, 2048], pl.FP32] = pl.load(src, [0, 0], [1, 2048])
                 gathered: pl.Tile[[1, 1024], pl.FP32] = pl.tile.gather_mask(
@@ -3498,7 +4827,7 @@ class TestSetValidShapeCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[32, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 narrowed: pl.Tile[[32, 32], pl.FP32] = pl.tile.set_validshape(
@@ -3506,7 +4835,10 @@ class TestSetValidShapeCodegen:
                 )
                 return pl.store(narrowed, [0, 0], dst)
 
-        mlir = self._generate_mlir(Prog)
+        # This regression exercises the legacy Tile emitter's source-name
+        # aliasing; default Buffer SSA/metadata is covered by selector tests.
+        with passes.PassContext([], enable_buffer_ir=False):
+            mlir = self._generate_mlir(Prog)
         set_validshape_line = next(
             strip_loc(line) for line in mlir.splitlines() if "pto.set_validshape" in line
         )
@@ -3717,7 +5049,7 @@ class TestMatmulAccCompactCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
         funcs = list(optimized.functions.values())
@@ -3781,7 +5113,7 @@ class TestMatmulAccCompactCodegen:
 class TestMrgSortCodegen:
     """Tests for mrgsort format1 code generation with constant and variable block_len."""
 
-    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910B, *, emit_tile_addr=True) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910, *, emit_tile_addr=True) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
@@ -3802,8 +5134,8 @@ class TestMrgSortCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                src: pl.Tensor[[1, 256], pl.FP32],
                 idx: pl.Tensor[[1, 256], pl.UINT32],
+                src: pl.InOut[pl.Tensor[[1, 256], pl.FP32]],
             ) -> pl.Tensor[[1, 256], pl.FP32]:
                 src_tile: pl.Tile[[1, 256], pl.FP32] = pl.load(src, [0, 0], [1, 256])
                 idx_tile: pl.Tile[[1, 256], pl.UINT32] = pl.load(idx, [0, 0], [1, 256])
@@ -3837,8 +5169,8 @@ class TestMrgSortCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                src: pl.Tensor[[1, 256], pl.FP32],
                 idx: pl.Tensor[[1, 256], pl.UINT32],
+                src: pl.InOut[pl.Tensor[[1, 256], pl.FP32]],
                 block_len: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[1, 256], pl.FP32]:
                 src_tile: pl.Tile[[1, 256], pl.FP32] = pl.load(src, [0, 0], [1, 256])
@@ -3860,7 +5192,7 @@ class TestMrgSortCodegen:
         ("src_dtype", "output_cols"),
         [(pl.FP32, 128), (pl.FP16, 256)],
     )
-    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910B, BackendType.Ascend950])
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
     def test_sort32_dynamic_valid_width_emits_level3_scratch(self, src_dtype, output_cols, backend_type):
         """A runtime valid width keeps logical output bounds and uses static TSORT capacity."""
 
@@ -3871,7 +5203,7 @@ class TestMrgSortCodegen:
                 self,
                 src: pl.Tensor[[1, 64], src_dtype],
                 idx: pl.Tensor[[1, 64], pl.UINT32],
-                out: pl.Tensor[[1, output_cols], src_dtype],
+                out: pl.Out[pl.Tensor[[1, output_cols], src_dtype]],
                 valid_cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, output_cols], src_dtype]:
                 src_tile = pl.load(src, [0, 0], [1, 64], valid_shape=[1, valid_cols])
@@ -3893,7 +5225,7 @@ class TestMrgSortCodegen:
 
     @pytest.mark.parametrize(
         ("backend_type", "emit_tile_addr"),
-        [(BackendType.Ascend950, True), (BackendType.Ascend910B, False)],
+        [(BackendType.Ascend950, True), (BackendType.Ascend910, False)],
     )
     def test_static_aligned_sort32_uses_static_views_without_tmp(self, backend_type, emit_tile_addr):
         """A5 level3 and the existing A2/A3 path expose static aligned widths."""
@@ -3905,7 +5237,7 @@ class TestMrgSortCodegen:
                 self,
                 src: pl.Tensor[[1, 64], pl.FP32],
                 idx: pl.Tensor[[1, 64], pl.UINT32],
-                out: pl.Tensor[[1, 128], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 src_tile = pl.load(src, [0, 0], [1, 64])
                 idx_tile = pl.load(idx, [0, 0], [1, 64])
@@ -3929,7 +5261,7 @@ class TestConstDtypeCodegen:
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
@@ -3946,7 +5278,7 @@ class TestConstDtypeCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                a: pl.Tensor[[16, 16], pl.BF16],
+                a: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
             ) -> pl.Tensor[[16, 16], pl.BF16]:
                 t = pl.tile.full([16, 16], dtype=pl.BF16, value=1.0)
                 return pl.store(t, [0, 0], a)
@@ -3965,7 +5297,7 @@ class TestConstDtypeCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                a: pl.Tensor[[16, 16], pl.FP16],
+                a: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t = pl.tile.full([16, 16], dtype=pl.FP16, value=0.0)
                 return pl.store(t, [0, 0], a)
@@ -3977,18 +5309,20 @@ class TestConstDtypeCodegen:
 
 
 class TestLevel3StaticViewCodegen:
-    """Codegen static-view bridges for explicit level-3 tmp forms on Ascend910B."""
+    """Codegen static-view bridges for operations with explicit scratch operands."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910, *, emit_tile_addr=True) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
-        pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        optimized = pm.run_passes(program_cls)
+        backend.set_backend_type(backend_type)
+        planner = passes.MemoryPlanner.PYPTO if emit_tile_addr else passes.MemoryPlanner.PTOAS
+        with passes.PassContext([], memory_planner=planner):
+            pm = PassManager.get_strategy(OptimizationStrategy.Default)
+            optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
         funcs = list(optimized.functions.values())
         assert funcs
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
-        return codegen_instance.generate(single)
+        return codegen_instance.generate(single, emit_tile_addr=emit_tile_addr)
 
     def test_tci_emits_static_view_for_explicit_tmp(self):
         @pl.program
@@ -3996,7 +5330,7 @@ class TestLevel3StaticViewCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[1, 32], pl.INT32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.INT32]],
             ) -> pl.Tensor[[1, 32], pl.INT32]:
                 tmp: pl.Tile[[1, 192], pl.FP32, pl.Mem.Vec] = pl.tile.create(
                     [1, 192], dtype=pl.FP32, target_memory=pl.Mem.Vec
@@ -4024,7 +5358,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.INT8, mode="trunc", saturation_mode=saturation_mode)
@@ -4049,7 +5383,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.INT8, mode="trunc")
@@ -4079,7 +5413,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.INT32],
-                out: pl.Tensor[[8, 256], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 256], pl.FP16]],
             ) -> pl.Tensor[[8, 256], pl.FP16]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.FP16)
@@ -4104,7 +5438,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.INT32],
-                out: pl.Tensor[[8, 256], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 256], pl.FP16]],
             ) -> pl.Tensor[[8, 256], pl.FP16]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.FP16, saturation_mode="off")
@@ -4123,7 +5457,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 tmp: pl.Tile[[1, 256], pl.INT8, pl.Mem.Vec] = pl.tile.create(
@@ -4146,7 +5480,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.INT16],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT16]],
             ) -> pl.Tensor[[16, 16], pl.INT16]:
                 tile_in: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.load(
                     src, [0, 0], [16, 16], target_memory=pl.Mem.Vec
@@ -4161,14 +5495,16 @@ class TestLevel3StaticViewCodegen:
         assert "%tcvt_tmp_view" in tcvt_line and "%tcvt_dst_view" in tcvt_line, tcvt_line
         assert "v_row=?" not in tcvt_line and "v_col=?" not in tcvt_line, tcvt_line
 
-    def test_tcolsum_binary_emits_static_view_for_tmp(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("emit_tile_addr", [True, False], ids=["level3", "level2"])
+    def test_tcolsum_binary_emits_static_view_for_tmp(self, backend_type, emit_tile_addr):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -4177,18 +5513,21 @@ class TestLevel3StaticViewCodegen:
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type, emit_tile_addr=emit_tile_addr)
+        # Issue #3584: A5 passed dynamic alloc_tile types to the binary verifier before PlanMemory.
         tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "%colsum_src_view" in tcolsum_line, tcolsum_line
         assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
         assert "isBinary = true" in tcolsum_line, tcolsum_line
+        assert "v_row=?" not in tcolsum_line and "v_col=?" not in tcolsum_line, tcolsum_line
 
 
 class TestColReductionCodegen:
     """Tests for column-wise reduction operations codegen (Issue #881)."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(backend_type)
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
@@ -4197,7 +5536,8 @@ class TestColReductionCodegen:
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_col_sum_codegen(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_col_sum_codegen(self, backend_type):
         """tile.col_sum without tmp_tile emits pto.tcolsum with no isBinary attribute."""
 
         @pl.program
@@ -4206,18 +5546,22 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+                cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
-                tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
+                tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
-        assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
-        assert "isBinary" not in mlir, f"Expected no isBinary attribute in codegen output:\n{mlir}"
+        mlir = self._generate_mlir(Prog, backend_type)
+        # The sequential form has no binary scratch operand and accepts runtime validity.
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "isBinary" not in tcolsum_line, tcolsum_line
+        assert "v_col=?" in tcolsum_line, tcolsum_line
 
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
     @pytest.mark.parametrize("is_binary", [False, True])
-    def test_tensor_col_sum_strategy_codegen(self, is_binary):
+    def test_tensor_col_sum_strategy_codegen(self, backend_type, is_binary):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
@@ -4230,11 +5574,19 @@ class TestColReductionCodegen:
                 output[0:1, 0:32] = result
                 return output
 
-        mlir = self._generate_mlir(Prog)
-        assert "pto.tcolsum" in mlir
-        assert ("isBinary = true" in mlir) == is_binary
+        mlir = self._generate_mlir(Prog, backend_type)
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        if is_binary:
+            # Tensor lowering synthesizes scratch, which also needs the static views from #3584.
+            assert "isBinary = true" in tcolsum_line, tcolsum_line
+            assert "%colsum_src_view" in tcolsum_line, tcolsum_line
+            assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
+            assert "v_row=?" not in tcolsum_line and "v_col=?" not in tcolsum_line, tcolsum_line
+        else:
+            assert "isBinary" not in tcolsum_line, tcolsum_line
 
-    def test_col_sum_codegen_binary(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_col_sum_codegen_binary(self, backend_type):
         """tile.col_sum with tmp_tile emits isBinary = true."""
 
         @pl.program
@@ -4243,7 +5595,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -4252,9 +5604,29 @@ class TestColReductionCodegen:
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
         assert "isBinary = true" in mlir, f"Expected isBinary = true in codegen output:\n{mlir}"
+
+    def test_a5_binary_col_sum_rejects_dynamic_valid_shape(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                input: pl.Tensor[[16, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+                cols: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
+                tmp_tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
+                result = pl.tile.col_sum(tile_in, tmp_tile)
+                return pl.store(result, [0, 0], output)
+
+        # Issue #3584: runtime validity cannot satisfy the binary verifier on A5 either.
+        with pytest.raises(ValueError, match="requires compile-time static valid_shape") as exc_info:
+            self._generate_mlir(Prog, BackendType.Ascend950)
+        assert "A2/A3" not in str(exc_info.value)
 
     def test_col_max_codegen(self):
         """tile.col_max emits pto.tcolmax."""
@@ -4265,7 +5637,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_max(tile_in)
@@ -4283,7 +5655,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_min(tile_in)
@@ -4299,7 +5671,7 @@ class TestTileExtractCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -4312,6 +5684,56 @@ class TestTileExtractCodegen:
         single = ir.Program([target], target.name, optimized.span)
         return codegen_instance.generate(single)
 
+    def test_scalar_quantized_acc_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.INT8],
+                y: pl.Tensor[[64, 64], pl.INT8],
+                weight: pl.Tensor[[32, 16], pl.FP16],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                x_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat)
+                y_mat = pl.load(y, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
+                acc = pl.matmul(
+                    pl.move(x_mat, target_memory=pl.MemorySpace.Left),
+                    pl.move(y_mat, target_memory=pl.MemorySpace.Right),
+                )
+                factor: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
+                window = pl.tile.extract(
+                    acc,
+                    16,
+                    32,
+                    [16, 32],
+                    target_memory=pl.MemorySpace.Mat,
+                    dtype=pl.FP16,
+                    pre_quant=factor,
+                    pre_relu=True,
+                )
+                w = pl.load(weight, [0, 0], [32, 16], target_memory=pl.MemorySpace.Mat)
+                out = pl.matmul(
+                    pl.move(window, target_memory=pl.MemorySpace.Left),
+                    pl.move(w, target_memory=pl.MemorySpace.Right),
+                )
+                return pl.store(out, [0, 0], dst)
+
+        folded = passes.simplify()(Prog)
+        printed = ir.python_print(folded)
+        assert "pl._dump.call(" in printed
+        ir.assert_structural_equal(folded, pl.parse_program(printed))
+        source = self._generate_mlir(folded)
+        scale = re.search(r"(%[\w]+) = arith.constant 1056964608 : i64", source)
+        assert scale is not None
+        extract = next(
+            line for line in source.splitlines() if "pto.textract ins(" in line and "loc=acc" in line
+        )
+        assert f", {scale[1]} : " in extract
+        assert ", index, index, i64) outs(" in extract
+        assert "loc=mat, dtype=f16" in extract
+        assert "reluPreMode = #pto<relu_pre_mode normal_relu>" in extract
+
     def test_tile_extract_acc_to_mat_emits_pto_textract(self):
         """tile.extract from an Acc-source tile to Mat lowers to pto.textract."""
 
@@ -4322,7 +5744,7 @@ class TestTileExtractCodegen:
                 self,
                 x: pl.Tensor[[32, 128], pl.BF16],
                 y: pl.Tensor[[128, 32], pl.BF16],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 x_mat = pl.load(x, [0, 0], [32, 128], target_memory=pl.MemorySpace.Mat)
                 y_mat = pl.load(y, [0, 0], [128, 32], target_memory=pl.MemorySpace.Mat)
@@ -4368,7 +5790,7 @@ class TestTileMoveAccAddressInvariant:
         concatenate their MLIR so regression assertions cover every variant.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -4414,7 +5836,7 @@ class TestTileMoveAccAddressInvariant:
                 self,
                 x: pl.Tensor[[16, 1024], pl.BF16],
                 w: pl.Tensor[[1024, 64], pl.BF16],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 # First block: K=512, triggers AutoTileMatmulL0 (K > 256)
                 x0 = pl.load(x, [0, 0], [16, 512], target_memory=pl.MemorySpace.Mat)
@@ -4442,13 +5864,13 @@ class TestTileMoveAccAddressInvariant:
 
         Reproduces the Qwen3-32B gate_up_silu shape that triggered the bug: two
         independent accumulators (gate, up) built with prolog-then-pipeline
-        matmul_acc under ``pl.at(CORE_GROUP, optimizations=[pl.split(UP_DOWN)])``.
+        matmul_acc under a CORE_GROUP scope with explicit UP_DOWN regions.
 
         Why this shape triggers it:
         - Mat-resident inputs + K_CHUNK=128/N=256 make AutoTileMatmulL0 insert an
           inner K-loop (K_L0=64) with a fresh ``_l0_c`` accumulator IterArg.
         - pl.pipeline(stage=2) replicates the loop body, nesting that IterArg.
-        - split=UP_DOWN forces the AIC/AIV split, so MemoryReuse runs on the AIC
+        - Explicit UP_DOWN shard boundaries create the AIC/AIV split, so MemoryReuse runs on the AIC
           function where gate is consumed before up, so up *reuses* gate's freed
           Acc buffer.
 
@@ -4457,7 +5879,7 @@ class TestTileMoveAccAddressInvariant:
         loop-carried iter_arg/return_var on its own buffer, splitting the chain.
         YieldFixupMutator (bottom-up) then bridged the two Acc buffers with
         ``tile.move`` ops that lowered to acc→acc ``pto.tmov`` — which ptoas
-        rejects on Ascend 910B.
+        rejects on Ascend 910.
 
         The fix (AlignLoopCarriesToInitMutator) re-aligns loop-carried MemRefs to
         their reused init top-down, so the whole up chain lands on the single
@@ -4480,7 +5902,6 @@ class TestTileMoveAccAddressInvariant:
                 out_tile = pl.create_tensor([BATCH, N], dtype=pl.BF16)
                 with pl.at(
                     level=pl.Level.CORE_GROUP,
-                    optimizations=[pl.split(pl.SplitMode.UP_DOWN)],
                     name_hint="gate_up_pipeline_acc",
                 ):
                     x0 = pl.slice(x, [BATCH, K_CHUNK], [0, 0])
@@ -4500,7 +5921,9 @@ class TestTileMoveAccAddressInvariant:
                         )
                     # Consume gate (to Vec) before the up pipeline so up reuses
                     # gate's freed Acc buffer — the condition that exposed #1352.
-                    gate_fp32 = pl.add(gate_acc, 0.0)
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        gate_half = pl.aiv_shard(gate_acc)
+                        gate_fp32 = pl.add(gate_half, 0.0)
                     up_acc = pl.matmul(x0, wu0, out_dtype=pl.FP32)
                     up_acc = pl.matmul_acc(up_acc, x1, wu1)
                     for kb in pl.pipeline(2, NUM_CHUNKS, stage=2):
@@ -4510,21 +5933,23 @@ class TestTileMoveAccAddressInvariant:
                             pl.slice(x, [BATCH, K_CHUNK], [0, k0]),
                             pl.slice(wu, [K_CHUNK, N], [k0, 0]),
                         )
-                    combined = pl.mul(gate_fp32, up_acc)
-                    out_tile = pl.assemble(out_tile, pl.cast(combined, pl.BF16), [0, 0])
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        up_half = pl.aiv_shard(up_acc)
+                        combined = pl.mul(gate_fp32, up_half)
+                        out_tile = pl.assemble(out_tile, pl.cast(combined, pl.BF16), [lane * (BATCH // 2), 0])
                 out = pl.assemble(out, out_tile, [0, 0])
                 return out
 
-        # Guard: assert split=UP_DOWN actually produced split InCore kernels.
+        # Guard: assert explicit UP_DOWN regions produced split InCore kernels.
         # The acc→acc regression only exists on the AIC side after the AIC/AIV
         # split, so without this guard a split-lowering regression would make
         # the test pass vacuously and stop covering #1352.
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(PipelineGateUpProg)
         incore = [f for f in optimized.functions.values() if ir.is_incore_type(f.func_type)]
         assert len(incore) >= 2, (
-            f"Expected split=UP_DOWN to produce split InCore variants for #1352, "
+            f"Expected explicit UP_DOWN regions to produce split InCore variants for #1352, "
             f"got {len(incore)} InCore function(s)"
         )
 
@@ -4532,6 +5957,136 @@ class TestTileMoveAccAddressInvariant:
         assert not self._has_acc_to_acc_tmov(mlir), (
             f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1352):\n{mlir}"
         )
+
+
+class TestCastAddressValidation:
+    """Explicit MemRefs must not bypass cast source/destination separation."""
+
+    @pytest.mark.parametrize(
+        ("source_dtype", "result_dtype"),
+        [(DataType.FP32, DataType.BF16), (DataType.BF16, DataType.FP32), (DataType.FP32, DataType.INT32)],
+    )
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("dst_offset", [0, 32, 33792])
+    @pytest.mark.parametrize("shared_base", [False, True])
+    @pytest.mark.parametrize("symbolic", [False, True])
+    def test_cast_physical_ranges(
+        self, backend_type, dst_offset, shared_base, symbolic, source_dtype, result_dtype
+    ):
+        span = ir.Span.unknown()
+        shape = [16, 528]
+        source_size = 16 * 528 * source_dtype.get_byte()
+        result_size = 16 * 528 * result_dtype.get_byte()
+        source_base = ir.Var("source_base", ir.PtrType(), span)
+        result_base = source_base if shared_base else ir.Var("result_base", ir.PtrType(), span)
+        address = ir.Var("address", ir.ScalarType(DataType.INT64), span)
+        source_offset = address if symbolic else ir.ConstInt(0, DataType.INT64, span)
+        result_offset = ir.ConstInt(dst_offset, DataType.INT64, span)
+        if symbolic:
+            result_offset = ir.Add(address, result_offset, DataType.INT64, span)
+        source_type = ir.TileType(
+            shape,
+            source_dtype,
+            ir.MemRef(source_base, source_offset, source_size, span),
+            None,
+            ir.MemorySpace.Vec,
+        )
+        result_type = ir.TileType(
+            shape,
+            result_dtype,
+            ir.MemRef(result_base, result_offset, result_size, span),
+            None,
+            ir.MemorySpace.Vec,
+        )
+        x = ir.Var("x", ir.TensorType(shape, source_dtype), span)
+        y = ir.Var("y", ir.TensorType(shape, result_dtype), span)
+        source = ir.Var("source", source_type, span)
+        result = ir.Var("result", result_type, span)
+        output = ir.Var("output", y.type, span)
+        offsets = ir.MakeTuple([ir.ConstInt(0, DataType.INDEX, span)] * 2, span)
+        sizes = ir.MakeTuple([ir.ConstInt(n, DataType.INDEX, span) for n in shape], span)
+        load = ir.Call(ir.get_op("tile.load"), [x, offsets, sizes], {}, source_type, span)
+        cast = ir.Call(
+            ir.get_op("tile.cast"), [source], {"target_type": result_dtype, "mode": 1}, result_type, span
+        )
+        store = ir.Call(ir.get_op("tile.store"), [result, offsets, y], y.type, span)
+        body = ir.SeqStmts(
+            [
+                ir.AssignStmt(source, load, span),
+                ir.AssignStmt(result, cast, span),
+                ir.AssignStmt(output, store, span),
+                ir.ReturnStmt([output], span),
+            ],
+            span,
+        )
+        function = ir.Function(
+            "cast_ranges",
+            [(x, ir.ParamDirection.In), (y, ir.ParamDirection.Out), (address, ir.ParamDirection.In)],
+            [y.type],
+            body,
+            span,
+            ir.FunctionType.InCore,
+        )
+        program = ir.Program([function], "cast_ranges", span)
+        backend.set_backend_type(backend_type)
+        requires_disjoint = result_dtype.get_bit() > source_dtype.get_bit() or (
+            backend_type == BackendType.Ascend910 and result_dtype.get_bit() < source_dtype.get_bit()
+        )
+        if requires_disjoint and dst_offset < source_size:
+            with pytest.raises(ValueError, match="tile.cast.*requires non-overlapping"):
+                codegen.PTOCodegen().generate(program)
+        else:
+            assert "pto.tcvt" in codegen.PTOCodegen().generate(program)
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("source_dtype,result_dtype", [(pl.FP32, pl.BF16), (pl.BF16, pl.FP32)])
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_cast_from_pipe_owned_tile_and_view(self, backend_type, source_dtype, result_dtype, planner):
+        """TPOP storage has no MemRef; casts must still allocate and emit normally."""
+        backend.set_backend_type(backend_type)
+
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIV)
+            def consumer(self):
+                pipe = pl.reserve_buffer(name="c2v_slot_buffer", size=4096, base=0x1000)
+                pl.aiv_initialize_pipe(dir_mask=1, slot_size=512, c2v_consumer_buf=pipe)
+                received: pl.Tile[[16, 16], source_dtype, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+                _direct: pl.Tile[[16, 16], result_dtype, pl.Mem.Vec] = pl.cast(received, result_dtype)
+                viewed: pl.Tile[[8, 32], source_dtype, pl.Mem.Vec] = pl.tile.reshape(received, [8, 32])
+                _converted: pl.Tile[[8, 32], result_dtype, pl.Mem.Vec] = pl.cast(viewed, result_dtype)
+                pl.tfree_to_aic(received)
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            after = passes.init_mem_ref()(Program)
+            after = passes.materialize_semantic_aliases()(after)
+            if planner == passes.MemoryPlanner.PYPTO:
+                after = passes.memory_reuse()(after)
+            after = passes.allocate_memory_addr()(after)
+            # Cross-core frees inherit their split from TPOP before codegen.
+            after = passes.stamp_tfree_split()(after)
+
+        memrefs = {}
+
+        class CollectMemRefs(ir.IRVisitor):
+            def visit_assign_stmt(self, op):
+                if isinstance(op.var.type, ir.TileType):
+                    memrefs[op.var.name_hint] = op.var.type.memref
+                super().visit_assign_stmt(op)
+
+        CollectMemRefs().visit_stmt(next(iter(after.functions.values())).body)
+        assert memrefs["received"] is None
+        assert memrefs["viewed"] is None
+        for name in ("_direct", "_converted"):
+            assert memrefs[name] is not None
+            offset = memrefs[name].byte_offset_
+            assert isinstance(offset, ir.ConstInt)
+            assert offset.value + memrefs[name].size_ <= 0x1000 or offset.value >= 0x2000
+
+        mlir = codegen.PTOCodegen().generate(after)
+        assert "pto.tpop_from_aic" in mlir
+        assert mlir.count("pto.tcvt") == 2
+        assert "pto.treshape" in mlir
 
 
 class TestTileMoveAddressValidation:
@@ -4560,13 +6115,11 @@ class TestTileMoveAddressValidation:
         )
 
         inp = ir.Var("inp", ir.TensorType([size, size], DataType.BF16), span)
-        out = ir.Var("out", ir.TensorType([size, size], DataType.BF16), span)
 
         src_ty = ir.TileType([size, size], DataType.BF16, src_memref, None, ir.MemorySpace.Vec)
         dst_ty = ir.TileType([size, size], DataType.BF16, dst_memref, dst_view, dst_space)
         src = ir.Var("src_nd", src_ty, span)
         dst = ir.Var("dst_layout", dst_ty, span)
-        result = ir.Var("result", ir.TensorType([size, size], DataType.BF16), span)
 
         zero = ir.ConstInt(0, DataType.INDEX, span)
         dim = ir.ConstInt(size, DataType.INDEX, span)
@@ -4581,26 +6134,14 @@ class TestTileMoveAddressValidation:
             dst_ty,
             span,
         )
-        store = ir.Call(ir.Op("tile.store"), [dst, offsets, out], result.type, span)
-
         body = ir.SeqStmts(
-            [
-                ir.SeqStmts(
-                    [
-                        ir.AssignStmt(src, load, span),
-                        ir.AssignStmt(dst, move, span),
-                        ir.AssignStmt(result, store, span),
-                    ],
-                    span,
-                ),
-                ir.ReturnStmt([result], span),
-            ],
+            [ir.AssignStmt(src, load, span), ir.AssignStmt(dst, move, span), ir.ReturnStmt([], span)],
             span,
         )
         func = ir.Function(
             name,
-            [(inp, ir.ParamDirection.In), (out, ir.ParamDirection.Out)],
-            [ir.TensorType([size, size], DataType.BF16)],
+            [(inp, ir.ParamDirection.In)],
+            [],
             body,
             span,
             ir.FunctionType.InCore,
@@ -4608,9 +6149,9 @@ class TestTileMoveAddressValidation:
         return ir.Program([func], f"{name}_program", span)
 
     @staticmethod
-    def _generate_mlir(program: ir.Program) -> str:
+    def _generate_mlir(program: ir.Program, target=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(target)
         return codegen.PTOCodegen().generate(program)
 
     @pytest.mark.parametrize(
@@ -4664,7 +6205,7 @@ class TestTileMoveAddressValidation:
             name="move_vec_to_mat_at_zero",
             dst_space=ir.MemorySpace.Mat,
         )
-        mlir = self._generate_mlir(program)
+        mlir = self._generate_mlir(program, BackendType.Ascend950)
         tmovs = [line for line in mlir.splitlines() if "pto.tmov" in line]
         assert len(tmovs) == 1
         assert "loc=vec" in tmovs[0]
@@ -4702,10 +6243,10 @@ class TestTileMoveAddressValidation:
 class TestTileStoreAttrsCodegen:
     """Tests for optional tile.store phase and atomic PTO attributes."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -4761,7 +6302,7 @@ class TestTileStoreAttrsCodegen:
     # plain loaded Vec tile stored to a GM tensor of the same dtype -> a `loc=vec`
     # atomic store on the AIV UB->GM (MTE3) pipe. These vector-path dtypes are not
     # constrained by the Acc->GM whitelist (that only bounds the cube path).
-    def _assert_vec_atomic_store(self, dtype, mlir_dt, cols=16):
+    def _assert_vec_atomic_store(self, dtype, mlir_dt, cols=16, backend_type=BackendType.Ascend910):
         # `cols` widens the tile so the row byte size (cols * sizeof(dtype)) meets
         # ptoas' 32-byte row alignment — int8 needs 32 cols (16 would be 16 bytes).
         @pl.program
@@ -4771,7 +6312,7 @@ class TestTileStoreAttrsCodegen:
                 t = pl.load(x, [0, 0], [16, cols])
                 pl.store(t, [0, 0], out, atomic=pl.AtomicType.Add)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
         assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
         assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
@@ -4789,9 +6330,9 @@ class TestTileStoreAttrsCodegen:
         """fp16 vector (AIV) atomic-add store (set_atomic_f16)."""
         self._assert_vec_atomic_store(pl.FP16, "f16")
 
-    def test_atomic_add_store_bf16_emits_atomic_type(self):
-        """bf16 vector (AIV) atomic-add store (set_atomic_bf16; A2/A3 only)."""
-        self._assert_vec_atomic_store(pl.BF16, "bf16")
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_atomic_add_store_bf16_emits_atomic_type(self, backend_type):
+        self._assert_vec_atomic_store(pl.BF16, "bf16", backend_type=backend_type)
 
     def test_atomic_add_store_int32_emits_atomic_type(self):
         """int32 vector (AIV) atomic-add store (set_atomic_s32)."""
@@ -4814,6 +6355,53 @@ class TestTileStoreAttrsCodegen:
             f"plain store must not emit optional attributes, got:\n{tstore_lines}"
         )
 
+    def test_quantized_stores_emit_partial_then_final_phase(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs_gm: pl.Tensor[[16, 32], pl.INT8],
+                rhs_gm: pl.Tensor[[32, 32], pl.INT8],
+                out: pl.Tensor[[32, 32], pl.FP16],
+            ):
+                lhs = pl.load(lhs_gm, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.load(rhs_gm, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                result = pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.Final)
+                pl.store(result, [0, 0], out, pre_quant=0.5, st_phase=pl.STPhase.Partial)
+                pl.store(result, [16, 0], out, pre_quant=1.0, st_phase=pl.STPhase.Final)
+
+        stores = [line for line in self._generate_mlir(Program).splitlines() if "pto.tstore " in line]
+        assert len(stores) == 2
+        assert "stPhase = #pto<st_phase partial>" in stores[0]
+        assert "stPhase = #pto<st_phase final>" in stores[1]
+
+    @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_per_column_stores_preserve_partial_and_final(self, target):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[16, 32], pl.INT8],
+                rhs: pl.Tensor[[32, 32], pl.INT8],
+                words: pl.Tensor[[1, 32], pl.UINT64],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+            ):
+                left = pl.load(lhs, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                right = pl.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                packed = pl.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                scale = pl.tile.move(packed, pl.Mem.Scaling)
+                acc = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Final)
+                pl.store(acc, [0, 0], out, pre_quant=scale, st_phase=pl.STPhase.Partial)
+                pl.store(acc, [16, 0], out, pre_quant=scale, st_phase=pl.STPhase.Final)
+
+        mlir = self._generate_mlir(Program, backend_type=target)
+        stores = [line for line in mlir.splitlines() if "pto.tstore " in line]
+        assert len(stores) == 2
+        for store, phase in zip(stores, ("partial", "final"), strict=True):
+            assert " fp %" in store and f"stPhase = #pto<st_phase {phase}>" in store
+
     def test_final_store_phase_emits_st_phase(self):
         """The supported final store phase maps to the exact PTO attribute."""
         mlir = self._generate_fp32_store(st_phase=pl.STPhase.Final)
@@ -4823,6 +6411,54 @@ class TestTileStoreAttrsCodegen:
         assert all(expected in line for line in tstore_lines), (
             f"expected final stPhase on every pto.tstore, got:\n{tstore_lines}"
         )
+
+    @pytest.mark.parametrize("cols", [0, 64, "cols"])
+    @pytest.mark.parametrize("final", [False, True])
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    def test_empty_store_preserves_final_phase(self, tmp_path, cols, final, buffer_ir):
+        """A final store must remain paired instead of being silently elided or guarded."""
+        phase = "Final" if final else "Unspecified"
+        program = pl.parse(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, a: pl.Tensor[[1, 128], pl.FP32], b: pl.Tensor[[128, 64], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 64], pl.FP32]], cols: pl.Scalar[pl.INDEX]
+    ):
+        lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+        rhs = pl.load(b, [0, 0], [128, 64], valid_shape=[128, {cols}],
+                      target_memory=pl.MemorySpace.Mat)
+        result = pl.tile.gemv(lhs, rhs, acc_phase=pl.AccPhase.{phase})
+        pl.store(result, [0, 0], out, st_phase=pl.STPhase.{phase})
+""")
+        with passes.PassContext([], enable_buffer_ir=buffer_ir):
+            mlir = self._generate_mlir(program)
+        producer = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        stores = [line for line in mlir.splitlines() if "pto.tstore" in line]
+        if not final and cols == 0:
+            assert not stores, mlir
+        else:
+            assert len(stores) == 1, mlir
+            store = stores[0]
+            producer_indent = len(producer) - len(producer.lstrip())
+            store_indent = len(store) - len(store.lstrip())
+            if final:
+                assert "accPhase = #pto<acc_phase final>" in producer, mlir
+                assert "stPhase = #pto<st_phase final>" in store, mlir
+                # The store must remain in the producer's straight-line region;
+                # load guards may exist earlier in the same function.
+                assert store_indent == producer_indent, mlir
+            elif cols == "cols":
+                assert store_indent > producer_indent, mlir
+        # A statically zero final store retains the existing backend rejection:
+        # do not silently erase its synchronization effect to make it compile.
+        if find_ptoas_binary() is not None:
+            if final and cols == 0:
+                with pytest.raises(RuntimeError, match="must be positive"):
+                    pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            else:
+                pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
     def test_store_phase_and_atomic_share_one_attr_dict(self):
         """PTOAS receives stPhase and atomicType in the same attribute dictionary."""
@@ -4834,49 +6470,14 @@ class TestTileStoreAttrsCodegen:
             f"expected one combined store attribute dictionary, got:\n{tstore_lines}"
         )
 
-    def test_atomic_add_bf16_rejected_on_ascend950(self):
-        """bf16 atomic-add is A2/A3-only; on Ascend950 (A5) the program is rejected.
-
-        The IR-level dtype gate is backend-agnostic (a program may target A2/A3),
-        so bf16 atomic passes op validation. The backend-aware guard is the
-        ``AtomicAddDtypeValid`` property verifier, which ``PassPipeline`` runs at
-        pipeline input — the error carries the user's own span instead of
-        deferring to a downstream pto-isa ``static_assert``. Per-verifier
-        coverage of all four atomic sites lives in
-        ``tests/ut/ir/verifier/test_atomic_add_dtype.py``.
-        """
-        # Capture the prior backend so the A5 override does not leak; it may be
-        # unset (get_backend_type raises when no backend is configured yet).
-        try:
-            prev_backend = backend.get_backend_type()
-        except Exception:
-            prev_backend = None
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend950)
-        try:
-
-            @pl.program
-            class Prog:
-                @pl.function(type=pl.FunctionType.InCore)
-                def kernel(self, x: pl.Tensor[[16, 16], pl.BF16], out: pl.Tensor[[16, 16], pl.BF16]):
-                    t = pl.load(x, [0, 0], [16, 16])
-                    pl.store(t, [0, 0], out, atomic=pl.AtomicType.Add)
-
-            with pytest.raises(pypto.Error, match="AtomicAddDtypeValid"):
-                PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
-        finally:
-            backend.reset_for_testing()
-            if prev_backend is not None:
-                backend.set_backend_type(prev_backend)
-
 
 class TestTensorAssembleAtomicCodegen:
     """Tests for tensor.assemble atomic-add — lowers to tile.store with atomicType."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -4887,63 +6488,31 @@ class TestTensorAssembleAtomicCodegen:
         single = ir.Program([target], target.name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_atomic_add_assemble_emits_atomic_type(self):
-        """pl.assemble(..., atomic=AtomicType.Add) into a GM output lowers to an atomic-add store."""
-
+    @pytest.mark.parametrize(
+        "dtype,atomic,backend_type",
+        [
+            (pl.FP32, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.FP32, pl.AtomicType.None_, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend950),
+        ],
+    )
+    def test_assemble_store_atomic_type(self, dtype, atomic, backend_type):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
+            def kernel(self, x: pl.Tensor[[16, 16], dtype], out: pl.Tensor[[16, 16], dtype]):
                 y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
+                out = pl.assemble(out, y, [0, 0], atomic=atomic)
                 return out
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered pto.tstore, got:\n{tstore_lines}"
-        )
-
-    def test_plain_assemble_omits_atomic_type(self):
-        """A plain pl.assemble lowers to a plain store — no atomicType attribute."""
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0])
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("atomicType" not in line for line in tstore_lines), (
-            f"plain assemble must not emit atomicType, got:\n{tstore_lines}"
-        )
-
-    def test_atomic_add_bf16_target_emits_atomic_type(self):
-        """atomic=Add into a bf16 GM target is a hardware atomic-add dtype on A2/A3.
-
-        The bf16 assemble lowers to a bf16 atomic-add tile.store (set_atomic_bf16
-        on pto-isa), so the emitted pto.tstore must carry the atomic_add attribute.
-        """
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.BF16], out: pl.Tensor[[16, 16], pl.BF16]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered bf16 pto.tstore, got:\n{tstore_lines}"
-        )
+        assert tstore_lines
+        if atomic == pl.AtomicType.Add:
+            assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines)
+        else:
+            assert all("atomicType" not in line for line in tstore_lines)
 
     def test_atomic_add_tile_target_rejected(self):
         """atomic=Add into an on-chip tile is rejected — no global-memory destination."""
@@ -4974,7 +6543,7 @@ class TestScatterCodegen:
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5000,7 +6569,7 @@ class TestScatterCodegen:
                 dst_in: pl.Tensor[[16, 32], pl.FP32],
                 src: pl.Tensor[[4, 32], pl.FP32],
                 idx: pl.Tensor[[4, 32], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 dst_tile: pl.Tile[[16, 32], pl.FP32] = pl.load(dst_in, [0, 0], [16, 32])
                 src_tile: pl.Tile[[4, 32], pl.FP32] = pl.load(src, [0, 0], [4, 32])
@@ -5026,7 +6595,7 @@ class TestScatterCodegen:
                 self,
                 dst_in: pl.Tensor[[4, 16], pl.FP32],
                 src: pl.Tensor[[4, 8], pl.FP32],
-                out: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
             ) -> pl.Tensor[[4, 16], pl.FP32]:
                 dst_tile: pl.Tile[[4, 16], pl.FP32] = pl.load(dst_in, [0, 0], [4, 16])
                 src_tile: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
@@ -5061,7 +6630,7 @@ class TestCrossCoreSyncCodegen:
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5077,10 +6646,9 @@ class TestCrossCoreSyncCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+            def kernel(self, x: pl.Tensor[[16], pl.FP32]):
                 pl.system.sync_set(event_id=3, pipe=pl.PipeType.MTE3, ffts_mode=1)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "pto.sync.set <PIPE_MTE3>, 3 {ffts_mode = 1 : i32}" in mlir
@@ -5096,10 +6664,9 @@ class TestCrossCoreSyncCodegen:
                 self,
                 ffts_workspace: pl.Tensor[[256], pl.INT64],
                 x: pl.Tensor[[16], pl.FP32],
-            ) -> pl.Tensor[[16], pl.FP32]:
+            ):
                 pl.system.set_ffts(ffts_workspace)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "%arg0: !pto.ptr<i64>" in mlir
@@ -5112,16 +6679,73 @@ class TestCrossCoreSyncCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(
-                self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]
-            ) -> pl.Tensor[[16], pl.FP32]:
+            def kernel(self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]):
                 pl.system.sync_set(event_id, pipe=pl.PipeType.MTE3)
                 pl.system.sync_wait(event_id, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "pto.sync.set <PIPE_MTE3>, %" in mlir
         assert "pto.sync.wait <PIPE_MTE2>, %" in mlir
+
+
+def test_pipeline_flags_codegen_static_and_dynamic():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]):
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, event_id)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, event_id)
+
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
+    func = next(iter(optimized.functions.values()))
+    mlir = codegen.PTOCodegen().generate(ir.Program([func], func.name, optimized.span))
+    assert 'pto.set_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID3"]' in mlir
+    assert 'pto.wait_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID3"]' in mlir
+    assert "pto.set_flag_dyn [#pto.pipe<PIPE_V>, #pto.pipe<PIPE_MTE3>, %" in mlir
+    assert "pto.wait_flag_dyn [#pto.pipe<PIPE_V>, #pto.pipe<PIPE_MTE3>, %" in mlir
+
+
+def test_pipeline_flags_folded_dynamic_event_round_trip():
+    """Folding an INDEX event must preserve the dynamic form through IR dumps."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[16], pl.FP32]):
+            event_id: pl.Scalar[pl.INDEX] = pl.const(3, pl.INDEX)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, event_id, core_type=pl.KernelType.AIV)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event_id, core_type=pl.KernelType.AIV)
+
+    # Simplify substitutes a ConstInt operand; it does not turn it into the
+    # static event_id attribute. RoundtripInstrument must preserve that choice.
+    folded = passes.simplify()(Prog)
+    replayed = pl.parse_program(folded.as_python())
+    ir.assert_structural_equal(folded, replayed)
+    replayed_func = next(iter(replayed.functions.values()))
+    assert isinstance(replayed_func.body, ir.SeqStmts)
+    calls = [stmt.expr for stmt in replayed_func.body.stmts if isinstance(stmt, ir.EvalStmt)]
+    assert len(calls) == 2
+    for call in calls:
+        assert isinstance(call, ir.Call)
+        assert len(call.args) == 1
+        assert isinstance(call.args[0], ir.ConstInt)
+        assert call.args[0].value == 3
+        assert "event_id" not in call.kwargs
+
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(replayed)
+    func = next(iter(optimized.functions.values()))
+    mlir = codegen.PTOCodegen().generate(ir.Program([func], func.name, optimized.span))
+    assert "pto.set_flag_dyn [#pto.pipe<PIPE_MTE2>, #pto.pipe<PIPE_V>, %" in mlir
+    assert "pto.wait_flag_dyn [#pto.pipe<PIPE_MTE2>, #pto.pipe<PIPE_V>, %" in mlir
+    assert 'pto.set_flag["' not in mlir
+    assert 'pto.wait_flag["' not in mlir
 
 
 class TestSyncAllCodegen:
@@ -5129,7 +6753,7 @@ class TestSyncAllCodegen:
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5148,7 +6772,7 @@ class TestSyncAllCodegen:
             def kernel_syncall(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.syncall(core_type=pl.KernelType.AIV)
@@ -5172,7 +6796,7 @@ class TestSyncAllCodegen:
                 x: pl.Tensor[[16, 16], pl.FP32],
                 out: pl.Tensor[[16, 16], pl.FP32],
                 ws: pl.Tensor[[16], pl.INT32],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
@@ -5180,8 +6804,7 @@ class TestSyncAllCodegen:
                     gm_workspace=ws,
                     used_cores=4,
                 )
-                updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
-                return updated
+                pl.store(tile, [0, 0], out)
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -5200,14 +6823,13 @@ class TestSyncAllCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel_syncall_soft(self, ws: pl.Tensor[[4, 4], pl.INT32]) -> pl.Tensor[[4, 4], pl.INT32]:
+            def kernel_syncall_soft(self, ws: pl.Tensor[[4, 4], pl.INT32]):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.MIX,
                     gm_workspace=ws,
                     used_cores=0,
                 )
-                return ws
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -5226,14 +6848,13 @@ class TestSyncAllCodegen:
                 self,
                 ws: pl.Tensor[[16], pl.INT32],
                 participants: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[16], pl.INT32]:
+            ):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.AIV,
                     gm_workspace=ws,
                     used_cores=participants,
                 )
-                return ws
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -5247,14 +6868,13 @@ class TestSyncAllCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel_syncall_soft(self, ws: pl.Tensor[[15], pl.INT32]) -> pl.Tensor[[15], pl.INT32]:
+            def kernel_syncall_soft(self, ws: pl.Tensor[[15], pl.INT32]):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.AIV,
                     gm_workspace=ws,
                     used_cores=0,
                 )
-                return ws
 
         with pytest.raises(ValueError, match="at least 16 INT32 elements"):
             self._generate_mlir(Prog)
@@ -5265,7 +6885,7 @@ class TestFenceCodegen:
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5284,7 +6904,7 @@ class TestFenceCodegen:
             def kernel_fence(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.fence()
@@ -5298,11 +6918,11 @@ class TestFenceCodegen:
 
 
 class TestPipeBarrierCodegen:
-    """Tests that pl.system.bar_* lower to pto.barrier on the expected pipe."""
+    """The parameterized API emits native PTO barriers without event slots."""
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5313,7 +6933,7 @@ class TestPipeBarrierCodegen:
         return codegen_instance.generate(single)
 
     def test_bar_all_emits_pipe_all_barrier(self):
-        """pl.system.bar_all() emits pto.barrier <PIPE_ALL>."""
+        """The ALL form emits pto.barrier <PIPE_ALL>."""
 
         @pl.program
         class Prog:
@@ -5321,10 +6941,10 @@ class TestPipeBarrierCodegen:
             def kernel_bar_all(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
-                pl.system.bar_all()
+                pl.system.barrier(pipe=pl.PipeType.ALL)
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
                 return updated
 
@@ -5332,7 +6952,7 @@ class TestPipeBarrierCodegen:
         assert "pto.barrier <PIPE_ALL>" in mlir, f"pto.barrier <PIPE_ALL> not found in MLIR:\n{mlir}"
 
     def test_bar_v_emits_pipe_v_barrier(self):
-        """pl.system.bar_v() emits pto.barrier <PIPE_V>."""
+        """The V form emits pto.barrier <PIPE_V>."""
 
         @pl.program
         class Prog:
@@ -5340,10 +6960,10 @@ class TestPipeBarrierCodegen:
             def kernel_bar_v(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
-                pl.system.bar_v()
+                pl.system.barrier(pipe=pl.PipeType.V)
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
                 return updated
 
@@ -5351,7 +6971,7 @@ class TestPipeBarrierCodegen:
         assert "pto.barrier <PIPE_V>" in mlir, f"pto.barrier <PIPE_V> not found in MLIR:\n{mlir}"
 
     def test_bar_m_emits_pipe_m_barrier(self):
-        """pl.system.bar_m() emits pto.barrier <PIPE_M>."""
+        """The M form emits pto.barrier <PIPE_M>."""
 
         @pl.program
         class Prog:
@@ -5359,15 +6979,42 @@ class TestPipeBarrierCodegen:
             def kernel_bar_m(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
-                pl.system.bar_m()
+                pl.system.barrier(pipe=pl.PipeType.M)
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
                 return updated
 
         mlir = self._generate_mlir(Prog)
         assert "pto.barrier <PIPE_M>" in mlir, f"pto.barrier <PIPE_M> not found in MLIR:\n{mlir}"
+
+    @pytest.mark.parametrize("pipe", ["MTE1", "MTE2", "MTE3", "M", "V", "S", "FIX", "ALL"])
+    def test_barriers_do_not_emit_flags(self, pipe):
+        source = """
+import pypto.language as pl
+
+@pl.program
+class Prog:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
+        BARRIER_CALL
+        return pl.store(tile, [0, 0], out)
+"""
+        unified = pl.parse_program(
+            source.replace("BARRIER_CALL", f"pl.system.barrier(pipe=pl.PipeType.{pipe})")
+        )
+
+        unified_mlir = self._generate_mlir(unified)
+
+        assert f"pto.barrier <PIPE_{pipe}>" in unified_mlir
+        assert "pto.set_flag" not in unified_mlir
+        assert "pto.wait_flag" not in unified_mlir
 
 
 def _cmo_cacheinvalid_line(mlir: str) -> str:
@@ -5384,7 +7031,7 @@ class TestCacheInvalidCodegen:
 
     def _generate_mlir(self, program_cls) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -5417,7 +7064,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_region(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -5441,7 +7088,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_dyn(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -5466,7 +7113,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_all(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -5485,7 +7132,7 @@ class TestB03TriAndGatherCodegen:
     """Exact PTOAS spellings and attributes for the B03 operators."""
 
     @staticmethod
-    def _generate_mlir(program_cls, backend_type=BackendType.Ascend910B) -> str:
+    def _generate_mlir(program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
         backend.set_backend_type(backend_type)
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
@@ -5567,7 +7214,7 @@ class TestB03TriAndGatherCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 mask: pl.Tile[[16, 32], pl.FP32] = pl.tile.tri(
                     1, [16, 32], valid_shape=[9, 21], dtype=pl.FP32, upper=True
@@ -5620,7 +7267,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 src: pl.Tensor[[16, 128], pl.FP16],
                 offset: pl.Tensor[[8, 8], pl.UINT32],
-                out: pl.Tensor[[8, 128], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 128], pl.FP16]],
             ) -> pl.Tensor[[8, 128], pl.FP16]:
                 src_tile: pl.Tile[[16, 128], pl.FP16] = pl.load(src, [0, 0], [16, 128])
                 offset_tile: pl.Tile[[8, 8], pl.UINT32] = pl.load(offset, [0, 0], [8, 8], valid_shape=[5, 5])
@@ -5809,7 +7456,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[64, 32], pl.FP32],
                 idx: pl.Tensor[[1, 16], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 idx_tile: pl.Tile[[1, 16], pl.INT32] = pl.load(idx, [0, 0], [1, 16])
                 gathered: pl.Tile[[16, 32], pl.FP32] = pl.tile.mgather(mem, idx_tile, coalesce="row")
@@ -5836,7 +7483,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[256], pl.FP32],
                 idx: pl.Tensor[[8, 32], pl.INT32],
-                out: pl.Tensor[[8, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
             ) -> pl.Tensor[[8, 32], pl.FP32]:
                 idx_tile: pl.Tile[[8, 32], pl.INT32] = pl.load(idx, [0, 0], [8, 32])
                 gathered: pl.Tile[[8, 32], pl.FP32] = pl.tile.mgather(mem, idx_tile, coalesce="elem")
@@ -5920,7 +7567,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[64, 32], pl.FP32],
                 idx: pl.Tensor[[1, 16], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 idx_tile: pl.Tile[[1, 16], pl.INT32] = pl.load(idx, [0, 0], [1, 16])
                 gathered: pl.Tile[[16, 32], pl.FP32] = pl.tile.mgather(
@@ -5949,7 +7596,7 @@ class TestB03TriAndGatherCodegen:
                 mem: pl.Tensor[[64, 32], pl.FP16],
                 idx: pl.Tensor[[1, 16], pl.INT32],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered: pl.Tile[[16, 32], pl.FP16] = pl.tile.mgather(
                     mem,
@@ -6010,7 +7657,7 @@ class TestB03TriAndGatherCodegen:
                 # partial box with no address. This operand is scaffolding for
                 # the mgather under test, so it takes the legal K.
                 eye: pl.Tensor[[32, 32], dtype],
-                out: pl.Tensor[[32, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 gathered: pl.Tile[[32, 32], dtype] = pl.tile.mgather(
                     mem,
@@ -6056,7 +7703,7 @@ class TestB03TriAndGatherCodegen:
                 mem: pl.Tensor[[512], dtype],
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], dtype],
-                out: pl.Tensor[[16, 32], dtype],
+                out: pl.Out[pl.Tensor[[16, 32], dtype]],
             ) -> pl.Tensor[[16, 32], dtype]:
                 gathered: pl.Tile[[16, 32], dtype] = pl.tile.mgather(
                     mem,
@@ -6125,7 +7772,7 @@ class TestB03TriAndGatherCodegen:
                 idx: pl.Tensor[[16, 16], pl.INT32],
                 scratch: pl.Tensor[[256], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 gathered: pl.Tile[[16, 16], pl.FP16] = pl.tile.mgather(
                     mem,
@@ -6217,6 +7864,422 @@ class TestB03TriAndGatherCodegen:
 
         with pytest.raises(ValueError, match="scratch must not overlap idx"):
             self._generate_mlir(Prog)
+
+
+class TestA5MixedFp8MatmulCodegen:
+    """`pto.tmatmul` family with the A5 mixed FP8 operand pairs.
+
+    PTOAS v0.74 accepts any (E4M3FN | E5M2) operand pair and HiF8 x HiF8
+    with an f32 destination on A5 (`verifyMatmulTypeTriple`). The
+    operand dtypes therefore have to reach the emitted instruction unchanged, and
+    the target-dependent half of the contract is enforced at codegen.
+
+    Physical K is 64: an 8-bit Left/Right box packs 32 bytes along K, so K must be
+    a multiple of 32.
+    """
+
+    # (lhs, rhs) -> emitted PTOAS dtype spellings
+    _A5_PAIRS = [
+        (pl.FP8E4M3FN, pl.FP8E4M3FN, "f8E4M3FN", "f8E4M3FN"),
+        (pl.FP8E4M3FN, pl.FP8E5M2, "f8E4M3FN", "f8E5M2"),
+        (pl.FP8E5M2, pl.FP8E4M3FN, "f8E5M2", "f8E4M3FN"),
+        (pl.FP8E5M2, pl.FP8E5M2, "f8E5M2", "f8E5M2"),
+        (pl.HF8, pl.HF8, "!pto.hif8", "!pto.hif8"),
+    ]
+
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend950) -> str:
+        backend.reset_for_testing()
+        backend.set_backend_type(backend_type)
+        pm = PassManager.get_strategy(OptimizationStrategy.Default)
+        optimized = pm.run_passes(program_cls)
+        codegen_instance = codegen.PTOCodegen()
+        funcs = list(optimized.functions.values())
+        assert funcs, "Program has no functions"
+        single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
+        return codegen_instance.generate(single)
+
+    @staticmethod
+    def _matmul_program(lhs_dtype, rhs_dtype, form):
+        """One kernel per matmul form, sharing the mixed FP8 operand pair.
+
+        The form is selected here, outside the kernel bodies: a `str` closure
+        variable is not a type the DSL parser can capture.
+        """
+        if form == "base":
+
+            @pl.program
+            class Base:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    a: pl.Tensor[[32, 64], lhs_dtype],
+                    b: pl.Tensor[[64, 32], rhs_dtype],
+                    out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+                ) -> pl.Tensor[[32, 32], pl.FP32]:
+                    lhs: pl.Tile[[32, 64], lhs_dtype] = pl.load(
+                        a, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat
+                    )
+                    rhs: pl.Tile[[64, 32], rhs_dtype] = pl.load(
+                        b, [0, 0], [64, 32], target_memory=pl.MemorySpace.Mat
+                    )
+                    product: pl.Tile[[32, 32], pl.FP32] = pl.tile.matmul(lhs, rhs)
+                    return pl.store(product, [0, 0], out)
+
+            return Base
+
+        if form == "acc":
+
+            @pl.program
+            class Acc:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    a: pl.Tensor[[32, 64], lhs_dtype],
+                    b: pl.Tensor[[64, 32], rhs_dtype],
+                    out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+                ) -> pl.Tensor[[32, 32], pl.FP32]:
+                    lhs: pl.Tile[[32, 64], lhs_dtype] = pl.load(
+                        a, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat
+                    )
+                    rhs: pl.Tile[[64, 32], rhs_dtype] = pl.load(
+                        b, [0, 0], [64, 32], target_memory=pl.MemorySpace.Mat
+                    )
+                    seed: pl.Tile[[32, 32], pl.FP32] = pl.tile.matmul(lhs, rhs)
+                    product: pl.Tile[[32, 32], pl.FP32] = pl.tile.matmul_acc(seed, lhs, rhs)
+                    return pl.store(product, [0, 0], out)
+
+            return Acc
+
+        @pl.program
+        class Bias:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[32, 64], lhs_dtype],
+                b: pl.Tensor[[64, 32], rhs_dtype],
+                bias: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+            ) -> pl.Tensor[[32, 32], pl.FP32]:
+                lhs: pl.Tile[[32, 64], lhs_dtype] = pl.load(
+                    a, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat
+                )
+                rhs: pl.Tile[[64, 32], rhs_dtype] = pl.load(
+                    b, [0, 0], [64, 32], target_memory=pl.MemorySpace.Mat
+                )
+                bias_tile: pl.Tile[[1, 32], pl.FP32] = pl.load(
+                    bias, [0, 0], [1, 32], target_memory=pl.MemorySpace.Mat
+                )
+                product: pl.Tile[[32, 32], pl.FP32] = pl.tile.matmul_bias(lhs, rhs, bias_tile)
+                return pl.store(product, [0, 0], out)
+
+        return Bias
+
+    @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
+    @pytest.mark.parametrize(
+        "form,pto_op", [("base", "pto.tmatmul "), ("acc", "pto.tmatmul.acc"), ("bias", "pto.tmatmul.bias")]
+    )
+    def test_mixed_fp8_operand_dtypes_reach_the_instruction(
+        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
+    ):
+        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
+        line = next(line for line in mlir.splitlines() if pto_op in line)
+        # Each operand keeps its own dtype: the lhs box is col_major/row_major in
+        # left, the rhs row_major/col_major in right, and dst is the f32 Acc tile.
+        assert f"loc=left, dtype={lhs_text}" in line
+        assert f"loc=right, dtype={rhs_text}" in line
+        assert "loc=acc, dtype=f32" in line
+
+    @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
+    @pytest.mark.parametrize(
+        "form,isa_macro",
+        [("base", "TMATMUL("), ("acc", "TMATMUL_ACC("), ("bias", "TMATMUL_BIAS(")],
+    )
+    def test_mixed_fp8_matmul_compiles_with_native_ptoas(
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, isa_macro
+    ):
+        """The real assembler, not just our own expectation of it, accepts the pair."""
+        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert isa_macro in cpp
+
+    @pytest.mark.parametrize("form", ["base", "acc", "bias"])
+    def test_mixed_fp8_matmul_is_rejected_on_a2a3(self, form):
+        """A2/A3 has no FP8 Cube operand, so the pair must fail before PTOAS."""
+        with pytest.raises(ValueError, match="not supported on the 'a2a3' backend"):
+            self._generate_mlir(self._matmul_program(pl.FP8E4M3FN, pl.FP8E5M2, form), BackendType.Ascend910)
+
+
+class TestA5GemvCodegen:
+    """`pto.tgemv` family on A5: the FP8 / HF8 operand pairs and the Acc bridge.
+
+    GEMV is the `M == 1` Cube matmul and shares its operand-pair contract: all
+    three `pto.tgemv*` ops verify element types through PTOAS v0.72's
+    `verifyMatmulTypeTriple` (reached via `verifyMatmulOrGemv` for
+    `pto.tgemv`/`.acc` and `verifyMatBiasCommon` for `.bias`), and their a5
+    TileLib templates carry the matmul `MATMUL_*_DTYPES` signature lists. So the
+    operand dtypes must reach the emitted instruction unchanged, and the
+    target-dependent half of the contract is enforced at codegen.
+
+    The wide dtypes ride along on purpose. Until the static-valid Acc bridge
+    (`EmitStaticValidGemvAccView`) landed, PTOAS v0.72 rejected *every* ordinary
+    `pto.tgemv*` for a5 at *every* dtype -- `verifyGemvTileOperandsA5` chains into
+    `verifyMatTileOperandsA2A3`, whose "static matmul tile shapes lhs[M,K],
+    rhs[K,N], and dst[M,N]" rule reads `getMatmulLogicalShapeVec`, which falls
+    back to the physical extent when the type's valid is dynamic, and a GEMV dst
+    is a 16-row Acc box. So FP16 / FP32 / INT8 are the regression guard for the
+    bridge itself, not just context for the new pairs.
+
+    Physical K is 128: an 8-bit Left/Right box packs 32 bytes along K, so K must
+    be a multiple of 32.
+    """
+
+    # (lhs, rhs) -> emitted PTOAS dtype spellings. HF8 pairs only with itself.
+    _FP8_PAIRS = [
+        (pl.FP8E4M3FN, pl.FP8E4M3FN, "f8E4M3FN", "f8E4M3FN"),
+        (pl.FP8E4M3FN, pl.FP8E5M2, "f8E4M3FN", "f8E5M2"),
+        (pl.FP8E5M2, pl.FP8E4M3FN, "f8E5M2", "f8E4M3FN"),
+        (pl.FP8E5M2, pl.FP8E5M2, "f8E5M2", "f8E5M2"),
+        # HF8 lowers to the PTOAS dialect type `!pto.hif8`, not a bare MLIR f8.
+        (pl.HF8, pl.HF8, "!pto.hif8", "!pto.hif8"),
+    ]
+
+    # The pairs A5 always had. INT8 accumulates in INT32, so it carries its own
+    # output dtype; the rest accumulate in FP32.
+    _WIDE_PAIRS = [
+        (pl.FP16, pl.FP32, "f16"),
+        (pl.BF16, pl.FP32, "bf16"),
+        (pl.FP32, pl.FP32, "f32"),
+        (pl.INT8, pl.INT32, "i8"),
+    ]
+
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend950) -> str:
+        backend.reset_for_testing()
+        backend.set_backend_type(backend_type)
+        pm = PassManager.get_strategy(OptimizationStrategy.Default)
+        optimized = pm.run_passes(program_cls)
+        codegen_instance = codegen.PTOCodegen()
+        funcs = list(optimized.functions.values())
+        assert funcs, "Program has no functions"
+        single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
+        return codegen_instance.generate(single)
+
+    @staticmethod
+    def _gemv_program(lhs_dtype, rhs_dtype, form, out_dtype=None):
+        """One kernel per GEMV form, sharing the operand pair.
+
+        The form is selected here, outside the kernel bodies: a `str` closure
+        variable is not a type the DSL parser can capture.
+        """
+        odt = out_dtype or pl.FP32
+        if form == "base":
+
+            @pl.program
+            class Base:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    a: pl.Tensor[[1, 128], lhs_dtype],
+                    b: pl.Tensor[[128, 64], rhs_dtype],
+                    out: pl.Out[pl.Tensor[[1, 64], odt]],
+                ) -> pl.Tensor[[1, 64], odt]:
+                    lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                    rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                    product = pl.tile.gemv(lhs, rhs)
+                    return pl.store(product, [0, 0], out)
+
+            return Base
+
+        if form == "acc":
+
+            @pl.program
+            class Acc:
+                @pl.function(type=pl.FunctionType.InCore)
+                def kernel(
+                    self,
+                    a: pl.Tensor[[1, 128], lhs_dtype],
+                    b: pl.Tensor[[128, 64], rhs_dtype],
+                    out: pl.Out[pl.Tensor[[1, 64], odt]],
+                ) -> pl.Tensor[[1, 64], odt]:
+                    lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                    rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                    seed = pl.tile.gemv(lhs, rhs)
+                    product = pl.tile.gemv_acc(seed, lhs, rhs)
+                    return pl.store(product, [0, 0], out)
+
+            return Acc
+
+        @pl.program
+        class Bias:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[1, 128], lhs_dtype],
+                b: pl.Tensor[[128, 64], rhs_dtype],
+                bias: pl.Tensor[[1, 64], odt],
+                out: pl.Out[pl.Tensor[[1, 64], odt]],
+            ) -> pl.Tensor[[1, 64], odt]:
+                lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                bias_tile = pl.load(bias, [0, 0], [1, 64], target_memory=pl.MemorySpace.Mat)
+                product = pl.tile.gemv_bias(lhs, rhs, bias_tile)
+                return pl.store(product, [0, 0], out)
+
+        return Bias
+
+    _FORMS = [
+        ("base", "pto.tgemv ", "TGEMV("),
+        ("acc", "pto.tgemv.acc", "TGEMV_ACC("),
+        ("bias", "pto.tgemv.bias", "TGEMV_BIAS("),
+    ]
+
+    @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_fp8_operand_dtypes_reach_the_instruction(
+        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
+    ):
+        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
+        line = next(line for line in mlir.splitlines() if pto_op in line)
+        # Each operand keeps its own dtype: the lhs row vector in left, the rhs
+        # matrix in right, and dst is the f32 Acc tile GEMV always produces.
+        assert f"loc=left, dtype={lhs_text}" in line
+        assert f"loc=right, dtype={rhs_text}" in line
+        assert "loc=acc, dtype=f32" in line
+
+    @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_fp8_gemv_compiles_with_native_ptoas(
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
+    ):
+        """The real assembler, not just our own expectation of it, accepts the pair."""
+        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert isa_macro in cpp
+
+    @pytest.mark.parametrize(("dtype", "out_dtype", "dtype_text"), _WIDE_PAIRS)
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_wide_gemv_compiles_with_native_ptoas(
+        self, tmp_path, dtype, out_dtype, dtype_text, form, pto_op, isa_macro
+    ):
+        """The dtypes A5 always had, which the Acc bridge unblocked along with the new ones.
+
+        Before `EmitStaticValidGemvAccView`, every one of these was rejected by
+        PTOAS v0.72 for a5 with "expects static matmul tile shapes lhs[M,K],
+        rhs[K,N], and dst[M,N]" -- the same message the FP8 pairs got, because the
+        trigger is the 16-row dst Acc box and not the operand dtype.
+        """
+        mlir = self._generate_mlir(self._gemv_program(dtype, dtype, form, out_dtype))
+        line = next(line for line in mlir.splitlines() if pto_op in line)
+        assert f"loc=left, dtype={dtype_text}" in line
+        assert f"loc=right, dtype={dtype_text}" in line
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert isa_macro in cpp
+
+    @staticmethod
+    def _captured(pattern: str, text: str) -> str:
+        """First capture group of `pattern` in `text`, or fail naming both.
+
+        `re.search` returns `Match | None`, so an unchecked `.group(1)` is both a
+        pyright error and a bad failure message: when the emitted shape changes,
+        the test should say which pattern stopped matching, not raise
+        AttributeError on None.
+        """
+        match = re.search(pattern, text)
+        assert match, f"no match for {pattern!r} in:\n{text}"
+        return match.group(1)
+
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_a5_gemv_retypes_the_accumulator_through_a_treshape(self, form, pto_op, isa_macro):
+        """The bridge itself: a static-valid Acc view, used only by the instruction.
+
+        The accumulator's own `pto.alloc_tile` keeps the generic dynamic-valid
+        type (`v_row=?`, live extent in the `valid_row` operand), and the
+        downstream `pto.tstore` keeps reading that original SSA. Only the GEMV's
+        `outs()` -- and, for `.acc`, its `ins()` accumulator, which must stay the
+        same SSA as `outs()` -- sees the re-typed `pto.treshape` view.
+        """
+        mlir = self._generate_mlir(self._gemv_program(pl.FP8E4M3FN, pl.FP8E5M2, form))
+        gemv = next(line for line in mlir.splitlines() if pto_op in line)
+        # The view named in outs() is the one this instruction uses. `.acc` emits
+        # two gemv instructions, each with its own view, so pick by the SSA the
+        # instruction under test actually references rather than by temp name
+        # (`NewNamedTemp` falls back to `%<n>` once a hint is taken).
+        view_ssa = self._captured(r"outs\((%[\w.$]+)", gemv)
+        view = next(
+            line for line in mlir.splitlines() if line.lstrip().startswith(f"{view_ssa} = pto.treshape")
+        )
+        src_ty, dst_ty = view.split(" -> ")
+        assert "loc=acc" in src_ty and "v_row=?" in src_ty, "the view's SOURCE is the dynamic-valid Acc tile"
+        assert "v_row=1" in dst_ty, "the view's RESULT states the single valid row"
+        # The physical box is unchanged -- this re-types, it does not re-shape.
+        assert "rows=16, cols=64" in src_ty and "rows=16, cols=64" in dst_ty
+
+        acc_ssa = self._captured(r"pto\.treshape (%[\w.$]+)", view)
+        if form == "acc":
+            # ins() acc_in and outs() dst must stay the same SSA value.
+            assert gemv.split("ins(")[1].startswith(view_ssa)
+        store = next(line for line in mlir.splitlines() if "pto.tstore" in line)
+        assert acc_ssa in store, "the store must keep reading the original accumulator SSA"
+        assert view_ssa not in store.split("outs(")[0], "the store must not read through the view"
+
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_a2a3_gemv_keeps_the_dynamic_valid_accumulator(self, form, pto_op, isa_macro):
+        """A2/A3 must be untouched: it reaches `verifyGemvValidShapes`, which compares
+        valid rows only, so a dynamic-valid Acc type was never a problem there and the
+        bridge must not fire."""
+        mlir = self._generate_mlir(self._gemv_program(pl.FP16, pl.FP16, form), BackendType.Ascend910)
+        assert not [ln for ln in mlir.splitlines() if "pto.treshape" in ln and "loc=acc" in ln]
+        gemv = next(line for line in mlir.splitlines() if pto_op in line)
+        assert "loc=acc, dtype=f32, rows=16, cols=64, v_row=?" in gemv.split("outs(")[1]
+
+    def test_a5_gemv_skips_the_bridge_for_a_narrowed_n(self):
+        """A partially-valid N must NOT take the bridge -- it would introduce a mismatch.
+
+        The matmul shape rule the bridge satisfies has three clauses, and making the
+        dst's logical shape static turns on a second one:
+        `rhs logical N == dst logical N`. The rhs type's valid stays dynamic (PyPTO's
+        generic `alloc_tile` carries it in a `valid_col` operand), so
+        `getMatmulLogicalShapeVec` reads the rhs's *physical* N -- 64 here -- against
+        a static dst N of 40. So the bridge declines, leaving a narrowed-N GEMV
+        exactly as unassemblable for a5 as it was before, rather than trading one
+        rejection for another. Unblocking it needs every GEMV operand re-typed.
+        """
+
+        @pl.program
+        class NarrowN:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[1, 128], pl.FP8E4M3FN],
+                b: pl.Tensor[[128, 64], pl.FP8E5M2],
+                out: pl.Out[pl.Tensor[[1, 40], pl.FP32]],
+            ) -> pl.Tensor[[1, 40], pl.FP32]:
+                lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                rhs = pl.load(
+                    b,
+                    [0, 0],
+                    [128, 64],
+                    valid_shape=[128, 40],
+                    target_memory=pl.MemorySpace.Mat,
+                    clamp=True,
+                )
+                return pl.store(pl.tile.gemv(lhs, rhs), [0, 0], out)
+
+        mlir = self._generate_mlir(NarrowN)
+        assert not [ln for ln in mlir.splitlines() if "pto.treshape" in ln and "loc=acc" in ln]
+        gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        assert "v_row=?" in gemv.split("outs(")[1], "the accumulator keeps its dynamic-valid type"
+
+    @pytest.mark.parametrize("form", ["base", "acc", "bias"])
+    def test_fp8_gemv_is_rejected_on_a2a3(self, form):
+        """A2/A3 has no FP8 Cube operand, so the pair must fail before PTOAS."""
+        with pytest.raises(ValueError, match="not supported on the 'a2a3' backend"):
+            self._generate_mlir(self._gemv_program(pl.FP8E4M3FN, pl.FP8E5M2, form), BackendType.Ascend910)
 
 
 if __name__ == "__main__":

@@ -17,9 +17,77 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, Call, Expr, Span
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
+from ..system_ops import _check_enum
+
+
+def put_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Span | None = None) -> Call:
+    """Submit a single-peer PUT from a dense local GM view to a remote window.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA session created by pld.system.make_session.
+        span: Source location for the call. Captured from the caller when omitted.
+
+    Returns:
+        A tuple-valued call returning the destination alias and completion event.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    return _ir_core.create_op_call("pld.tile.put_async", [dst, peer_expr, src, session], {}, actual_span)
+
+
+def get_async(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+    span: Span | None = None,
+) -> Call:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    dst may be ordinary device memory or a window in any communication domain.
+    The full src range must lie in the peer's registered memory region for this session.
+
+    Args:
+        dst: Local GM destination with the same shape and dtype as src.
+        peer: Rank supplying the data.
+        src: Window-bound source on the remote rank.
+        session: AIV-local URMA session created by pld.system.make_session.
+        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: Native queue publication policy. Wait does not publish deferred work.
+        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
+        span: Source location for the call. Captured from the caller when omitted.
+
+    Returns:
+        A tuple-valued call returning the destination alias and completion event.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    controls: dict[str, int] = {}
+    if cqe_policy is not None:
+        controls["cqe_policy"] = int(
+            _check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", "pld.tile.get_async")
+        )
+    if submit_mode is not None:
+        controls["submit_mode"] = int(
+            _check_enum(submit_mode, AsyncSubmitMode, "submit_mode", "pld.tile.get_async")
+        )
+    if batch_size is not None:
+        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
+            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
+        controls["batch_size"] = batch_size
+    return _ir_core.create_op_call(
+        "pld.tile.get_async", [dst, peer_expr, src, session], controls, actual_span
+    )
 
 
 def remote_load(
@@ -163,7 +231,7 @@ def put(
     and dtype as ``stage``.
 
     ``atomic=Add`` requires an fp32/bf16/fp16/int32/int16/int8 destination (the
-    hardware atomic-add dtypes); a bf16 destination is Ascend910B-only, checked
+    hardware atomic-add dtypes); a bf16 destination is Ascend910-only, checked
     by the ``AtomicAddDtypeValid`` verifier.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
@@ -228,4 +296,12 @@ def get(
     return _ir_core.create_op_call("pld.tile.get", args, {}, actual_span)
 
 
-__all__ = ["get", "remote_load", "remote_store", "put", "_remote_load_with_physical_tail_padding"]
+__all__ = [
+    "get",
+    "get_async",
+    "put_async",
+    "remote_load",
+    "remote_store",
+    "put",
+    "_remote_load_with_physical_tail_padding",
+]

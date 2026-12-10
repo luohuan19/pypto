@@ -1,5 +1,9 @@
 # 运行时 DFX（Design For X）开关
 
+> **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
+> 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
+> `execution_mode`。参见[目标映射](08-entry-points.md#迁移旧-platform-示例)。
+
 PyPTO 将 Simpler 的五项运行时诊断子功能以独立开关的形式暴露在
 [`RunConfig`](../../../python/pypto/runtime/runner.py) 上。每个开关都映射到
 Simpler 的 `CallConfig` 字段，以及 `tests/st/conftest.py` 中对应的 pytest
@@ -11,7 +15,7 @@ flag。字段名与 Simpler 保持一致；旧拼写 `enable_l2_swimlane` /
 | `RunConfig` 字段 | pytest flag | `CallConfig` 成员 | `dfx_outputs/` 下产物 | 后处理工具 |
 | ---------------- | ----------- | ----------------- | --------------------- | ---------- |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane`（= `4`）/ `--chip-swimlane-level N` | `enable_chip_swimlane`（`0` 关 .. `4` 全量） | `chip_swimlane_records.json` | `swimlane_converter` → `merged_swimlane_*.json` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]`（裸 flag = `1`） | `enable_dump_args`（`0` 关，`1` 部分，`2` 全量） | `args_dump/{args_dump.json,bin}` | `dump_viewer`（手动） |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]`（裸 flag = `1`） | `enable_dump_args`（`0/off`、`1/partial`、`2/hybrid`、`3/full`） | `args_dump/{args_dump.json,args.bin}` | `dump_viewer`（手动） |
 | `enable_pmu: int` | `--enable-pmu [N]`（裸 flag = `2`） | `enable_pmu`（`0` 关，`>0` 事件类型） | `pmu.csv` | — |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `enable_dep_gen` | `deps.json` | `deps_viewer`（手动） |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `enable_scope_stats` | `scope_stats/scope_stats.jsonl` | `scope_stats_plot`（手动） |
@@ -66,11 +70,26 @@ dispatch——若共用同一 prefix，各次 dispatch 会互相覆盖同名产�
 └── rank1/d0/
 ```
 
-`d{k}` 是该卡在本次 run 内的第 k 次 dispatch，每次 run 从 `d0` 重新计数。
+`d{k}` 是该卡的第 k 次 dispatch，与 worker 子进程内的 capture 计数保持一致。
+one-shot worker 每次 run 都会 fork 新的子进程，因此计数从 `d0` 重新开始；
+prepared / persistent worker 跨 run 复用同一个子进程，因此计数会**延续**，
+后续 run 的目录编号不从 0 开始。
 每次 dispatch 都归档在实际运行它的芯片下：带 `device=` 的按自身 rank，
 comm-less 的（没有 `device=`）则按被分配到的芯片——这类 dispatch 按提交
 顺序在程序的各芯片间轮询分配。每个叶子目录内是上表所述的扁平产物，
 因此在单个 dispatch 目录内 L2 契约完全适用。
+
+prepared worker 开启芯片泳道后，每次调用都写入
+`dfx_outputs/session-<worker UUID>/run-<dispatch ID>/rank{r}/d{k}/`。
+同一次调用的抓图和计时共用一个 run 目录，转换器只读取该目录。此前各个
+decode 步骤的计时记录、依赖图、程序名和 trace 都会保留。若需定位某次调用，
+可通过 `handle = worker.submit(...)` 提交，等待 `handle.result()` 返回，
+再将 `handle.capture_directory` 传给离线转换器，并用 `--dispatch dN`
+或 `--dispatch-id RUN_ID:TASK_SLOT` 选择要分析的 dispatch。
+
+worker 关闭后仍可分析其 session。新 worker 首次在同一输出目录采集泳道时，
+会清理已标记关闭的 session。并发 worker 分别使用各自的 session。若进程异常
+退出，可能留下未标记的 session 目录，确认 worker 已退出后可手动删除。
 
 该路径只记录 dispatch 跑在**哪里**，不记录它跑的是**什么**，因此
 `_submit_chip` 还会写一份 `dispatch_program.json`，指明背后的
@@ -108,8 +127,11 @@ join——device 热路径不再记录 per-task fanout，因此没有 dep_gen �
 分布式 L3 使用相同的抓图/计时拆分，但不经过 L2 抓图子进程。one-shot
 路径为每趟创建新的 Worker 生命周期；prepared `DistributedWorker` 保留
 resident handle 和已 fork 的层级，但进入两个独立的 `Worker.run()` fence：
-先仅开 dep-gen，再开泳道并强制关闭 dep-gen。两趟都会重置每张卡的 dispatch
-计数，因此图和计时产物会合并到相同的 `rank{r}/d{k}` 目录。两趟都会实际
+先仅开 dep-gen，再开泳道并强制关闭 dep-gen。每张卡的 dispatch 计数跨子进程
+延续，因此两趟会落在**不同**的 `rank{r}/d{k}` 目录；随后的后处理依据子进程的
+身份 sidecar 将两者配对，并把计时产物前向折叠进抓图目录，从而恢复「每次
+dispatch 一个目录」的布局。计时趟自身的 program 标记以
+`dispatch_program.timing.json` 的名字一并保留。两趟都会实际
 执行程序，且不会在中间恢复可写参数，这与现有 one-shot L3 replay 语义一致。
 
 L2 子进程用两种方式重建编排实参：被 pytest harness 驱动时从 `golden.py` 重新生成
@@ -153,9 +175,32 @@ pytest tests/st/runtime/ \
 
 ## 选择性张量 Dump
 
-`enable_dump_args` 是一个**级别**（`0`=off、`1`=partial、`2`=full；
-`True`→`1`、`False`→`0`）。级别 `2` 会把每个 task 的每个绑定都写入
-`args_dump/`。在大规模工作负载下，host 端 dump 收集器（约 42 MB/s 排空
+Python 和命令行均支持四个 dump 级别。`0`/`off` 关闭采集，`1`/`partial` 只采集已标记的张量，
+`2`/`hybrid` 记录所有任务参数的元数据，仅写入已标记张量的数据，`3`/`full` 将每个任务的全部输入和输出写入 `args_dump/`。
+模式名称不区分大小写。Python 也接受 `False`（0）和 `True`（1）。
+
+如果此前用 `enable_dump_args=2` 或 `--dump-args 2` 进行全量 dump，请改用 `3` 或 `"full"`。
+级别 `2`（`"hybrid"`）现在会记录所有任务参数的元数据，只写入已标记张量的数据。
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+在大规模工作负载下，全量 dump 时 host 端收集器（约 42 MB/s 排空
 速率）会被打满，进而 AICPU 会被 STARS 算子执行超时机制杀掉 —— 1 GB 量级的
 KV-cache 等大绑定填充队列的速度远快于排空速度。可以用 **partial**（级别 `1`）
 并标记只关注的张量把 dump 范围收窄。提供两种入口，底层都由 runtime 的
@@ -191,9 +236,7 @@ with pl.manual_scope():
 用 `pl.dump_tag` 标记它的输入，或用 `pl.submit(..., dumps=[...])` 提交它。
 两种入口都写入消费 Call / `Submit` 的同一个 `dump_vars` attr，以 **Var 身份**
 跟踪 —— 而非名字。它像 `Submit::deps_` 一样随 SSA、内联、codegen 流动，
-因此没有模糊名字匹配、没有误报。这些标记仅在部分 dump（`enable_dump_args == 1`）
-下生效；dump 关闭（`0`）时不起作用，全量 dump（`2`）下也无意义——后者会捕获每个
-绑定。
+因此没有模糊名字匹配、没有误报。部分和混合模式均使用标记选择张量。混合模式还记录未标记的输入和输出的元数据，仅保存已标记张量的数据。
 
 `pl.dump_tag` 同样可以写在 Inline helper（`@pl.jit.inline` /
 `FunctionType.Inline`）内，对两种 kernel 调用风格都生效：

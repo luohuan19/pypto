@@ -50,10 +50,11 @@ class TestWrapperErrorsThroughParser:
             def main(
                 config: pl.Tensor[[1], pl.FP32],
                 out: pl.Tensor[[1], pl.FP32],
+                destination: pl.Out[pl.Tensor[[1], pl.FP32]],
             ) -> pl.Tensor[[1], pl.FP32]:
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 _ = pl.exp(a)  # pyright: ignore[reportArgumentType]
-                return out
+                return pl.assemble(destination, out, [0])
 
         msg = exc_info.value.message  # type: ignore[attr-defined]
         assert "pl.exp" in msg
@@ -131,9 +132,10 @@ class TestSpanPropagatesIntoWrapperConstructedNodes:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         # Walk the IR: locate the pl.add Call and verify its span filename
         # matches this test file (the parse site), not tile_ops.py /
@@ -189,6 +191,7 @@ class TestFullPythonCallingConvention:
             def main(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP16],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 # All positional
                 t_pos: pl.Tile[[16, 16], pl.FP16] = pl.tile.load(x, [0, 0], [16, 16])
@@ -200,7 +203,7 @@ class TestFullPythonCallingConvention:
                 t_add: pl.Tile[[16, 16], pl.FP16] = pl.add(lhs=t_pos, rhs=t_mix)
                 # Suppress "unused" warnings while exercising every call site
                 _ = (t_kw, t_add)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         # Each pl.tile.load lowers to one tile.load Call; the program should
         # contain exactly three of them regardless of how the source spelled
@@ -229,13 +232,14 @@ class TestFullPythonCallingConvention:
             def main(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
             ) -> pl.Tensor[[16, 16], pl.BF16]:
                 # Positional dtype attribute
                 a: pl.Tensor[[16, 16], pl.BF16] = pl.cast(x, pl.BF16)
                 # Keyword dtype attribute
                 b: pl.Tensor[[16, 16], pl.BF16] = pl.cast(x, target_type=pl.BF16)
                 _ = a
-                return b
+                return pl.assemble(destination, b, [0, 0])
 
         cast_calls: list[ir.Call] = []
 
@@ -247,6 +251,35 @@ class TestFullPythonCallingConvention:
 
         _Collect().visit_program(Prog)
         assert len(cast_calls) == 2, f"expected 2 cast calls, got {len(cast_calls)}"
+
+    @pytest.mark.parametrize("kind", ["Tensor", "Tile"])
+    @pytest.mark.parametrize("dtype_source, expected_dtype", [("x", pl.FP32), ("y", pl.FP16)])
+    @pytest.mark.parametrize("keyword", [False, True])
+    def test_ir_dtype_attribute_works_positional_and_keyword(
+        self, kind, dtype_source, expected_dtype, keyword
+    ):
+        """IR type metadata must resolve before the guard against closure evaluation."""
+        dtype_arg = f"{dtype_source}.dtype"
+        input_name = "y" if dtype_source == "x" else "x"
+        if keyword:
+            dtype_arg = f"target_type={dtype_arg}"
+        func = pl.parse(f"""
+@pl.function
+def cast_dtype(x: pl.{kind}[[16, 16], pl.FP32], y: pl.{kind}[[16, 16], pl.FP16]):
+    result = pl.cast({input_name}, {dtype_arg})
+    return result
+""")
+        assert isinstance(func, ir.Function)
+        assert isinstance(func.body, ir.SeqStmts)
+        binding = func.body.stmts[0]
+        assert isinstance(binding, ir.AssignStmt)
+        assert isinstance(binding.value, ir.Call)
+        assert binding.value.op.name == ir.get_op(f"{kind.lower()}.cast").name
+        result_type = binding.value.type
+        assert isinstance(result_type, (ir.TensorType, ir.TileType))
+        # Use the other parameter's dtype: same-dtype casts are invalid, and
+        # success must not mask a fallback that silently keeps the input dtype.
+        assert result_type.dtype == expected_dtype
 
 
 if __name__ == "__main__":

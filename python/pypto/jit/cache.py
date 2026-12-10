@@ -14,14 +14,13 @@ Persistent dispatch uses full typed identities and immutable transactions in
 extents do not create unnecessary specializations.
 """
 
-import dataclasses
 import hashlib
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from pypto.pypto_core import DataType
-from pypto.pypto_core.passes import MemoryPlanner, RuntimeKind, runtime_kind_to_name
+from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner, RuntimeKind
+from pypto.runtime.jit_cache import TensorCacheInfo, compile_option_identity
+from pypto.runtime.jit_cache import freeze_config_value as _freeze
 
 if TYPE_CHECKING:
     from pypto.ir.pass_manager import OptimizationStrategy
@@ -52,27 +51,6 @@ compiled under an older contract can never be served to a newer request.
 """
 
 
-@dataclass(frozen=True)
-class TensorCacheInfo:
-    """Per-tensor component of a cache key.
-
-    Attributes:
-        name: Parameter name.
-        shape: Shape tuple with None for dynamic dimensions.
-        dtype: DataType of the tensor.
-        layout: Annotated tensor layout, or None when the annotation omits it.
-            Included because a layout may reach the annotation through a
-            closure variable (``L = pl.NZ; ... pl.Tensor[[...], pl.FP32, L]``),
-            leaving the source text — and thus ``source_hash`` — unchanged
-            while the compiled artifact differs.
-    """
-
-    name: str
-    shape: tuple[int | None, ...]
-    dtype: DataType
-    layout: "TensorLayout | None" = None
-
-
 class CacheKey(NamedTuple):
     """Named specialization components, retaining tuple equality and hashing.
 
@@ -86,22 +64,6 @@ class CacheKey(NamedTuple):
     tensor_infos: tuple[TensorCacheInfo, ...]
     dist_config: tuple[Any, ...] | None
     compile_opts: tuple[Any, ...] | None
-
-
-def _freeze(value: Any) -> Any:
-    """Recursively convert a value into a hashable, deterministic form.
-
-    Dataclasses become a tuple of ``(field_name, frozen_value)`` pairs and
-    lists/tuples become tuples, so a ``DistributedConfig`` (which has a mutable
-    ``device_ids`` list and is therefore unhashable) can participate in the
-    cache key. Field-name pairing keeps the key stable and self-describing if
-    new fields are added.
-    """
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return tuple((f.name, _freeze(getattr(value, f.name))) for f in dataclasses.fields(value))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze(v) for v in cast("Sequence[Any]", value))
-    return value
 
 
 def compute_source_hash(sources: list[str]) -> str:
@@ -141,6 +103,9 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     dep_layouts: tuple[tuple[str, str, str], ...] = (),
     runtime: RuntimeKind = RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     enable_buffer_ir: bool = True,
+    enable_software_pipeline: bool = False,
+    allow_reg_spill: bool = True,
+    sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
@@ -194,19 +159,24 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
             changes the placement and whether physical addresses are baked
             into the artifact; without it, compiling one kernel under multiple
             planners would hand a later call the wrong artifact.
-        enable_pypto_l0c_double_buffer: Effective legacy-PYPTO chooser dbC=2
-            (L0C double-buffer) opt-in resolved from the active ``PassContext``.
-            Included for ``PYPTO`` because it changes AutoTileMatmulL0 output
-            and allocation. Canonicalized to false for ``DSA_RP`` and ``PTOAS``,
-            which enable dbC=2 automatically regardless of this flag.
+        enable_pypto_l0c_double_buffer: Stored legacy flag resolved from the
+            active ``PassContext``. Its existing key representation is retained
+            for compatibility: included for ``PYPTO``, canonicalized to false
+            for ``DSA_RP`` and ``PTOAS``. Automatic dbC is disabled for PYPTO
+            and DSA_RP; PTOAS retains it independently of this value.
+        sync_strategy: Effective PTOAS synchronization policy. Included for both
+            in-memory and persistent cache identity; EVENT is the default.
         runtime: Effective Simpler runtime ABI resolved from the active
             ``PassContext``. Included in the key because it is baked into the
             artifact's ``kernel_config.py`` and decides which worker can bind
             the program; without it a ``host_build_graph`` call would silently
             reuse a ``tensormap_and_ringbuffer`` artifact.
+        allow_reg_spill: A5 RegScope spill policy; separates guarded and unguarded artifacts.
         enable_buffer_ir: Whole-kernel Buffer IR selection from the active
             ``PassContext``. It changes storage legalization and separates
             artifacts from explicit Off mode under every memory planner.
+        enable_software_pipeline: Effective software pipeline opt-in. Separates
+            rotating-slot kernels from kernels produced by unroll lowering.
 
     Returns:
         Hashable CacheKey tuple.
@@ -229,20 +199,25 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         )
 
     dist_key = _freeze(distributed_config) if distributed_config is not None else None
-    effective_pypto_dbc = enable_pypto_l0c_double_buffer and memory_planner in (
-        None,
-        MemoryPlanner.PYPTO,
+    shared = compile_option_identity(
+        analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
+        emit_source_loc=emit_source_loc,
+        memory_planner=memory_planner,
+        enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
+        runtime=runtime,
+        platform=platform,
+        sync_strategy=sync_strategy,
+        enable_buffer_ir=enable_buffer_ir,
+        enable_software_pipeline=enable_software_pipeline,
+        allow_reg_spill=allow_reg_spill,
     )
+    # Keep the serialized AST tuple byte-for-byte compatible: dep_layouts
+    # historically sits between the planner/dbC fields and runtime identity.
     compile_opts = (
         ("scalar_semantics", SCALAR_SEMANTICS),
-        ("analyze_auto_scopes_for_deps", analyze_auto_scopes_for_deps),
-        ("emit_source_loc", emit_source_loc),
-        ("memory_planner", None if memory_planner is None else str(memory_planner)),
-        ("enable_pypto_l0c_double_buffer", effective_pypto_dbc),
+        *shared[:4],
         ("dep_layouts", dep_layouts),
-        ("runtime", runtime_kind_to_name(runtime)),
-        ("enable_buffer_ir", enable_buffer_ir),
-        ("buffer_ir_version", 5 if enable_buffer_ir else 0),
+        *shared[4:],
     )
     return CacheKey(
         source_hash,

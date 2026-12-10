@@ -14,13 +14,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -94,6 +97,17 @@ inline ExprPtr MakeZeroOffsets(size_t ndim, const Span& span) {
   return std::make_shared<MakeTuple>(zeros, span);
 }
 
+/// Physical rows for a rank-2 FP32 column occupying whole 32-byte Vec blocks.
+inline std::optional<int64_t> Fp32ColumnCapacity(const std::vector<ExprPtr>& shape, DataType dtype) {
+  if (dtype != DataType::FP32 || shape.size() != 2 || !IsConstValue(shape[1], 1)) return std::nullopt;
+  const auto rows = As<ConstInt>(shape[0]);
+  if (!rows || rows->value_ <= 0) return std::nullopt;
+  constexpr int64_t kBlockElements = 8;
+  CHECK_SPAN(rows->value_ <= std::numeric_limits<int64_t>::max() - (kBlockElements - 1), rows->span_)
+      << "FP32 column exceeds the supported tile size";
+  return (rows->value_ + kBlockElements - 1) / kBlockElements * kBlockElements;
+}
+
 /// Build a MakeTuple from a shape vector.
 inline ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& shape, const Span& span) {
   return std::make_shared<MakeTuple>(shape, span);
@@ -113,34 +127,33 @@ inline ExprPtr MakeSignalOffsets(const ExprPtr& rank_expr, const ExprPtr& row_ex
   return std::make_shared<MakeTuple>(std::move(elements), span);
 }
 
-/// The BackendHandler a conversion should consult, or nullptr when no backend
-/// is configured (the plain-IR unit-test paths).
-inline const backend::BackendHandler* ActiveBackendHandler() {
-  if (!backend::BackendConfig::IsConfigured()) return nullptr;
-  const auto* ctx = PassContext::Current();
-  return ctx != nullptr ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
+/// Standalone conversions can run without a configured target.
+inline const backend::Backend* ActiveBackend() {
+  if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();
+  return backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
 }
 
-/// Geometry of the scratch tile `pto.tsel` takes as its 4th operand.
-///
-/// `tile.sel` / `tile.sels` make the *tile* caller supply that operand, because
-/// tile buffer lifetimes are user-managed there. Every lowering that synthesizes
-/// one instead — the tensor conversions, `tile.select` — has to size it the same
-/// way, and the sizing is architecture-defined, so it lives on BackendHandler.
-/// Without a configured backend, fall back to the A5 geometry.
+/// Query the registered select rule before constructing a Call. Standalone
+/// IR passes historically use A5 geometry and no dtype gate without a target;
+/// preserve that fallback here, without assigning defaults to other backends.
+inline backend::OpScratchPlan PlanSelectScratch(const std::string& op_name,
+                                                const backend::OpScratchRequest& request) {
+  const auto* target = ActiveBackend();
+  if (!target) {
+    return {backend::OpScratchStatus::Required, backend::TileScratchSpec{DataType::UINT8, 1, 32}, ""};
+  }
+  const auto plan = target->PlanOpScratch(op_name, request);
+  INTERNAL_CHECK(plan.has_value()) << "Internal error: missing scratch rule for " << op_name;
+  return *plan;
+}
+
+/// TSEL synthesis is source-independent. Existing tensor conversions need
+/// only the geometry, whereas composite select also supplies the source dtype.
 inline backend::TileScratchSpec TselScratchSpec() {
-  const auto* handler = ActiveBackendHandler();
-  if (handler != nullptr) return handler->GetTselScratchSpec();
-  return {DataType::UINT8, 1, 32};
-}
-
-/// Geometry of the scratch tile `pto.tsels` takes as its 3rd operand. Unlike
-/// TSEL's it depends on the source tile — A2/A3 sizes it against one complete
-/// physical source row, in the source dtype.
-inline backend::TileScratchSpec TselsScratchSpec(DataType src_dtype, int64_t src_cols) {
-  const auto* handler = ActiveBackendHandler();
-  if (handler != nullptr) return handler->GetTselsScratchSpec(src_dtype, src_cols);
-  return {DataType::UINT8, 1, 32};
+  const auto plan = PlanSelectScratch("tile.sel", {});
+  INTERNAL_CHECK(plan.status == backend::OpScratchStatus::Required && plan.spec)
+      << "Internal error: TSEL scratch geometry must be known";
+  return *plan.spec;
 }
 
 }  // namespace pypto::ir::tile_conversion_utils

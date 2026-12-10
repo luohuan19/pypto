@@ -25,9 +25,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_flat_gather_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/gather_compare_scratch.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -50,6 +52,7 @@
 namespace pypto {
 namespace ir {
 
+using tile_conversion_utils::Fp32ColumnCapacity;
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
 
@@ -66,15 +69,13 @@ constexpr int kCastModeRound = 2;
 
 bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
 
-const backend::BackendHandler* GetActiveBackendHandler() {
-  return tile_conversion_utils::ActiveBackendHandler();
-}
-
-// A5 index-form gather needs full-tile flat indices; A2A3 keeps the legacy
-// per-row path (see RegisterGatherOps Case 1/2).
-bool IsA5TargetArch() {
-  const auto* handler = GetActiveBackendHandler();
-  return handler != nullptr && handler->GetPtoTargetArch() == "a5";
+// Without flat-index gather, lower each row separately.
+bool SupportsFlatIndexGather() {
+  const auto* ctx = PassContext::Current();
+  const auto* backend =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  return backend && backend->GetExtension<backend::AscendFlatGatherSpec>() != nullptr;
 }
 
 // Detect row-broadcast pattern: [M, N] op [M, 1] or [M, 1] op [M, N]
@@ -91,6 +92,53 @@ std::pair<int, int> DetectRowBroadcast(const std::vector<ExprPtr>& args) {
   if (rhs_is_col_vec) return {0, 1};
   if (lhs_is_col_vec) return {1, 0};
   return {-1, -1};
+}
+
+ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
+                                  const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                  const Span& span) {
+  const auto lhs = As<TileType>(args[0]->GetType());
+  const auto rhs = As<TileType>(args[1]->GetType());
+  INTERNAL_CHECK_SPAN(lhs && rhs, span) << "tensor.mul requires tile operands after memory promotion";
+  auto& reg = OpRegistry::GetInstance();
+  if (PhysicalShapesEqual(lhs->shape_, rhs->shape_)) {
+    return ConversionResult{reg.Create("tile.mul", args, kwargs, span)};
+  }
+
+  // A native column operand can have extra physical rows for block alignment.
+  // Row expansion reads the matrix's valid rows.
+  std::optional<size_t> broadcast_axis;
+  if (lhs->shape_.size() == 2 && rhs->shape_.size() == 2) {
+    for (size_t axis = 0; axis < 2; ++axis) {
+      const bool same_extent =
+          DimensionsEqual(lhs->shape_[1 - axis], rhs->shape_[1 - axis]) ||
+          (axis == 1 &&
+           ProveValidExtentEqual(GetValidShape(lhs)[0], GetValidShape(rhs)[0]) == ProofResult::kTrue);
+      if (same_extent && IsConstOne(lhs->shape_[axis]) != IsConstOne(rhs->shape_[axis])) {
+        broadcast_axis = axis;
+        break;
+      }
+    }
+  }
+  CHECK_SPAN(broadcast_axis.has_value(), span)
+      << "tensor.mul cannot lower broadcast from " << FormatShape(lhs->shape_) << " and "
+      << FormatShape(rhs->shape_) << ": expected equal shapes or a rank-2 single-axis broadcast";
+
+  // Multiplication commutes, but the hardware always reads the vector from src1.
+  const size_t axis = *broadcast_axis;
+  const size_t vector_idx = IsConstOne(lhs->shape_[axis]) ? 0 : 1;
+  const size_t matrix_idx = 1 - vector_idx;
+  const auto& vector = vector_idx == 0 ? lhs : rhs;
+  const auto matrix_valid = GetValidShape(matrix_idx == 0 ? lhs : rhs);
+  const auto vector_valid = GetValidShape(vector);
+  CHECK_SPAN(
+      ProveValidExtentEqual(vector_valid[axis], vector->shape_[axis]) == ProofResult::kTrue &&
+          ProveValidExtentLessEqual(matrix_valid[1 - axis], vector_valid[1 - axis]) == ProofResult::kTrue,
+      span)
+      << "tensor.mul broadcast vector must cover the matrix valid region, got matrix valid_shape "
+      << FormatShape(matrix_valid) << " and vector valid_shape " << FormatShape(vector_valid);
+  return ConversionResult{reg.Create(axis == 0 ? "tile.col_expand_mul" : "tile.row_expand_mul",
+                                     {args[matrix_idx], args[vector_idx]}, span)};
 }
 
 // Allocate a Vec scratch tile shaped like ``model``, append its binding to
@@ -305,9 +353,25 @@ void OpConversionRegistry::RegisterScalarAndUnaryOps() {
   RegisterSimple("tensor.sin", "tile.sin");
   RegisterSimple("tensor.cos", "tile.cos");
   RegisterSimple("tensor.sqrt", "tile.sqrt");
+  // Coefficient slices can inherit a parent pitch which is absent from their
+  // logical tensor shape. Finish these conversions after the kernel body has
+  // been bridged, when the original on-chip storage and offsets are known.
+  for (const std::string name : {"tensor.quant", "tensor.dequant"}) {
+    RegisterCustom(name, [name](const auto& args, const auto& kwargs, const Span& span) {
+      const auto source = As<TileType>(args[0]->GetType());
+      INTERNAL_CHECK_SPAN(source, span) << name << " requires a tile after GM bridging";
+      const auto dtype =
+          name == "tensor.dequant" ? DataType::FP32 : (args.size() == 3 ? DataType::UINT8 : DataType::INT8);
+      TileView view;
+      view.valid_shape = GetValidShape(source);
+      auto result = std::make_shared<TileType>(source->shape_, dtype, std::nullopt, view, MemorySpace::Vec);
+      return ConversionResult{
+          std::make_shared<Call>(OpRegistry::GetInstance().GetOp(name), args, kwargs, result, span)};
+    });
+  }
   RegisterSimple("tensor.cast", "tile.cast");
 
-  // tensor.rsqrt → tile.rsqrt (basic) or tile.rsqrt(src, tmp) (high-precision).
+  // tensor.rsqrt preserves high_precision when lowering to tile.rsqrt.
   // The tmp scratch tile is allocated via tile.create when high_precision=True.
   RegisterCustom(
       "tensor.rsqrt",
@@ -331,7 +395,7 @@ void OpConversionRegistry::RegisterScalarAndUnaryOps() {
         std::vector<StmtPtr> prologue;
         auto tmp_var = AppendScratchTile(&prologue, tile_type, "rsqrt_tmp", span);
 
-        auto rsqrt_call = op_reg.Create("tile.rsqrt", {input, tmp_var}, span);
+        auto rsqrt_call = op_reg.Create("tile.rsqrt", {input, tmp_var}, {{"high_precision", true}}, span);
         return ConversionResult{std::move(prologue), rsqrt_call};
       });
 
@@ -431,7 +495,29 @@ void OpConversionRegistry::RegisterBroadcastAndTransformOps() {
   RegisterSimple("tensor.concat", "tile.concat");
   RegisterSimple("tensor.set_validshape", "tile.set_validshape");
 
-  RegisterSimple("tensor.full", "tile.full");
+  RegisterCustom("tensor.full", [](const auto& args, const auto& kwargs, const Span& span) {
+    auto& reg = OpRegistry::GetInstance();
+    const auto shape = As<MakeTuple>(args[0]);
+    const auto capacity =
+        shape ? Fp32ColumnCapacity(shape->elements_, GetKwargOr<DataType>(kwargs, "dtype", DataType::FP32))
+              : std::nullopt;
+    if (capacity) {
+      // TEXPANDS writes row-major tiles. Fill a contiguous, 32-byte-aligned
+      // row and transpose its descriptor to expose the original column.
+      const auto padded = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
+      auto dims = MakeShapeTuple({shape->elements_[1], padded}, span);
+      auto full = reg.Create("tile.full", {dims, args[1]}, kwargs, span);
+      auto row = std::make_shared<Var>("full_row", full->GetType(), span);
+      std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(row, full, span)};
+      auto transpose = reg.Create("tile.transpose_view", {row}, span);
+      if (IsConstValue(shape->elements_[0], *capacity)) return ConversionResult{std::move(stmts), transpose};
+      auto column = std::make_shared<Var>("full_column", transpose->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(column, transpose, span));
+      return ConversionResult{std::move(stmts),
+                              reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span)}, span)};
+    }
+    return ConversionResult{reg.Create("tile.full", args, kwargs, span)};
+  });
   RegisterSimple("tensor.ci", "tile.ci");
   RegisterSimple("tensor.random", "tile.random");
 }
@@ -537,7 +623,7 @@ void OpConversionRegistry::RegisterElementwiseBinaryOps() {
 
   RegisterCustom("tensor.add", MakeBroadcastBinaryConv("tile.add", "tile.row_expand_add"));
   RegisterCustom("tensor.sub", MakeBroadcastBinaryConv("tile.sub", "tile.row_expand_sub"));
-  RegisterCustom("tensor.mul", MakeBroadcastBinaryConv("tile.mul", "tile.row_expand_mul"));
+  RegisterCustom("tensor.mul", ConvertTensorMul);
   RegisterCustom("tensor.div", MakeBroadcastBinaryConv("tile.div", "tile.row_expand_div", true));
   // tensor.maximum/minimum dispatch by rhs type:
   //   tensor rhs → tile.maximum/minimum
@@ -939,9 +1025,25 @@ void OpConversionRegistry::RegisterMemoryOps() {
         auto& op_reg = OpRegistry::GetInstance();
         const auto& input = args[0];
 
-        if (As<TileType>(input->GetType())) {
-          if (kwargs.empty()) {
-            return ConversionResult{op_reg.Create("tile.fillpad", {input}, span)};
+        if (auto tile = As<TileType>(input->GetType())) {
+          const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+          const auto capacity = Fp32ColumnCapacity(tile->shape_, tile->dtype_);
+          // A fully valid sub-block slice has no padding to fill and no standalone
+          // native descriptor. Keep reading the view backed by its aligned parent.
+          if (capacity && !IsConstValue(tile->shape_[0], *capacity) &&
+              tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, GetValidShape(tile))) {
+            return ConversionResult{input};
+          }
+          if (capacity && view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) {
+            // TFILLPAD uses physical columns as its vector row stride. A contiguous column
+            // has the same bytes as one row, which keeps every vector address block-aligned.
+            auto transpose = op_reg.Create("tile.transpose_view", {input}, span);
+            auto row = std::make_shared<Var>("fillpad_row", transpose->GetType(), span);
+            auto fill = op_reg.Create("tile.fillpad", {row}, kwargs, span);
+            auto filled = std::make_shared<Var>("filled_row", fill->GetType(), span);
+            return ConversionResult{{std::make_shared<AssignStmt>(row, transpose, span),
+                                     std::make_shared<AssignStmt>(filled, fill, span)},
+                                    op_reg.Create("tile.transpose_view", {filled}, span)};
           }
           return ConversionResult{op_reg.Create("tile.fillpad", {input}, kwargs, span)};
         }
@@ -1189,9 +1291,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
 
           std::vector<StmtPtr> body_stmts;
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1226,9 +1327,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
           auto store_call = op_reg.Create("tile.store", {col_expand_var, loop_offsets, iter_arg}, span);
           auto store_var = std::make_shared<Var>("expand_clone_d1_store", store_call->GetType(), span);
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1281,11 +1381,15 @@ void OpConversionRegistry::RegisterMatmulOps() {
       "tensor.matmul",
       [rank_of](const std::vector<ExprPtr>& args, const std::vector<std::pair<std::string, std::any>>& kwargs,
                 const Span& span) -> ConversionResult {
-        (void)kwargs;
+        std::vector<std::pair<std::string, std::any>> tile_kwargs;
+        for (const auto& kwarg : kwargs) {
+          if (kwarg.first == "tf32_mode") tile_kwargs.push_back(kwarg);
+        }
         INTERNAL_CHECK_SPAN(args.size() == 2, span) << "tensor.matmul conversion expects 2 args (lhs, rhs)";
         const bool nd = rank_of(args[0]) > 2 || rank_of(args[1]) > 2;
         const std::string out_op = nd ? "tile.batch_matmul" : "tile.matmul";
-        return ConversionResult{OpRegistry::GetInstance().Create(out_op, {args[0], args[1]}, span)};
+        return ConversionResult{
+            OpRegistry::GetInstance().Create(out_op, {args[0], args[1]}, tile_kwargs, span)};
       },
       // Both targets of the rank dispatch above are named: an ND operand makes
       // this a tile.batch_matmul, so deriving from tile.matmul alone would read
@@ -1318,6 +1422,7 @@ void OpConversionRegistry::RegisterMatmulOps() {
   // then promotes data to Left/Right and scale tiles to LeftScale/RightScale.
   // Keeping the scale inputs explicit is important: their MX TensorLayout
   // selects TLoadMxCube* rather than an ordinary byte load.
+  // The RHS data and scale must share the same padded physical N (valid N is unchanged).
   RegisterCustom(
       "tensor.matmul_mx",
       [](const std::vector<ExprPtr>& args, const std::vector<std::pair<std::string, std::any>>& kwargs,
@@ -1333,7 +1438,10 @@ void OpConversionRegistry::RegisterMatmulOps() {
        {2,
         {BridgeSpaceOf({"tile.matmul_mx"}, 2), std::nullopt, /*cube_m_axis=*/false,
          /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true}},
-       {3, {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt}}});
+       {3,
+        {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt, /*cube_m_axis=*/false,
+         /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true,
+         /*n_extent_from_arg=*/2}}});
 
   // tensor.matmul_acc: 2D × 2D × 2D → tile.matmul_acc; any operand ≥3D →
   // tile.batch_matmul_acc. Same a_trans/b_trans handling as tensor.matmul.
@@ -1341,7 +1449,10 @@ void OpConversionRegistry::RegisterMatmulOps() {
       "tensor.matmul_acc",
       [rank_of](const std::vector<ExprPtr>& args, const std::vector<std::pair<std::string, std::any>>& kwargs,
                 const Span& span) -> ConversionResult {
-        (void)kwargs;
+        std::vector<std::pair<std::string, std::any>> tile_kwargs;
+        for (const auto& kwarg : kwargs) {
+          if (kwarg.first == "tf32_mode") tile_kwargs.push_back(kwarg);
+        }
         INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, span)
             << "tensor.matmul_acc conversion expects 3 args (acc, lhs, rhs) or 4 with init_cond";
         const bool nd = rank_of(args[0]) > 2 || rank_of(args[1]) > 2 || rank_of(args[2]) > 2;
@@ -1354,7 +1465,7 @@ void OpConversionRegistry::RegisterMatmulOps() {
         // later, in FlattenTileNdTo2D, for a reason unrelated to init_cond — the
         // per-batch accumulator is a strided L0C row window the MAD cannot address.)
         if (args.size() == 4) out_args.push_back(args[3]);
-        return ConversionResult{OpRegistry::GetInstance().Create(out_op, out_args, span)};
+        return ConversionResult{OpRegistry::GetInstance().Create(out_op, out_args, tile_kwargs, span)};
       },
       // Same M boxing as tensor.matmul, on *both* cube tiles the M axis runs
       // through. tile.matmul_acc requires the accumulator and the product to
@@ -1741,8 +1852,8 @@ void OpConversionRegistry::RegisterGatherOps() {
           auto row_result = body_builder(lv, ia, body_stmts);
           auto ofs = std::make_shared<MakeTuple>(std::vector<ExprPtr>{lv, zero}, span);
           auto asmbl = emit_to(body_stmts, "tile.assemble", {ia, row_result, ofs}, {}, lname + "_asmbl");
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{asmbl}, span));
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{asmbl}, span);
           outer_stmts.push_back(std::make_shared<ForStmt>(
               lv, zero, loop_stop, one, std::vector<IterArgPtr>{ia}, body, std::vector<VarPtr>{rv}, span));
           return rv;
@@ -1838,7 +1949,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t S1 = get_const(input_shape[1], "input.shape[1]");
           int64_t K = get_const(index_shape[1], "index.shape[1]");
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             // INT16 flat-index range guard (same bound as tensor.scatter).
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
@@ -1894,7 +2005,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t I1K = I1 * K;
           int64_t I0I1 = I0 * I1;
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
               const int64_t max_rows = S2 == 0 ? kMaxFlat : kMaxFlat / S2;
@@ -2125,9 +2236,26 @@ void OpConversionRegistry::RegisterGatherOps() {
 
         std::vector<StmtPtr> prologue;
 
-        // Synthesize tmp: UINT8 workspace shaped like src (1 byte per element).
-        // Final size requirement is enforced by the codegen kernel.
-        auto tmp_shape_tuple = std::make_shared<MakeTuple>(src_tile->shape_, span);
+        // The native compare gather writes a mask, an index table and converted
+        // thresholds. Reserve the complete workspace before memory planning.
+        auto scratch_shape = src_tile->shape_;
+        const auto* context = PassContext::Current();
+        const auto* backend =
+            context
+                ? context->TryGetBackend()
+                : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+        const auto* spec = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+        if (spec && spec->toolchain.requires_level3_tmp_scratch) {
+          const auto rows = As<ConstInt>(src_tile->shape_[0]);
+          const auto cols = As<ConstInt>(src_tile->shape_[1]);
+          const auto plan = rows && cols ? backend::PlanGatherCompareScratch(rows->value_, cols->value_,
+                                                                             src_tile->dtype_.GetByte())
+                                         : std::nullopt;
+          CHECK_SPAN(plan, span) << "gather_compare requires a representable static scratch capacity";
+          scratch_shape = {std::make_shared<ConstInt>(1, DataType::INDEX, span),
+                           std::make_shared<ConstInt>(plan->bytes, DataType::INDEX, span)};
+        }
+        auto tmp_shape_tuple = std::make_shared<MakeTuple>(scratch_shape, span);
         std::vector<std::pair<std::string, std::any>> tmp_create_kwargs = {
             {"dtype", DataType(DataType::UINT8)}, {"target_memory", MemorySpace::Vec}};
         auto tmp_create = op_reg.Create("tile.create", {tmp_shape_tuple}, tmp_create_kwargs, span);
@@ -2292,9 +2420,8 @@ void OpConversionRegistry::RegisterPagedGatherOps() {
         auto gr_call = op_reg.Create("tile.gather_row", {iter_arg, src, dst_offset, src_offset, row_shapes},
                                      gr_kwargs, span);
         auto gr_var = bind("pg_row", gr_call);
-        body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{gr_var}, span));
-
-        auto loop_body = SeqStmts::Flatten(std::move(body), span);
+        auto loop_body =
+            std::make_shared<ControlFlowBody>(std::move(body), std::vector<ExprPtr>{gr_var}, span);
         auto for_stmt =
             std::make_shared<ForStmt>(loop_var, zero, rows, one, std::vector<IterArgPtr>{iter_arg}, loop_body,
                                       std::vector<VarPtr>{return_var}, span);
@@ -2707,6 +2834,21 @@ void OpConversionRegistry::RegisterCmpOps() {
       auto call = op_reg.Create("tile.full", {shape_tuple, val}, kw, span);
       auto var = std::make_shared<Var>(name, call->GetType(), span);
       prologue.push_back(std::make_shared<AssignStmt>(var, call, span));
+      // The packed predicate inherits the lhs valid region. Full 0/1 tiles
+      // would ask TSEL to read mask bits outside that region on a tail tile.
+      // Keep the logical element extents here, not the mask's packed byte width.
+      // set_validshape is 2D-only. Do not turn an expanded lhs broadcast
+      // into a partial result; that path still needs broadcast-aware masks.
+      const auto valid_shape = GetValidShape(lhs_tile);
+      if (result_shape.size() == 2 && ValidExtentsEqual(lhs_tile->shape_, result_shape) &&
+          !ValidExtentsEqual(valid_shape, result_shape)) {
+        std::vector<ExprPtr> valid_args = {var};
+        valid_args.insert(valid_args.end(), valid_shape.begin(), valid_shape.end());
+        auto valid_call = op_reg.Create("tile.set_validshape", valid_args, span);
+        auto valid_var = std::make_shared<Var>(name + "_valid", valid_call->GetType(), span);
+        prologue.push_back(std::make_shared<AssignStmt>(valid_var, valid_call, span));
+        return valid_var;
+      }
       return var;
     };
     auto one_var = make_full(1.0, "cmp_one");
@@ -2970,8 +3112,8 @@ void OpConversionRegistry::RegisterDistributedOps() {
 // ============================================================================
 // High-level (@pl.jit / pl.spmd) author-facing shard / gather emitted inside a
 // ``for aiv_id in pl.split_aiv(...)`` region. Each lowers 1:1 to its tile op
-// (tile.aiv_shard / tile.aic_gather) so the result is byte-identical to what the
-// AUTO ``pl.split`` path produces via LowerAutoVectorSplit (pass 23).
+// (tile.aiv_shard / tile.aic_gather). LowerAutoVectorSplit prepares their explicit
+// boundary valid extents, then ExpandMixedKernel lowers them to cross-core pipes.
 //
 // Boundary memory space. The tile-level split deducer (DeduceSplitReshape)
 // intentionally leaves it null (returns a TileType with a null memref / null
@@ -2980,19 +3122,17 @@ void OpConversionRegistry::RegisterDistributedOps() {
 // the tile op declares via set_output_memory (cross_core.cpp): Vec for the C->V
 // aiv_shard (AIV pops into UB), Mat for the V->C aic_gather (AIC pops into L1).
 // So this converter attaches nothing of its own — it just asserts the space
-// arrived. LowerAutoVectorSplit builds its boundary ops through the same Create,
-// which is what keeps the two paths from drifting apart; this converter used to
-// hard-code Vec for both directions, which made the gather's declared type
-// disagree with the Mat tpop ExpandMixedKernel actually emits.
+// arrived. The gather must retain Mat to match the V->C tpop emitted by
+// ExpandMixedKernel; assigning Vec to both directions would violate that contract.
 //
 // No InputSpaceReq. The realistic (region-only) operand is an on-chip tile — a
-// cube (Mat/Acc) matmul result for aiv_shard, a Vec vector-compute result for
+// cube Acc matmul result for aiv_shard, a Vec vector-compute result for
 // aic_gather — already lowered to a TileType earlier in this same pass, so it
 // reaches the converter tile-typed and passes straight into the tile op (the tile
 // deducer accepts any 2D TileType regardless of memory space). aiv_shard / gather
 // ARE the cross-core transfer, so no tile.load should be synthesized; adding a Vec
 // InputSpaceReq would inject a spurious Vec load and force a cube input to Vec,
-// diverging from the AUTO oracle's Mat-tile input. Distributed operands were
+// violating the Acc-to-Vec boundary contract. Distributed operands were
 // rejected upstream (parser + tensor deducer), so only a plain TileType arrives.
 void OpConversionRegistry::RegisterCrossCoreOps() {
   auto convert = [](const std::string& tile_op) -> ConversionFunc {
@@ -3007,9 +3147,7 @@ void OpConversionRegistry::RegisterCrossCoreOps() {
       // split-axis extent.
       // The boundary memory needs no re-attachment here: the split deducer leaves
       // the space null, and Create fills it from the tile op's set_output_memory
-      // declaration (Vec for the shard, Mat for the gather). LowerAutoVectorSplit
-      // builds its aiv_shard / aic_gather through the same Create, so both paths
-      // read one declaration and cannot drift apart.
+      // declaration (Vec for the shard, Mat for the gather).
       auto call = op_reg.Create(tile_op, args, kwargs, span);
       auto tt = As<TileType>(call->GetType());
       INTERNAL_CHECK_SPAN(tt && tt->memory_space_.has_value(), span)

@@ -21,6 +21,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,7 +39,6 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/phase.h"
-#include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
@@ -98,6 +98,41 @@ void ValidateIntScalarTupleElements(const MakeTuplePtr& tuple, const std::string
   }
 }
 
+// A packed tile counts byte carriers along BLayout's contiguous axis. Changing
+// that axis must preserve logical rows/columns, not the raw carrier shape:
+// row-major [M,K/2] becomes column-major [M/2,K]. PTOAS expands only the
+// destination's packing axis when declaring the ISA tile.
+void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
+                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
+                               const std::string& op_name) {
+  if (!dtype.IsPackedFp4() || source_layout == target_layout) return;
+  CHECK_SPAN(shape.size() >= 2, span)
+      << op_name << ": changing a packed FP4 packing axis requires at least two dimensions";
+  const size_t old_axis = source_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  const size_t new_axis = target_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  auto convert = [&](std::vector<ExprPtr>& dims) {
+    if (dims.empty()) return;
+    auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    CHECK_SPAN(DimensionsEqual(MakeFloorMod(dims[new_axis], two, span), zero), span)
+        << op_name << ": packed FP4 layout conversion requires an even extent on the new packing axis";
+    if (auto extent = As<ConstInt>(dims[new_axis])) {
+      dims[new_axis] = std::make_shared<ConstInt>(extent->value_ / 2, extent->dtype(), span);
+    } else {
+      dims[new_axis] = MakeFloorDiv(dims[new_axis], two, span);
+    }
+    if (auto extent = As<ConstInt>(dims[old_axis])) {
+      CHECK_SPAN(extent->value_ <= std::numeric_limits<int64_t>::max() / 2, span)
+          << op_name << ": packed FP4 layout conversion extent overflows int64";
+      dims[old_axis] = std::make_shared<ConstInt>(extent->value_ * 2, extent->dtype(), span);
+    } else {
+      dims[old_axis] = MakeMul(dims[old_axis], two, span);
+    }
+  };
+  convert(shape);
+  convert(view.valid_shape);
+}
+
 }  // namespace
 
 TypePtr DeduceTileGetBlockIdxType(const std::vector<ExprPtr>& args,
@@ -145,6 +180,11 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                      << " requires first argument to be a TensorType or DistributedTensorType, but got "
                      << args[0]->GetType()->TypeName();
 
+  CHECK_SPAN(!tensor_type->tensor_view_ || !IsConvTensorLayout(tensor_type->tensor_view_->layout),
+             args[0]->span_)
+      << "tile.load from convolution GM requires a convolution tile";
+  ValidateDmaInnerStride(tensor_type, args[0]->span_, op_name);
+
   // Second argument must be TupleType (offsets)
   auto offsets_tuple = As<MakeTuple>(args[1]);
   CHECK(offsets_tuple) << "The operator " << op_name
@@ -190,18 +230,18 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
       break;
     }
   }
-  if (tensor_type->dtype_.IsFp4Family() && target_memory_opt.has_value()) {
-    CHECK_SPAN(!IsCubeMemorySpace(*target_memory_opt), args[0]->span_)
-        << "The operator " << op_name
-        << " cannot load FP4/FP4E2M1X2 into cube memory (Mat/Left/Right/Acc/Bias/scale); "
-           "load to Vec, cast to FP8, then move into cube";
-  }
+  CHECK_SPAN(target_memory_opt != MemorySpace::Scaling, args[0]->span_)
+      << "tile.load cannot target Scaling. Load into Mat, then use tile.move to Scaling.";
   const bool is_mx_load =
       tensor_type->tensor_view_.has_value() && IsMxTensorLayout(tensor_type->tensor_view_->layout);
   if (is_mx_load) {
     CHECK(tensor_type->dtype_ == DataType::FP8E8M0 || tensor_type->dtype_ == DataType::UINT8)
         << "The operator " << op_name << " of an MX-layout tensor requires FP8E8M0 or UINT8 dtype, but got "
         << tensor_type->dtype_.ToString();
+    if (tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN) {
+      CHECK_SPAN(tensor_type->dtype_ == DataType::FP8E8M0 && tensor_type->shape_.size() == 2, args[0]->span_)
+          << "MX_B_DN tile.load requires a rank-2 FP8E8M0 source";
+    }
     // MX has two valid representations at this boundary. Before pass 16,
     // DSL/type inference sees the logical rank-2 view. After
     // BlockMxScaleTensorViews, verification and printer round-trips see the
@@ -281,7 +321,8 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   TileView tile_view;
   if (is_mx_load) {
     // A5 TLoadMxCubeCheck: MX_A_* → row-major ZZ (SFractal=32); MX_B_* → col-major NN.
-    const bool is_mx_b = tensor_type->tensor_view_->layout == TensorLayout::MX_B_NN;
+    const bool is_mx_b = tensor_type->tensor_view_->layout == TensorLayout::MX_B_NN ||
+                         tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN;
     if (is_mx_b) {
       tile_view.blayout = TileLayout::col_major;
       tile_view.slayout = TileLayout::col_major;
@@ -330,7 +371,12 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
     // FP32 carrier. Routing both through one helper is what keeps them from
     // drifting again.
   } else {
-    tile_view.blayout = tile_view_semantics::InferImplicitTileLayoutFromShape(shapes_tuple->elements_);
+    // FP4 pairs are packed along the declared GM contiguous axis. A carrier
+    // width of one is still two logical values and must not trigger the
+    // ordinary column-vector heuristic. DN explicitly packs the row axis.
+    tile_view.blayout = tensor_type->dtype_.IsPackedFp4()
+                            ? (source_is_dn ? TileLayout::col_major : TileLayout::row_major)
+                            : tile_view_semantics::InferImplicitTileLayoutFromShape(shapes_tuple->elements_);
   }
 
   // Build tile shape from shapes tuple (always in source-tensor coordinates).
@@ -373,9 +419,11 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   // parser and hand-built or deserialized IR can hand over any int, and an
   // unknown one would otherwise surface at codegen with no context.
   const int cache = GetKwarg<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
-  CHECK(cache == static_cast<int>(CachePolicy::kDefault) || cache == static_cast<int>(CachePolicy::kBypass))
-      << "The operator " << op_name
-      << " cache kwarg must be CachePolicy.DEFAULT or CachePolicy.BYPASS, but got int " << cache;
+  CHECK(IsValidCachePolicy(cache)) << "The operator " << op_name << " has invalid CachePolicy value "
+                                   << cache;
+
+  RetargetPackedFp4Geometry(tensor_type->dtype_, source_is_dn ? TileLayout::col_major : TileLayout::row_major,
+                            tile_view.blayout, tile_shape, tile_view, args[0]->span_, op_name);
 
   // Return TileType with same dtype as tensor and TileView containing valid_shape.
   // When target_memory is specified, write it into memory_space_ so the constructed
@@ -387,16 +435,238 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                                     target_memory_opt);
 }
 
+// TMovToFb copies one row of packed 64-bit channel parameters. FPC
+// addresses the buffer in 128-byte units.
+void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const std::string& op_name) {
+  CHECK_SPAN(scale && scale->shape_.size() == 2 &&
+                 (scale->dtype_ == DataType::UINT64 || scale->dtype_ == DataType::INT64),
+             span)
+      << op_name << " requires a 2D UINT64 or INT64 FIXPIPE scale tile";
+  const auto rows = As<ConstInt>(scale->shape_[0]);
+  const auto cols = As<ConstInt>(scale->shape_[1]);
+  CHECK_SPAN(rows && rows->value_ == 1 && cols && cols->value_ >= 16 && cols->value_ <= 512 &&
+                 cols->value_ % 16 == 0,
+             span)
+      << op_name << " requires FIXPIPE scale shape [1, N] with N a multiple of 16 in [16, 512]";
+  const auto view = tile_view_semantics::GetEffectiveTileView(*scale);
+  const auto valid_rows = As<ConstInt>(view.valid_shape[0]);
+  CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box && valid_rows &&
+                 valid_rows->value_ == 1,
+             span)
+      << op_name << " requires a row-major FIXPIPE scale tile with one valid row";
+}
+
+bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm) {
+  const bool narrow =
+      dst == DataType::INT8 || dst == DataType::UINT8 || dst == DataType::FP16 || dst == DataType::BF16;
+  return (src == DataType::INT32 && narrow) ||
+         (src == DataType::FP32 &&
+          (narrow || dst == DataType::HF8 || dst == DataType::FP8E4M3FN || (to_gm && dst == DataType::FP32)));
+}
+
+namespace {
+
+void ValidateFixpipeAcc(const TileTypePtr& acc, const Span& span, const std::string& op_name) {
+  CHECK_SPAN(acc && acc->shape_.size() == 2 && acc->GetMemorySpace() == MemorySpace::Acc, span)
+      << op_name << " requires a 2D Acc source tile";
+  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
+  CHECK_SPAN(acc_view.blayout == TileLayout::col_major && acc_view.slayout == TileLayout::row_major &&
+                 acc_view.fractal == tile_view_semantics::kAccFractal,
+             span)
+      << op_name << " requires the NZ Acc layout";
+}
+
+}  // namespace
+
+void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
+                                    bool to_gm, const Span& span, const std::string& op_name,
+                                    std::optional<int64_t> window_end) {
+  ValidateFixpipeAcc(acc, span, op_name);
+  CHECK_SPAN(scale && scale->GetMemorySpace() == MemorySpace::Scaling, span)
+      << op_name << " requires a FIXPIPE scale tile in Mem.Scaling. Move the Mat scale to Mem.Scaling first.";
+  ValidateFixpipeScaleTile(scale, span, op_name);
+  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
+  const auto scale_view = tile_view_semantics::GetEffectiveTileView(*scale);
+  const auto acc_cols = As<ConstInt>(acc->shape_[1]);
+  const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
+  const auto scale_cols = As<ConstInt>(scale_view.valid_shape[1]);
+  if (window_end) {
+    CHECK_SPAN(scale_cols && *window_end <= scale_cols->value_, span)
+        << op_name << " scale tile must cover the destination window from index_col";
+  } else {
+    CHECK_SPAN(AreExprsEqual(acc_view.valid_shape[1], scale_view.valid_shape[1]) ||
+                   (scale_cols && ((valid_cols && valid_cols->value_ <= scale_cols->value_) ||
+                                   (acc_cols && acc_cols->value_ <= scale_cols->value_))),
+               span)
+        << op_name << " requires at least one valid scale word per valid Acc column";
+  }
+
+  // The 910 Mat per-column form also supports a packed INT32-to-INT16 shift.
+  const bool packed_mat_shift = !to_gm && acc->dtype_ == DataType::INT32 && dtype == DataType::INT16;
+  CHECK_SPAN(SupportsA5FixpipeScale(acc->dtype_, dtype, to_gm) || packed_mat_shift, span)
+      << op_name << " does not support FIXPIPE vector pre-quantization from " << acc->dtype_.ToString()
+      << " to " << dtype.ToString();
+}
+
+void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                                 const Span& span, const std::string& op_name) {
+  if (scale_operand) {
+    ValidateFixpipeVectorWriteback(acc, As<TileType>(scale_operand->GetType()), dtype, /*to_gm=*/false, span,
+                                   op_name);
+  } else {
+    ValidateFixpipeAcc(acc, span, op_name);
+  }
+  const auto rows = As<ConstInt>(acc->shape_[0]);
+  const auto cols = As<ConstInt>(acc->shape_[1]);
+  const int64_t col_align = dtype.GetBit() == 8 ? 32 : 16;
+  CHECK_SPAN(rows && rows->value_ > 0 && rows->value_ % 16 == 0 && cols && cols->value_ > 0 &&
+                 cols->value_ % col_align == 0,
+             span)
+      << op_name << " requires an NZ Mat result with rows aligned to 16 and columns aligned to " << col_align;
+  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
+  if (scale_operand) {
+    const auto scale = As<TileType>(scale_operand->GetType());
+    const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
+    const auto scale_cols = As<ConstInt>(scale->shape_[1]);
+    const int64_t read_cols =
+        valid_cols ? ((valid_cols->value_ + col_align - 1) / col_align) * col_align : cols->value_;
+    // NZ writes round the column extent up to a destination fractal and
+    // use the physical row pitch when reading the accumulator.
+    CHECK_SPAN(scale_cols->value_ >= read_cols, scale_operand->span_)
+        << op_name << " requires physical scale capacity for the entire NZ column fractal";
+  }
+  CHECK_SPAN(acc_view.compact == CompactMode::null || AreExprsEqual(acc_view.valid_shape[0], acc->shape_[0]),
+             span)
+      << op_name << " requires a noncompact Acc or fully valid Acc rows for an NZ Mat result";
+}
+
+namespace {
+TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                              TileLayout blayout, TileLayout slayout, const Span& span,
+                              const std::string& op_name) {
+  if (slayout == TileLayout::none_box) {
+    CHECK_SPAN(blayout == TileLayout::row_major || blayout == TileLayout::col_major, span)
+        << op_name << " requires a row-major or column-major unboxed Mat layout";
+    if (scale_operand) {
+      ValidateFixpipeVectorWriteback(acc, As<TileType>(scale_operand->GetType()), dtype, false, span,
+                                     op_name);
+    } else {
+      ValidateFixpipeAcc(acc, span, op_name);
+    }
+    const auto pitch = As<ConstInt>(acc->shape_[blayout == TileLayout::row_major ? 1 : 0]);
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*acc);
+    const bool full_rows = AreExprsEqual(source_view.valid_shape[0], acc->shape_[0]);
+    CHECK_SPAN(
+        full_rows || (source_view.compact == CompactMode::null && As<ConstInt>(source_view.valid_shape[0])),
+        span)
+        << op_name << " requires full or statically known noncompact Acc rows for unboxed writeback";
+    CHECK_SPAN(
+        dtype.GetBit() > 0 && pitch && pitch->value_ > 0 && pitch->value_ % (256 / dtype.GetBit()) == 0, span)
+        << op_name << " requires a positive 32-byte-aligned unboxed Mat pitch";
+  } else {
+    CHECK_SPAN(blayout == TileLayout::col_major && slayout == TileLayout::row_major, span)
+        << op_name << " requires NZ, ND, or DN Mat layout";
+    ValidateFixpipeMatWriteback(acc, scale_operand, dtype, span, op_name);
+  }
+  auto view = tile_view_semantics::GetImplicitTileView(acc->shape_, MemorySpace::Mat);
+  view.blayout = blayout;
+  view.slayout = slayout;
+  view.valid_shape = GetValidShape(acc);
+  return std::make_shared<TileType>(acc->shape_, dtype, std::nullopt, view, MemorySpace::Mat);
+}
+
+}  // namespace
+
+void ValidateConvStore(const Span& span, const TileType& tile, const TensorType& dst, const TensorView& view,
+                       const MakeTuple& offsets, const std::vector<ExprPtr>& sizes) {
+  const auto layout = view.layout;
+  const bool nhwc = layout == TensorLayout::NHWC;
+  const bool blocked = layout == TensorLayout::NC1HWC0;
+  const bool depth = layout == TensorLayout::NCDHW;
+  const size_t rank = blocked || depth ? 5 : 4;
+  CHECK_SPAN(tile.GetMemorySpace() == MemorySpace::Acc, span)
+      << "Convolution GM writeback requires an Acc source";
+  CHECK_SPAN(dst.shape_.size() == rank && sizes.size() == rank && offsets.elements_.size() == rank, span)
+      << "Expected rank-" << rank << " shape, partition and offsets for " << TensorLayoutToString(layout);
+  const auto strides =
+      view.stride.empty() ? tensor_view_semantics::BuildRowMajorStrides(dst.shape_) : view.stride;
+  CHECK_SPAN(strides.size() == rank, span) << "Convolution GM tensor stride count must match its rank";
+  CHECK_SPAN(IsConstValue(strides.back(), 1) || IsConstValue(sizes.back(), 1), span)
+      << "Convolution TSTORE requires unit stride along the transferred inner dimension";
+  const auto valid = tile_view_semantics::GetEffectiveTileView(tile).valid_shape;
+  CHECK_SPAN(tile.shape_.size() == 2, span) << "Convolution TSTORE requires a matrix Acc source";
+  const auto physical_rows = As<ConstInt>(tile.shape_[0]);
+  const auto physical_cols = As<ConstInt>(tile.shape_[1]);
+  CHECK_SPAN(physical_rows && physical_cols && physical_rows->value_ > 0 && physical_rows->value_ <= 65535 &&
+                 physical_cols->value_ > 0 && physical_cols->value_ <= 4095 &&
+                 physical_cols->value_ % 16 == 0,
+             span)
+      << "Convolution TSTORE needs static Acc rows in [1, 65535] and columns divisible by 16 in [16, 4095]";
+
+  for (size_t axis = 0; axis < rank; ++axis) {
+    const auto size = As<ConstInt>(sizes[axis]);
+    const auto parent = As<ConstInt>(dst.shape_[axis]);
+    const auto offset = As<ConstInt>(offsets.elements_[axis]);
+    CHECK_SPAN((!size || size->value_ > 0) && (!offset || offset->value_ >= 0) &&
+                   (!parent || !size ||
+                    (size->value_ <= parent->value_ &&
+                     (!offset || offset->value_ <= parent->value_ - size->value_))),
+               span)
+        << "Convolution TSTORE partition exceeds the GM tensor at axis " << axis;
+  }
+
+  const size_t h = depth ? 3 : (nhwc ? 1 : 2);
+  const size_t w = h + 1;
+  const size_t c = nhwc ? 3 : 1;
+  const auto spatial = tensor_view_semantics::MakeIndexMul(sizes[h], sizes[w]);
+  const auto rows = tensor_view_semantics::MakeIndexMul(sizes[0], spatial);
+  auto cols = sizes[c];
+  const bool single_batch = IsConstValue(sizes[0], 1);
+  if (nhwc) {
+    // FIXPIPE advances one pixel stride per Acc row, including at H and N boundaries.
+    CHECK_SPAN(IsConstValue(sizes[h], 1) ||
+                   AreExprsEqual(strides[h], tensor_view_semantics::MakeIndexMul(sizes[w], strides[w])),
+               span)
+        << "Multi-row NHWC stores must span the full GM width at the destination pixel stride";
+    CHECK_SPAN(
+        single_batch || AreExprsEqual(strides[0], tensor_view_semantics::MakeIndexMul(spatial, strides[w])),
+        span)
+        << "Multi-batch NHWC stores need contiguous spatial planes at the destination pixel stride";
+  } else if (blocked) {
+    const auto c0 = As<ConstInt>(sizes[4]);
+    const int64_t block = dst.dtype_ == DataType::INT32 ? 16 : tensor_view_semantics::NzC0Elems(dst.dtype_);
+    CHECK_SPAN(c0 && (c0->value_ == block || (dst.dtype_ == DataType::FP32 && c0->value_ == 16)) &&
+                   AreExprsEqual(sizes[4], dst.shape_[4]) && IsConstValue(offsets.elements_[4], 0),
+               span)
+        << "NC1HWC0 TSTORE requires complete channel blocks at C0 offset zero";
+    CHECK_SPAN(AreExprsEqual(strides[w], sizes[4]) &&
+                   (IsConstValue(sizes[h], 1) ||
+                    AreExprsEqual(strides[h], tensor_view_semantics::MakeIndexMul(sizes[w], sizes[4]))),
+               span)
+        << "NC1HWC0 TSTORE writes contiguous spatial positions within each channel block";
+    CHECK_SPAN(
+        single_batch || (IsConstValue(sizes[c], 1) &&
+                         AreExprsEqual(strides[0], tensor_view_semantics::MakeIndexMul(spatial, sizes[4]))),
+        span)
+        << "Multi-batch NC1HWC0 TSTORE requires contiguous batches of one channel block";
+    cols = tensor_view_semantics::MakeIndexMul(cols, sizes[4]);
+  } else {
+    CHECK_SPAN(!depth || IsConstValue(sizes[2], 1), span)
+        << "NCDHW TSTORE selects one depth slice per partition";
+    CHECK_SPAN(single_batch || (AreExprsEqual(strides[h], sizes[w]) && AreExprsEqual(strides[0], spatial)),
+               span)
+        << "Multi-batch channel-first TSTORE needs full-width, contiguous batch rows per channel";
+  }
+  CHECK_SPAN(valid.size() == 2 && AreExprsEqual(valid[0], rows) && AreExprsEqual(valid[1], cols), span)
+      << "Convolution GM partition must match the valid Acc rows and channels";
+}
+
 TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
-  // store signature: (tile, offsets_tuple, output_tensor[, shapes_tuple])
-  // shapes_tuple is an optional 4th argument injected by FlattenTileNdTo2D
-  // for ND tensors to carry the ND partition shape for codegen.
-  // When present, shapes_tuple has the same rank as offsets_tuple (both ND).
-  CHECK(args.size() == 3 || args.size() == 4)
+  CHECK(args.size() >= 3 && args.size() <= 5)
       << "The operator " << op_name
-      << " requires 3 or 4 arguments (tile, offsets, output_tensor[, shapes]), but got " << args.size();
+      << " requires tile, offsets, output_tensor, an optional partition shape and optional FIXPIPE controls";
 
   // First argument must be TileType
   auto tile_type = As<TileType>(args[0]->GetType());
@@ -418,13 +688,26 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
+  ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
+  const auto& dst_view = output_tensor_type->tensor_view_;
+  const bool conv = dst_view && IsConvTensorLayout(dst_view->layout);
+  if (conv) {
+    const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
+    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *dst_view, *offsets_tuple,
+                      sizes ? sizes->elements_ : output_tensor_type->shape_);
+  }
   // MX scale tensors are written in their logical 2-D coordinates here. The
-  // BlockMxScaleTensorViews pass converts both the destination and these
-  // coordinates to the packed rank-5 SFractal representation before codegen.
+  // LegalizeMxScaleTensorViews validates alignment while preserving these
+  // coordinates; PTOAS v0.74 constructs the packed physical SFractal descriptor.
   // Validate the hardware-facing source contract here so malformed authored
   // stores remain user errors rather than surfacing as pass/codegen invariants.
   if (output_tensor_type->tensor_view_ && IsMxTensorLayout(output_tensor_type->tensor_view_->layout)) {
     const TensorLayout destination_layout = output_tensor_type->tensor_view_->layout;
+    CHECK_SPAN(destination_layout != TensorLayout::MX_B_DN, args[2]->span_)
+        << "MX_B_DN is a GM source layout for tile.load";
+    CHECK_SPAN(destination_layout != TensorLayout::MX_A_ND, args[2]->span_)
+        << "tile.store does not support an MX_A_ND destination: MX_A_ND describes the GM-to-Mat "
+           "scale-load conversion only; store row-major scales through an ND tensor instead";
     const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
     CHECK_SPAN(tile_type->dtype_ == DataType::FP8E8M0, args[0]->span_)
         << "The operator " << op_name << " into an MX-layout tensor requires an FP8E8M0 source tile, but got "
@@ -456,12 +739,24 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         << " MX scale boxes, but got source valid shape [" << rows->value_ << ", " << cols->value_ << "]";
   }
 
-  // Optional fourth argument (when 4 args total) must be a shapes tuple
   MakeTuplePtr shapes_tuple;
-  if (args.size() == 4) {
+  const auto runtime_scale = args.size() > 3 ? As<ScalarType>(args.back()->GetType()) : nullptr;
+  if (runtime_scale) {
+    const auto dtype = runtime_scale->dtype_;
+    CHECK_SPAN(dtype == DataType::FP32 || dtype == DataType::INT64 || dtype == DataType::UINT64,
+               args.back()->span_)
+        << op_name << " requires an FP32 multiplier or an INT64/UINT64 control word";
+    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant"), args.back()->span_)
+        << op_name << " cannot combine literal and runtime scalar scales";
+  }
+  const auto scale = args.size() > 3 ? As<TileType>(args.back()->GetType()) : nullptr;
+  const size_t data_args = args.size() - static_cast<size_t>(runtime_scale || scale);
+  CHECK(data_args == 3 || data_args == 4) << op_name << " expects at most one store partition shape";
+  if (data_args == 4) {
     shapes_tuple = As<MakeTuple>(args[3]);
-    CHECK(shapes_tuple) << "The operator " << op_name
-                        << " requires optional 4th argument to be a shapes tuple (MakeTuple)";
+    CHECK(shapes_tuple)
+        << "The operator " << op_name
+        << " requires optional 4th argument to be a shapes tuple (MakeTuple) or a FIXPIPE scale tile";
     CHECK(!shapes_tuple->elements_.empty())
         << "The operator " << op_name << " requires non-empty shapes tuple when provided";
     ValidateIntScalarTupleElements(shapes_tuple, op_name, "shapes");
@@ -471,6 +766,39 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         << shapes_tuple->elements_.size() << " shapes and " << offsets_tuple->elements_.size() << " offsets";
   }
 
+  if (scale) {
+    const auto layout = dst_view ? dst_view->layout : TensorLayout::ND;
+    const bool nd = layout == TensorLayout::ND;
+    const size_t rank = output_tensor_type->shape_.size();
+    CHECK_SPAN(
+        (nd || layout == TensorLayout::NZ || conv) && rank >= 2 && offsets_tuple->elements_.size() == rank,
+        args[2]->span_)
+        << op_name
+        << " with a FIXPIPE scale requires an ND matrix window, an NZ destination, or a convolution tensor";
+    if (conv) {
+      CHECK_SPAN(GetIntKwarg(kwargs, "atomic", 0) == 0 && GetIntKwarg(kwargs, "st_phase", 0) == 0 &&
+                     GetIntKwarg(kwargs, "cache", 0) == 0,
+                 args.back()->span_)
+          << op_name << " cannot combine a convolution FIXPIPE scale tile with atomic, st_phase, or cache";
+    }
+    if (nd && shapes_tuple) {
+      // TStoreAccNz2nd drains exactly one matrix. Leading batch offsets choose
+      // its location, while the partition dimensions must match the Acc valid area.
+      const auto valid = tile_view_semantics::GetEffectiveTileView(*tile_type).valid_shape;
+      for (size_t axis = 0; axis < rank; ++axis) {
+        const auto& size = shapes_tuple->elements_[axis];
+        const auto count = As<ConstInt>(size);
+        CHECK_SPAN(axis + 2 < rank ? count && count->value_ == 1
+                                   : valid.size() == 2 && AreExprsEqual(size, valid[axis + 2 - rank]),
+                   size->span_)
+            << op_name << " FIXPIPE ND partition must describe one matrix matching the Acc valid shape";
+      }
+    }
+    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant"), args.back()->span_)
+        << op_name << " cannot combine a FIXPIPE scale tile with scalar pre_quant";
+    ValidateFixpipeVectorWriteback(tile_type, scale, output_tensor_type->dtype_, /*to_gm=*/true,
+                                   args[0]->span_, op_name);
+  }
   // Optional atomic-add combine mode (split-K accumulation into GM). Absent =
   // AtomicType::kNone (plain overwrite store).
   int atomic = GetKwarg<int>(kwargs, "atomic", 0);
@@ -478,24 +806,27 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " atomic kwarg must be AtomicType.None_ or AtomicType.Add, but got int " << atomic;
   if (atomic == static_cast<int>(AtomicType::kAdd)) {
-    const DataType& dt = tile_type->dtype_;
-    // Hardware atomic-add dtypes. bf16 is honoured on the A2/A3 (Ascend910B) and
-    // kirinX90 profiles (pto-isa SetAtomicAdd<bfloat16_t> -> set_atomic_bf16);
-    // it is NOT supported on the A5/kirin9030 store path, where a bf16 atomic
-    // store is rejected downstream by the pto-isa static_assert.
-    CHECK(dt == DataType::FP32 || dt == DataType::BF16 || dt == DataType::FP16 || dt == DataType::INT32 ||
-          dt == DataType::INT16 || dt == DataType::INT8)
+    const DataType& dt = output_tensor_type->dtype_;
+    // Atomic combination occurs in the GM destination dtype after conversion.
+    // The architecture-specific BF16 cases are checked by AtomicAddDtypeValid.
+    CHECK(IsAtomicAddDtype(dt))
         << "The operator " << op_name
-        << " with atomic=AtomicType.Add requires an fp32/bf16/fp16/int32/int16/int8 tile (hardware "
-           "atomic-add "
-           "dtypes), but got "
+        << " with atomic=AtomicType.Add requires an fp32/bf16/fp16/int32/int16/int8 destination tensor "
+           "(hardware atomic-add dtypes), but got "
         << dt.ToString();
   }
 
+  const int cache = GetKwarg<int>(kwargs, "cache", 0);
+  CHECK(IsValidCachePolicy(cache)) << "The operator " << op_name << " has invalid CachePolicy value "
+                                   << cache;
+  CHECK(cache != static_cast<int>(CachePolicy::kNotAllocKeep) &&
+        cache != static_cast<int>(CachePolicy::kNotAllocDrop))
+      << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";
   const int st_phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
   CHECK(IsValidSTPhase(st_phase))
       << "The operator " << op_name
-      << " requires st_phase to be STPhase.Unspecified or STPhase.Final, but got int " << st_phase;
+      << " requires st_phase to be STPhase.Unspecified, STPhase.Partial, or STPhase.Final, but got int "
+      << st_phase;
 
   // ---- Valid-region union -------------------------------------------------
   // A store writes into the destination tensor, so the tensor it returns holds
@@ -576,21 +907,46 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
 TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs,
                            const std::string& op_name) {
-  // Validate args: expect exactly 1 argument (tile)
-  CHECK(args.size() == 1) << "The operator " << op_name << " requires 1 argument, but got " << args.size();
+  CHECK(args.size() == 1 || args.size() == 2)
+      << "The operator " << op_name << " requires a tile and an optional FIXPIPE scale";
 
-  // Validate first argument is TileType
   auto tile_type = As<TileType>(args[0]->GetType());
   CHECK(tile_type) << "The operator " << op_name << " requires first argument to be a TileType, but got "
                    << args[0]->GetType()->TypeName();
 
   // Extract MemorySpace
   MemorySpace space = GetKwarg<MemorySpace>(kwargs, "target_memory");
-  CHECK_SPAN(!tile_type->dtype_.IsFp4Family() || !IsCubeMemorySpace(space), args[0]->span_)
-      << "The operator " << op_name
-      << " cannot move FP4/FP4E2M1X2 into cube memory (Mat/Left/Right/Acc/Bias/scale); "
-         "cast to FP8 on Vec first";
-
+  const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  CHECK_SPAN(!scalar_scale || args.size() == 1, args[0]->span_)
+      << op_name << " expects either a scalar or a per-column FIXPIPE scale";
+  const auto phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
+  CHECK_SPAN(IsValidSTPhase(phase), args[0]->span_) << op_name << " requires a valid store phase";
+  const bool relu = GetKwarg<bool>(kwargs, "pre_relu", false);
+  const bool has_dtype =
+      std::any_of(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "dtype"; });
+  if (args.size() == 2 || scalar_scale || relu || phase != static_cast<int>(STPhase::kUnspecified) ||
+      has_dtype) {
+    CHECK_SPAN(space == MemorySpace::Mat, args[0]->span_)
+        << op_name << " with a FIXPIPE scale requires target_memory=Mat";
+    const auto scale = args.size() == 2 ? args[1] : nullptr;
+    const auto scalar = scale ? As<ScalarType>(scale->GetType()) : nullptr;
+    CHECK_SPAN(!scalar || scalar->dtype_ == DataType::FP32 || scalar->dtype_ == DataType::INT64 ||
+                   scalar->dtype_ == DataType::UINT64,
+               args[0]->span_)
+        << op_name << " expects an FP32 multiplier or an INT64/UINT64 FIXPIPE control word";
+    const auto dtype = GetKwarg<DataType>(kwargs, "dtype", tile_type->dtype_);
+    CHECK_SPAN((!scale && !scalar_scale) || has_dtype, args[0]->span_)
+        << op_name << " requires an explicit destination dtype for pre_quant";
+    CHECK_SPAN(tile_type->dtype_ == DataType::FP32 || tile_type->dtype_ == DataType::INT32, args[0]->span_)
+        << op_name << " requires an FP32 or INT32 accumulator";
+    CHECK_SPAN(scale || scalar_scale || CubeWritebackSupportsDataType(tile_type->dtype_, dtype),
+               args[0]->span_)
+        << op_name << " has no unscaled FIXPIPE conversion for this dtype pair";
+    return DeduceFixpipeMoveType(tile_type, scalar ? nullptr : scale, dtype,
+                                 GetKwarg<TileLayout>(kwargs, "blayout", TileLayout::col_major),
+                                 GetKwarg<TileLayout>(kwargs, "slayout", TileLayout::row_major),
+                                 args[0]->span_, op_name);
+  }
   const auto& input_shape = tile_type->shape_;
 
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
@@ -676,6 +1032,21 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     tile_view.pad = source_view.pad;
   }
 
+  if (space == MemorySpace::Scaling) {
+    // Fixpipe indexes packed controls as a flat channel row in 128-byte units.
+    // A partial valid extent would leave some of the control words uninitialized.
+    CHECK(tile_type->memory_space_ == MemorySpace::Mat && input_shape.size() == 2)
+        << "Fixpipe Scaling controls require a 2D Mat source";
+    CHECK(tile_type->dtype_ == DataType::INT64 || tile_type->dtype_ == DataType::UINT64)
+        << "Fixpipe Scaling controls require packed INT64/UINT64 payloads";
+    const auto error = tile_view_semantics::ValidateFixpipeControlRow(input_shape, source_view);
+    CHECK(!error) << "Fixpipe Scaling control row " << error;
+    CHECK(source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box)
+        << "Fixpipe Scaling controls require a row-major unboxed Mat source";
+    CHECK(requested_blayout == TileLayout::row_major && requested_slayout == TileLayout::none_box)
+        << "Fixpipe Scaling controls require a row-major unboxed destination";
+  }
+
   // MX LeftScale/RightScale must be !pto.f8E8M0 so EmitC maps loc=scaling → ScaleLeft
   // (ui8+scaling wrongly becomes Fixpipe TileType::Scaling). Host-prequant may load UINT8.
   DataType out_dtype = tile_type->dtype_;
@@ -698,6 +1069,69 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
         << (space == MemorySpace::LeftScale ? "row/row/32" : "col/col/32") << " layout";
     if (out_dtype == DataType::UINT8) {
       out_dtype = DataType::FP8E8M0;
+    }
+  }
+
+  // Vec-to-Mat TMOV copies storage without converting its layout.
+  const bool source_is_vec =
+      !tile_type->memory_space_.has_value() || tile_type->memory_space_ == MemorySpace::Vec;
+  // The native ND-to-NZ kernel explicitly converts FP4 logical columns to
+  // packed-byte strides. The generic Vec copy and ND-to-ZN kernel do not:
+  // they address byte-sized FP4 carriers with logical element counts.
+  const bool is_packed_nd_to_nz =
+      source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box &&
+      tile_view.blayout == TileLayout::col_major && tile_view.slayout == TileLayout::row_major;
+  CHECK_SPAN(!out_dtype.IsPackedFp4() || !source_is_vec || space != MemorySpace::Vec || is_packed_nd_to_nz,
+             args[0]->span_)
+      << op_name
+      << ": native packed FP4 Vec-to-Vec moves support only ND-to-NZ layout conversion; "
+         "the other PTO-ISA move paths address byte carriers using logical FP4 extents. "
+         "Use a UINT8 carrier alias for a byte-preserving copy";
+  CHECK_SPAN(!out_dtype.IsPackedFp4() || !source_is_vec || space != MemorySpace::Mat ||
+                 (source_view.blayout == tile_view.blayout && source_view.slayout == tile_view.slayout &&
+                  source_view.fractal == tile_view.fractal),
+             args[0]->span_)
+      << op_name
+      << ": packed FP4 Vec-to-Mat moves require matching source and destination layouts; "
+         "the native move copies storage without ND-to-NZ conversion. Load directly to Mat or "
+         "convert the Vec layout before staging";
+  // A Mat-to-L0 transfer changes the packing axis while preserving logical
+  // extents. Other Mat destinations retain the existing layout restriction.
+  CHECK_SPAN(!out_dtype.IsPackedFp4() || tile_type->GetMemorySpace() != MemorySpace::Mat ||
+                 source_view.blayout == tile_view.blayout || space == MemorySpace::Left ||
+                 space == MemorySpace::Right,
+             args[0]->span_)
+      << op_name << ": packed FP4 Mat layout conversion requires a Left or Right destination";
+  // TMovToLeft's one-row Mat vector path copies packed K bytes directly.
+  // Its L0A descriptor still uses ColMajor/RowMajor, as required by TGEMV_MX.
+  const auto phys_rows = input_shape.size() == 2 ? As<ConstInt>(input_shape[0]) : nullptr;
+  const bool to_left_vector = tile_type->GetMemorySpace() == MemorySpace::Mat && space == MemorySpace::Left &&
+                              source_view.blayout == TileLayout::row_major && phys_rows &&
+                              phys_rows->value_ == 1;
+  const bool packed_left_vector = to_left_vector && out_dtype.IsPackedFp4();
+  if (packed_left_vector) {
+    const auto cols = As<ConstInt>(input_shape[1]);
+    constexpr int64_t kCubeFractalBytes = 512;
+    // A5 copies a whole 512-byte L0A vector block even when fewer K values are
+    // active. Packed FP4 IR columns already count bytes.
+    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % kCubeFractalBytes == 0), args[0]->span_)
+        << op_name
+        << " requires an A5 packed FP4 Mat-to-Left row vector to be physically "
+           "padded to a multiple of 512 bytes; keep K in valid_shape";
+  }
+  if (!packed_left_vector) {
+    RetargetPackedFp4Geometry(out_dtype, source_view.blayout, tile_view.blayout, output_shape, tile_view,
+                              args[0]->span_, op_name);
+    if (out_dtype.IsPackedFp4() && space == MemorySpace::Left && output_shape.size() == 2) {
+      // Reserve one carrier row for the K-packed L0A vector path. A regular
+      // matrix conversion must not produce a descriptor with that geometry.
+      auto rows = As<ConstInt>(output_shape[0]);
+      CHECK_SPAN(
+          !rows || rows->value_ != 1 ||
+              (tile_type->GetMemorySpace() == MemorySpace::Left && phys_rows && phys_rows->value_ == 1),
+          args[0]->span_)
+          << op_name << " cannot produce a one-row packed FP4 Left tile from a matrix; "
+          << "use a row-major one-row Mat vector or a larger aligned matrix";
     }
   }
 
@@ -766,13 +1200,6 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " does not support target_memory=LeftScale/RightScale; create the scale tile with tile.load "
          "to Mat followed by tile.move";
-  if (dtype.IsFp4Family() && target_memory_opt.has_value()) {
-    CHECK_SPAN(!IsCubeMemorySpace(*target_memory_opt), args[0]->span_)
-        << "The operator " << op_name
-        << " cannot create an FP4/FP4E2M1X2 tile on cube memory (Mat/Left/Right/Acc/Bias/scale); "
-           "create on Vec, cast to FP8, then move into cube";
-  }
-
   TileView tile_view;
   // `transpose=true` requests the transposed Mat (ZN) fractal layout
   // (blayout=row_major, slayout=col_major) — the layout a matmul B-operand
@@ -1321,22 +1748,23 @@ REGISTER_OP("tile.load")
 
 REGISTER_OP("tile.store")
     .set_op_category("TileOp")
-    .set_description("Copy data from unified buffer (tile) to tensor")
+    .set_description("Copy data from an on-chip tile to a tensor")
     .add_argument("tile", "Source tile (TileType)")
     .add_argument("offsets", "Offsets in each dimension (TupleType of integer ScalarType)")
     .add_argument("output_tensor", "Output tensor (TensorType)")
-    .add_argument("shapes",
-                  "Optional ND partition shape (TupleType). "
-                  "Injected by FlattenTileNdTo2D for ND tensors.")
+    .add_argument("shapes", "Optional ND partition shape (tuple) or packed per-column FIXPIPE scale (tile)")
     .set_attr<int>("atomic")
     .set_attr<int>("st_phase")
+    .set_attr<int>("cache")
     // FIXPIPE pre-ops on an Acc->GM writeback (`pto.tstore`): `pre_quant` is an
     // FP32 scale the accumulator is multiplied by on the way out, `pre_relu` an
-    // activation applied after that multiply and the destination clamp. Both are
+    // activation applied before that multiply. The destination clamp comes last. Both are
     // meaningless for a Vec source and rejected there by `AccToGmStoreValid`.
     .set_attr<double>("pre_quant")
     .set_attr<bool>("pre_relu")
-    .set_input_memory(0, {MemorySpace::Vec, MemorySpace::Acc})
+    .set_input_memory(0, {MemorySpace::Vec, MemorySpace::Acc, MemorySpace::Mat})
+    .set_input_memory(3, MemorySpace::Scaling)
+    .set_input_memory(4, MemorySpace::Scaling)
     .set_output_reuses_input(2)
     // A plain store overwrites the region it lands on: the untouched remainder
     // is neither loaded nor re-stored, so nothing moves *into* the kernel and
@@ -1473,6 +1901,18 @@ bool IsNdTensor(const TensorType& type) {
 }
 }  // namespace
 
+/// Deduce the result type of `tile.mgather`.
+///
+/// The output space decides both the index carrier and the shape rule:
+/// * `Vec` output: `idx` is an INT32 tile. `coalesce=elem` copies the index
+///   tile's shape; `coalesce=row` turns a `[1, R]`/`[R, 1]` index into `[R, C]`
+///   using `mem`'s element extent.
+/// * `Mat` output: `idx` is an INT32 GM tensor and the result is a col-major L0
+///   tile. `coalesce=elem` additionally requires a distinct GM scratch buffer;
+///   `coalesce=row` accepts only an optional `valid_shape`.
+///
+/// Both paths converge on a static output shape and reject an explicit
+/// `valid_shape` that exceeds it.
 TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs,
                               const std::string& op_name) {
@@ -1493,6 +1933,8 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
   CHECK(!mem_type->shape_.empty()) << "The operator " << op_name
                                    << " requires mem to have at least one dimension";
 
+  // Three kwargs select the dispatch: row vs elem coalescing, the out-of-bounds
+  // policy, and the output space (Vec tile vs Mat GM).
   int coalesce = GetKwarg<int>(kwargs, "coalesce", static_cast<int>(MgatherCoalesceMode::kRow));
   CHECK(coalesce == static_cast<int>(MgatherCoalesceMode::kRow) ||
         coalesce == static_cast<int>(MgatherCoalesceMode::kElem))
@@ -1509,6 +1951,8 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
   std::vector<ExprPtr> output_valid_shape;
   TileView tile_view;
   if (target_memory == MemorySpace::Vec) {
+    // Vec output: the index is an on-chip tile. Elem mode keeps its layout;
+    // row mode expands a vector index along mem's last (element) extent.
     CHECK_SPAN(!mem_type->tensor_view_ || !IsMxTensorLayout(mem_type->tensor_view_->layout), args[0]->span_)
         << "The operator " << op_name << " with Vec output does not support MX-layout source tensors";
     CHECK(args.size() == 2) << "The operator " << op_name << " permits scratch only for Mat elem mode";
@@ -1547,6 +1991,9 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
     }
     tile_view.blayout = TileLayout::row_major;
   } else {
+    // Mat output: the index is a GM INT32 tensor and the result is addressed as
+    // a col-major L0 tile. Elem mode stages through a caller-provided scratch
+    // buffer; row mode has no scratch and only accepts an optional valid_shape.
     CHECK(IsNdTensor(*mem_type)) << "The operator " << op_name
                                  << " with Mat output requires mem to use ND tensor layout";
     auto idx_type = AsTensorTypeLike(args[1]->GetType());
@@ -1600,6 +2047,7 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
           << "The operator " << op_name << " Mat row mode requires a [1, R] GM idx tensor";
       output_shape = {idx_type->shape_[1], mem_type->shape_.back()};
     }
+    // Both Mat paths converge on a static, fractal-aligned physical shape.
     auto output_rows = As<ConstInt>(output_shape[0]);
     auto output_cols = As<ConstInt>(output_shape[1]);
     CHECK(output_rows && output_cols) << "The operator " << op_name << " Mat output shape must be static";
@@ -1610,6 +2058,8 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name << " Mat output rows must be a multiple of 16";
     CHECK(output_cols->value_ % c0 == 0)
         << "The operator " << op_name << " Mat output cols must be a multiple of " << c0;
+    // An explicit valid_shape, when present, must be constant and fit the
+    // physical output; otherwise the full output is valid.
     output_valid_shape = output_shape;
     const size_t valid_shape_index = coalesce == static_cast<int>(MgatherCoalesceMode::kElem) ? 3 : 2;
     if (args.size() > valid_shape_index) {
@@ -1676,8 +2126,15 @@ REGISTER_OP("tile.mgather")
 REGISTER_OP("tile.move")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
-    .set_description("Move tile between memory levels (Vec/Mat/Left/Right/LeftScale/RightScale)")
+    .set_description(
+        "Move a tile between memory levels, optionally applying a FIXPIPE scale on Acc-to-Mat writeback")
     .add_argument("tile", "Input tile (TileType)")
+    .add_argument("scale", "Optional scalar FIXPIPE control or packed per-column tile in Mem.Scaling")
+    .set_attr<DataType>("dtype")
+    .set_attr<int>("st_phase")
+    .set_attr<double>("pre_quant")
+    .set_attr<bool>("pre_relu")
+    .set_input_memory(1, MemorySpace::Scaling)
     .set_attr<MemorySpace>("target_memory")
     .set_attr<TileLayout>("blayout")
     .set_attr<TileLayout>("slayout")

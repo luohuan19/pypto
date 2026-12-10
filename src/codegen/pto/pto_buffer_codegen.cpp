@@ -20,8 +20,17 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_axis_recipes.h"
+#include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/backend/common/buffer_type_support.h"
+#include "pypto/backend/common/buffer_view_semantics.h"
+#include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/error.h"
@@ -37,13 +46,18 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
+#include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
+#include "src/codegen/pto/pto_tensor_view_plan.h"
 
 namespace pypto {
 namespace codegen {
@@ -52,7 +66,8 @@ namespace {
 using ir::As;
 
 // BufferType is already a physical descriptor; no logical shape, layout, or
-// packing is inferred. Vec descriptors are dense row-major; Mat/Left/Right/Acc
+// packing is inferred. Vec descriptors are dense row-major or FP32 reduction
+// column vectors; Mat/Left/Right/Acc
 // descriptors carry their resolved fractal layout and must be whole boxes.
 std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span) {
   CHECK_SPAN(type->shape_.size() == 1 || type->shape_.size() == 2, span)
@@ -66,15 +81,16 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
            "FP32/INT32 "
            "accumulators in "
         << ir::MemorySpaceToString(space);
-  } else {
+  } else if (!backend::IsColumnVectorBuffer(type)) {
     CHECK_SPAN(space == ir::MemorySpace::Vec &&
                    (backend::IsDenseBufferTransferDtype(type->dtype_) || type->dtype_ == DataType::UINT8 ||
-                    type->dtype_ == DataType::INT16) &&
+                    type->dtype_ == DataType::INT16 || type->dtype_ == DataType::UINT32) &&
                    type->blayout_ == ir::TileLayout::row_major &&
                    type->slayout_ == ir::TileLayout::none_box && type->fractal_ == 512 &&
                    type->pad_ == ir::PadValue::null && type->compact_ == ir::CompactMode::null,
                span)
-        << "Direct Buffer IR codegen currently requires dense row-major Vec FP16/BF16/FP32/INT32/INT16/UINT8 "
+        << "Direct Buffer IR codegen currently requires dense row-major Vec "
+           "FP16/BF16/FP32/INT32/INT16/UINT8/UINT32 "
            "buffers "
            "with fractal=512, no padding, and no compact mode";
   }
@@ -203,9 +219,10 @@ class BufferFunctionDetector : public ir::IRVisitor {
 // representation verifier separately owns SSA, dominance, and op contracts.
 class BufferEmissionPreflight : public ir::IRVisitor {
  public:
-  bool uses_spmd_blocks = false;
-  bool uses_spmd_subblock = false;
-  explicit BufferEmissionPreflight(ir::FunctionPtr function) : function_(std::move(function)) {
+  bool has_slots = false;
+  explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported,
+                                   const backend::Backend* backend)
+      : function_(std::move(function)), conversion_supported_(conversion_supported), backend_(backend) {
     for (size_t i = 0; i < function_->params_.size(); ++i) {
       if (auto tensor = As<ir::TensorType>(function_->params_[i]->GetType())) {
         CheckBufferTensorParameter(tensor, function_->params_[i]->span_);
@@ -271,11 +288,27 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     if (auto type = As<ir::BufferType>(expr->GetType())) {
       if (descriptors_.insert(type.get()).second) BufferTypeString(type, expr->span_);
     }
-    CHECK_SPAN(!As<ir::MultiBufferType>(expr->GetType()), expr->span_)
-        << "Direct Buffer IR codegen does not yet support multi-buffer allocations";
+    if (auto multi = As<ir::MultiBufferType>(expr->GetType())) {
+      has_slots = true;
+      const auto space = multi->element_type_->memory_space_;
+      CHECK_SPAN(multi->slot_count_ <= 16 && (space == ir::MemorySpace::Vec ||
+                                              space == ir::MemorySpace::Mat || space == ir::MemorySpace::Acc),
+                 expr->span_)
+          << "Direct Buffer multi-buffer emission requires at most 16 slots in Vec, Mat or Acc";
+      BufferTypeString(multi->element_type_, expr->span_);
+      const auto bytes = backend::PhysicalBufferBytes(multi->element_type_);
+      const auto alignment = backend_->GetMemAlignment(space);
+      CHECK_SPAN(multi->slot_count_ == 1 || (bytes && alignment > 0 && *bytes % alignment == 0), expr->span_)
+          << "Direct Buffer multi-buffer requires native-aligned physical slot stride";
+    }
     CHECK_SPAN(!As<ir::Submit>(expr) && !As<ir::TupleGetItemExpr>(expr), expr->span_)
         << "Direct Buffer IR codegen does not yet support task submissions or tuple projections";
     IRVisitor::VisitExpr(expr);
+  }
+
+  void VisitControlFlowBody(const ir::ControlFlowBodyPtr& body) override {
+    CheckScalarRegionValues(body->yield_values_, body->yield_span_);
+    IRVisitor::VisitControlFlowBody(body);
   }
 
   void VisitStmt(const ir::StmtPtr& stmt) override {
@@ -283,7 +316,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     CHECK_SPAN(!returned_, stmt->span_) << "Direct Buffer IR codegen requires return to end the function";
     const bool region = As<ir::IfStmt>(stmt) || As<ir::ForStmt>(stmt) || As<ir::WhileStmt>(stmt);
     CHECK_SPAN(region || As<ir::SeqStmts>(stmt) || As<ir::AssignStmt>(stmt) || As<ir::EvalStmt>(stmt) ||
-                   As<ir::YieldStmt>(stmt) || As<ir::ReturnStmt>(stmt),
+                   As<ir::ReturnStmt>(stmt),
                stmt->span_)
         << "Statement '" << stmt->TypeName() << "' is not supported by direct Buffer IR codegen";
     if (auto ret = As<ir::ReturnStmt>(stmt)) {
@@ -293,14 +326,17 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       for (size_t i = 0; i < ret->value_.size(); ++i) {
         auto value = ir::AsVarLike(ret->value_[i]);
         CHECK_SPAN(value && tensor_parameters_.count(value.get()) != 0 &&
-                       ir::structural_equal(value->GetType(), function_->return_types_[i]),
+                       ir::structural_equal(ir::CloneTypeWithoutMemRef(value->GetType()),
+                                            ir::CloneTypeWithoutMemRef(function_->return_types_[i])),
                    ret->span_)
             << "Direct Buffer IR returns must be normalized GM tensor parameters";
       }
       returned_ = true;
     }
     if (auto assign = As<ir::AssignStmt>(stmt)) {
-      CHECK_SPAN(As<ir::BufferType>(assign->var_->GetType()) || As<ir::ScalarType>(assign->var_->GetType()),
+      CHECK_SPAN(As<ir::BufferType>(assign->var_->GetType()) ||
+                     As<ir::MultiBufferType>(assign->var_->GetType()) ||
+                     As<ir::ScalarType>(assign->var_->GetType()),
                  assign->span_)
           << "Direct Buffer IR codegen supports only scalar or buffer assignments";
     }
@@ -309,7 +345,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       CheckScalarRegionValues(loop->iter_args_, stmt->span_);
       CheckScalarRegionValues(loop->return_vars_, stmt->span_);
     }
-    if (auto yield = As<ir::YieldStmt>(stmt)) CheckScalarRegionValues(yield->value_, stmt->span_);
     if (auto loop = As<ir::ForStmt>(stmt)) {
       CheckScalarRegionValues(loop->iter_args_, stmt->span_);
       CheckScalarRegionValues(loop->return_vars_, stmt->span_);
@@ -325,9 +360,12 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           << "Direct Buffer IR codegen requires a provably positive constant for-loop step; "
              "rewrite the loop with a positive constant step before emission";
     }
+    const bool loop_scope = As<ir::ForStmt>(stmt) || As<ir::WhileStmt>(stmt);
+    if (loop_scope) loop_slots_.emplace_back();
     if (region) ++depth_;
     IRVisitor::VisitStmt(stmt);
     if (region) --depth_;
+    if (loop_scope) loop_slots_.pop_back();
   }
 
  protected:
@@ -342,10 +380,10 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     if (As<ir::Cast>(expr)) {
       const auto source = ir::GetScalarDtype(expr->operand_);
       const auto target = ir::GetScalarDtype(expr);
-      // The inherited emitter supports index -> unsigned and same-width
+      // The inherited emitter supports BOOL/index -> unsigned and same-width
       // integer bitcasts. Other unsigned casts need a separate native recipe.
       CHECK_SPAN((!source.IsUnsignedInt() && !target.IsUnsignedInt()) || source == DataType::INDEX ||
-                     source == target ||
+                     source == DataType::BOOL || source == target ||
                      (!source.IsFloat() && target != DataType::INDEX && !target.IsFloat() &&
                       source.GetBit() == target.GetBit()),
                  expr->span_)
@@ -359,20 +397,49 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& call) override {
-    uses_spmd_blocks |= ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");
-    uses_spmd_subblock |= ir::IsOp(call, "buffer.get_subblock_idx");
+    if (backend::FindBufferConversionRecipe(call->op_->name_) ||
+        backend::FindBufferIndexedRecipe(call->op_->name_)) {
+      CHECK_SPAN(conversion_supported_, call->span_)
+          << "Direct Buffer cast/compare/select and indexed operations currently supports A2/A3 only";
+    }
     const auto* recipe = backend::FindBufferElementwiseRecipe(call->op_->name_);
-    CHECK_SPAN(recipe || ir::IsOp(call, "buffer.alloc") || ir::IsOp(call, "buffer.copy") ||
-                   ir::IsOp(call, "buffer.subview") || ir::IsOp(call, "buffer.reshape") ||
-                   ir::IsOp(call, "buffer.load") || ir::IsOp(call, "buffer.store") ||
-                   ir::IsOp(call, "buffer.set_validshape") || ir::IsOp(call, "buffer.get_block_idx") ||
-                   ir::IsOp(call, "buffer.get_block_num") || ir::IsOp(call, "buffer.get_subblock_idx") ||
-                   ir::IsOp(call, "buffer.matmul") || ir::IsOp(call, "buffer.matmul_acc") ||
-                   ir::IsOp(call, "buffer.extract"),
+    CHECK_SPAN(recipe || backend::FindBufferAxisRecipe(call->op_->name_) ||
+                   backend::FindBufferConversionRecipe(call->op_->name_) ||
+                   backend::FindBufferIndexedRecipe(call->op_->name_) || ir::IsOp(call, "buffer.alloc") ||
+                   ir::IsOp(call, "buffer.alloc_multi") || ir::IsOp(call, "buffer.slot") ||
+                   ir::IsOp(call, "buffer.copy") || ir::IsOp(call, "buffer.subview") ||
+                   ir::IsOp(call, "buffer.reshape") || ir::IsOp(call, "buffer.load") ||
+                   ir::IsOp(call, "buffer.store") || ir::IsOp(call, "buffer.set_validshape") ||
+                   ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num") ||
+                   ir::IsOp(call, "buffer.get_subblock_idx") || ir::IsOp(call, "buffer.matmul") ||
+                   ir::IsOp(call, "buffer.matmul_acc") || ir::IsOp(call, "buffer.extract") ||
+                   ir::IsOp(call, "buffer.transpose"),
                call->span_)
         << "Operation '" << call->op_->name_ << "' is not supported by direct Buffer IR codegen";
+    if (ir::IsOp(call, "buffer.alloc_multi") && call->args_.size() == 2) {
+      const auto multi = As<ir::MultiBufferType>(call->GetType());
+      const auto alignment = backend_->GetMemAlignment(multi->element_type_->memory_space_);
+      const auto address = As<ir::ConstInt>(call->args_[1]);
+      CHECK_SPAN(multi->slot_count_ == 1 ||
+                     (address && alignment > 0 && static_cast<uint64_t>(address->value_) % alignment == 0),
+                 call->span_)
+          << "Direct Buffer multi-buffer requires a proved native-aligned allocation base";
+    }
+    if (ir::IsOp(call, "buffer.slot") && !loop_slots_.empty()) {
+      const auto group = ir::AsVarLike(call->args_[0]);
+      auto [entry, inserted] = loop_slots_.front().emplace(group.get(), call->args_[1]);
+      // Record in the outermost active loop: selections nested under it can
+      // still be co-live with selections in its enclosing or sibling bodies.
+      // This deliberately conservative single lookup avoids rescanning ancestors.
+      // PTOAS #1519: native multi-buffer synchronization cannot handle overlapping loop slots.
+      CHECK_SPAN(inserted || ir::structural_equal(entry->second, call->args_[1]), call->span_)
+          << "Direct Buffer multi-buffer cannot represent distinct co-live loop slots";
+    }
     if (ir::IsOp(call, "buffer.load") || ir::IsOp(call, "buffer.store")) {
       const bool load = ir::IsOp(call, "buffer.load");
+      const auto buffer = As<ir::BufferType>(call->args_[load ? 3 : 0]->GetType());
+      CHECK_SPAN(!backend::IsColumnVectorBuffer(buffer), call->span_)
+          << "Direct Buffer IR GM transfers do not support reduction column vectors";
       auto tensor = ir::AsVarLike(call->args_[load ? 0 : 3]);
       auto parameter = tensor_parameters_.find(tensor.get());
       CHECK_SPAN(parameter != tensor_parameters_.end(), call->span_)
@@ -410,7 +477,10 @@ class BufferEmissionPreflight : public ir::IRVisitor {
 
   bool returned_ = false;
   size_t depth_ = 0;
+  std::vector<std::unordered_map<const ir::Var*, ir::ExprPtr>> loop_slots_;
   ir::FunctionPtr function_;
+  bool conversion_supported_;
+  const backend::Backend* backend_;
   std::unordered_map<const ir::Var*, ir::ParamDirection> tensor_parameters_;
   std::unordered_set<const ir::BufferType*> descriptors_;
 };
@@ -439,40 +509,42 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
         << "Direct Buffer IR codegen currently supports only scalar and ordinary GM tensor parameters; "
            "the device buffer-parameter ABI is not yet implemented";
   }
-  BufferEmissionPreflight preflight(func);
+  const auto* buffer_ir = backend_->GetExtension<backend::AscendBufferIrSpec>();
+  BufferEmissionPreflight preflight(
+      func, buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops, backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
+  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, {});
 
   fs_.Reset();
+  if (preflight.has_slots) {
+    ir::CanonicalSlotCollector slots;
+    slots.VisitFunction(func);
+    CHECK_SPAN(slots.unsupported_bases.empty(), func->span_)
+        << "Direct Buffer slot selection requires a bounded constant or a canonical nonnegative loop index";
+    fs_.unsigned_slot_remainders = std::move(slots.remainders);
+  }
   fs_.buffer_ir = true;
   fs_.current_function = func;
-  // Match PTOParam's existing GM ABI: tensor pointers precede scalar values,
-  // regardless of IR parameter order. The first GM recipe has static shapes,
-  // so it needs no implicit trailing dynamic-shape parameters.
-  std::vector<ir::VarPtr> parameters;
-  for (const auto& param : func->params_) {
-    if (As<ir::TensorType>(param->GetType())) parameters.push_back(param);
-  }
-  for (const auto& param : func->params_) {
-    if (As<ir::ScalarType>(param->GetType())) parameters.push_back(param);
-  }
+  fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
   stream_ << "  func.func @" << func->name_ << "(";
-  for (size_t i = 0; i < parameters.size(); ++i) {
+  for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
+    const auto& param = parameters.abi_order[i];
     const std::string name = "%arg" + std::to_string(i);
     fs_.used_ssa_names.insert(name.substr(1));
-    BindVarToMlir(parameters[i], name);
+    BindVarToMlir(param, name);
     if (i != 0) stream_ << ", ";
     stream_ << name << ": ";
-    if (auto tensor = As<ir::TensorType>(parameters[i]->GetType())) {
+    if (auto tensor = As<ir::TensorType>(param->GetType())) {
       stream_ << "!pto.ptr<" << GetTypeString(tensor->dtype_) << ">";
-      RegisterBasePtr(parameters[i], name);
+      RegisterBasePtr(param, name);
     } else {
-      stream_ << GetTypeString(As<ir::ScalarType>(parameters[i]->GetType())->dtype_);
+      stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
     }
   }
-  // The wrapper supplies SPMD identities after all user parameters. Detect
-  // these scalar queries during preflight, without legacy storage discovery.
-  bool has_parameters = !parameters.empty();
+  // The wrapper supplies SPMD identities after all user parameters.
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
+  bool has_parameters = !parameters.abi_order.empty();
   const auto append_identity = [&](std::string& binding, const char* name) {
     binding = std::string("%") + name;
     fs_.used_ssa_names.insert(name);
@@ -480,18 +552,16 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     stream_ << binding << ": i32";
     has_parameters = true;
   };
-  if (preflight.uses_spmd_blocks) {
+  if (abi.uses_spmd_block_ops) {
     append_identity(fs_.spmd_block_idx_arg, "__pypto_spmd_block_idx");
     append_identity(fs_.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
-  if (preflight.uses_spmd_subblock) {
+  if (abi.uses_subblock_param) {
     append_identity(fs_.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
   }
   // Reserve every ABI name before assigning view names.
-  for (const auto& param : parameters) {
-    if (As<ir::TensorType>(param->GetType())) {
-      BindTensorView(param, NewNamedTemp(param->name_hint_ + "_view"));
-    }
+  for (const auto& view : parameters.views) {
+    BindTensorView(view.parameter, NewNamedTemp(view.parameter->name_hint_ + "_view"));
   }
   stream_ << ")";
   if (func->func_type_ == ir::FunctionType::AIC) {
@@ -504,9 +574,7 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   fs_.constants_indent = GetIndent();
   auto saved_stream = std::move(stream_);
   stream_ = std::move(fs_.body_section);
-  // This shared GM prologue renders tensor shape/stride metadata only. No
-  // legacy on-chip allocation or handle-discovery helper runs on this path.
-  EmitMakeTensorViews(func);
+  EmitMakeTensorViews(parameters.views);
   if (func->body_) VisitStmt(func->body_);
   const std::string body = stream_.str();
   stream_ = std::move(saved_stream);
@@ -515,50 +583,27 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   stream_ << "  }\n";
 }
 
-std::string PTOCodegen::EmitBufferIntegerOperand(const ir::ExprPtr& expr, DataType target) {
-  if (auto constant = As<ir::ConstInt>(expr)) return GetOrEmitConstant(constant->value_, target);
-  const auto type = As<ir::ScalarType>(expr->GetType());
-  INTERNAL_CHECK_SPAN(type, expr->span_) << "Internal error: buffer integer operand must be scalar";
-  std::string value = GetExprAsCode(expr);
-  if (type->dtype_ == target) return value;
-  std::string from = GetTypeString(type->dtype_);
-  if (type->dtype_.IsUnsignedInt()) {
-    const std::string signless = NewTemp();
-    const std::string signless_type = from.substr(1);
-    Emit(signless + " = builtin.unrealized_conversion_cast " + value + " : " + from + " to " + signless_type);
-    value = signless;
-    from = signless_type;
-    if (target == DataType::INT64 && type->dtype_.GetBit() == 64) return value;
-    if (target == DataType::INDEX && type->dtype_.GetBit() < 64) {
-      // index_cast sign-extends its input. Preserve the high bit of a narrow
-      // unsigned extent (for example UINT8 valid_col=200) before that cast.
-      const std::string widened = NewTemp();
-      Emit(widened + " = arith.extui " + value + " : " + from + " to i64");
-      value = widened;
-      from = "i64";
-    }
-  }
-  const std::string result = NewTemp();
-  const bool index_cast = target == DataType::INDEX || type->dtype_ == DataType::INDEX;
-  const std::string cast =
-      index_cast ? "arith.index_cast" : (type->dtype_.IsUnsignedInt() ? "arith.extui" : "arith.extsi");
-  Emit(result + " = " + cast + " " + value + " : " + from + " to " + GetTypeString(target));
-  return result;
+std::string PTOCodegen::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
+                                            const ir::ExprPtr& destination, const std::string& attributes) {
+  return BufferInsOutsClause(inputs, std::vector<ir::ExprPtr>{destination}, attributes);
 }
 
 std::string PTOCodegen::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
-                                            const ir::ExprPtr& destination) {
-  std::ostringstream clause;
-  clause << "ins(";
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    clause << (i == 0 ? "" : ", ") << GetExprAsCode(inputs[i]);
-  }
-  clause << " : ";
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    clause << (i == 0 ? "" : ", ") << GetExprTypeAnnotation(inputs[i]);
-  }
-  clause << ") outs(" << GetExprAsCode(destination) << " : " << GetExprTypeAnnotation(destination) << ")";
-  return clause.str();
+                                            const std::vector<ir::ExprPtr>& destinations,
+                                            const std::string& attributes) {
+  const auto resolve = [this](const std::vector<ir::ExprPtr>& operands) {
+    std::vector<std::pair<std::string, std::string>> values;
+    values.reserve(operands.size());
+    for (const auto& operand : operands) values.emplace_back(GetExprAsCode(operand), "");
+    for (size_t i = 0; i < operands.size(); ++i) {
+      values[i].second = GetExprTypeAnnotation(operands[i]);
+    }
+    return values;
+  };
+  // Resolve the two lists in order; formatting cannot discover or repair storage.
+  const auto ins = resolve(inputs);
+  const auto outs = resolve(destinations);
+  return backend::pto_ops_detail::FormatInsOutsClause(ins, outs, attributes);
 }
 
 bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& result) {
@@ -580,6 +625,40 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const auto name = NewNamedTemp(result->name_hint_);
     Emit(name + " = arith.index_cast " + argument + " : i32 to index");
     BindVarToMlir(result, name);
+  } else if (ir::IsOp(call, "buffer.alloc_multi")) {
+    INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: multi-buffer allocation needs an SSA result";
+    const auto multi = As<ir::MultiBufferType>(result->GetType());
+    INTERNAL_CHECK_SPAN(multi, call->span_) << "Internal error: multi-buffer allocation has wrong result";
+    const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
+    const std::string name = NewNamedTemp(result->name_hint_);
+    const std::string element = BufferTypeString(multi->element_type_, call->span_);
+    // A one-slot family is still useful to the analysis, but PTOAS's multi
+    // descriptor requires count >= 2. Its unique slot is the ordinary allocation.
+    const std::string descriptor =
+        multi->slot_count_ == 1
+            ? element
+            : FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_));
+    Emit(name + (multi->slot_count_ == 1 ? " = pto.alloc_tile" : " = pto.alloc_multi_tile") +
+         (address.empty() ? "" : " addr = " + address) + " : " + descriptor);
+    BindVarToMlir(result, name);
+    RegisterTileBufType(name, descriptor);
+  } else if (ir::IsOp(call, "buffer.slot")) {
+    INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: slot selection needs an SSA result";
+    const auto multi = As<ir::MultiBufferType>(call->args_[0]->GetType());
+    INTERNAL_CHECK_SPAN(multi, call->span_) << "Internal error: slot selection requires a multi-buffer";
+    const std::string source = GetExprAsCode(call->args_[0]);
+    const std::string element = BufferTypeString(multi->element_type_, call->span_);
+    if (multi->slot_count_ == 1) {
+      BindVarToMlir(result, source);
+    } else {
+      const std::string index = EmitArithOperand(call->args_[1], "index");
+      const std::string name = NewNamedTemp(result->name_hint_);
+      Emit(name + " = pto.multi_tile_get " + source + "[" + index +
+           "] : " + FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_)) +
+           " -> " + element);
+      BindVarToMlir(result, name);
+      RegisterTileBufType(name, element);
+    }
   } else if (ir::IsOp(call, "buffer.alloc")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: buffer.alloc needs its explicit SSA result";
     const auto type = As<ir::BufferType>(result->GetType());
@@ -593,12 +672,10 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const size_t first_native_axis = 2 - type->shape_.size();
     for (size_t axis = 0; axis < type->valid_shape_.size(); ++axis) {
       if (type->valid_shape_[axis] == -1) {
-        dimensions[first_native_axis + axis] =
-            EmitBufferIntegerOperand(valid->elements_[dynamic++], DataType::INDEX);
+        dimensions[first_native_axis + axis] = EmitArithOperand(valid->elements_[dynamic++], "index");
       }
     }
-    const std::string address =
-        call->args_.size() == 2 ? EmitBufferIntegerOperand(call->args_[1], DataType::INT64) : "";
+    const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
     const std::string name = NewNamedTemp(result->name_hint_);
     const std::string descriptor = BufferTypeString(type, call->span_);
     Emit(name + " = pto.alloc_tile" + (address.empty() ? "" : " addr = " + address) +
@@ -614,15 +691,15 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const std::string source_type = GetExprTypeAnnotation(call->args_[0]);
     if (ir::IsOp(call, "buffer.subview")) {
       const auto offsets = As<ir::MakeTuple>(call->args_[1]);
-      const auto row = EmitBufferIntegerOperand(offsets->elements_[0], DataType::INDEX);
-      const auto col = EmitBufferIntegerOperand(offsets->elements_[1], DataType::INDEX);
+      const auto row = EmitArithOperand(offsets->elements_[0], "index");
+      const auto col = EmitArithOperand(offsets->elements_[1], "index");
       // PTOAS types each result valid dimension from the explicit clause:
       // a constant operand for a static dimension, an SSA value for `?`.
       std::string valid;
       if (call->args_.size() == 3) {
         const auto extents = As<ir::MakeTuple>(call->args_[2]);
-        valid = " valid [" + EmitBufferIntegerOperand(extents->elements_[0], DataType::INDEX) + ", " +
-                EmitBufferIntegerOperand(extents->elements_[1], DataType::INDEX) + "]";
+        valid = " valid [" + EmitArithOperand(extents->elements_[0], "index") + ", " +
+                EmitArithOperand(extents->elements_[1], "index") + "]";
       }
       Emit(name + " = pto.subview " + source + "[" + row + ", " + col + "] sizes [" +
            std::to_string(type->shape_[0]) + ", " + std::to_string(type->shape_[1]) + "]" + valid + " : " +
@@ -637,7 +714,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     std::vector<std::string> dimensions;
     if (shape->elements_.size() == 1) dimensions.push_back(GetOrEmitConstant(int64_t{1}, DataType::INDEX));
     for (const auto& extent : shape->elements_) {
-      dimensions.push_back(EmitBufferIntegerOperand(extent, DataType::INDEX));
+      dimensions.push_back(EmitArithOperand(extent, "index"));
     }
     Emit("pto.set_validshape " + GetExprAsCode(call->args_[0]) + ", " + dimensions[0] + ", " + dimensions[1] +
          " : " + GetExprTypeAnnotation(call->args_[0]));
@@ -647,24 +724,59 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const auto buffer = call->args_[load ? 3 : 0];
     const auto offsets = As<ir::MakeTuple>(call->args_[1]);
     const auto extents = As<ir::MakeTuple>(call->args_[2]);
+    if (ir::tile_view_semantics::HasZeroValidExtent(extents->elements_)) return true;
     std::vector<std::string> offset_values;
     std::vector<std::string> extent_values;
     for (const auto& offset : offsets->elements_) {
-      offset_values.push_back(EmitBufferIntegerOperand(offset, DataType::INDEX));
+      offset_values.push_back(EmitArithOperand(offset, "index"));
     }
     for (const auto& extent : extents->elements_) {
-      extent_values.push_back(EmitBufferIntegerOperand(extent, DataType::INDEX));
+      extent_values.push_back(EmitArithOperand(extent, "index"));
     }
     const auto type = As<ir::TensorType>(tensor->GetType());
     const std::string partition_type = backend::pto_ops_detail::MakePartitionTensorViewType(
         backend::pto_ops_detail::GetDimStrings(extents->elements_), GetTypeString(type->dtype_));
+    // Cache the shared tensor view outside the guard so later accesses can
+    // reuse it without referring to a value defined only in this branch.
+    const auto tensor_view = GetOrCreateTensorView(tensor);
+    const bool guarded =
+        backend::pto_ops_detail::BeginNonEmptyRegion(extents->elements_, *this, extent_values);
     const std::string partition = backend::pto_ops_detail::EmitPartitionViewPTO(
-        tensor->name_hint_, GetOrCreateTensorView(tensor), GetTensorViewTypeString(type.get()),
-        partition_type, offset_values, extent_values, *this);
+        tensor->name_hint_, tensor_view, GetTensorViewTypeString(type.get()), partition_type, offset_values,
+        extent_values, *this);
     const std::string buffer_operand = GetExprAsCode(buffer) + " : " + GetExprTypeAnnotation(buffer);
     const std::string tensor_operand = partition + " : " + partition_type;
     Emit(load ? "pto.tload ins(" + tensor_operand + ") outs(" + buffer_operand + ")"
               : "pto.tstore ins(" + buffer_operand + ") outs(" + tensor_operand + ")");
+    backend::pto_ops_detail::EndNonEmptyRegion(guarded, *this);
+  } else if (const auto* indexed = backend::FindBufferIndexedRecipe(call->op_->name_)) {
+    if (indexed->compare) {
+      // The complete scratch backing is an explicit effect operand. Native
+      // TGATHER receives its mask view; the remaining scratch regions follow
+      // that view in the same allocation, as checked by the Buffer verifier.
+      const std::string mode = call->GetKwarg<int>("cmp_mode") == 0 ? "eq" : "gt";
+      Emit(std::string(indexed->native_op) + " " +
+           BufferInsOutsClause({call->args_[0], call->args_[1], call->args_[2]},
+                               std::vector<ir::ExprPtr>{call->args_[4], call->args_[5]}) +
+           " {cmpMode = #pto<cmp " + mode +
+           ">, offset = " + std::to_string(call->GetKwarg<int>("offset", 0)) + " : i32}");
+    } else {
+      Emit(std::string(indexed->native_op) + " " +
+           BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back()));
+    }
+  } else if (const auto* conversion = backend::FindBufferConversionRecipe(call->op_->name_)) {
+    std::string attributes;
+    using K = backend::BufferConversionKind;
+    if (conversion->kind == K::Cast) {
+      const auto mode = call->GetKwarg<int>("mode", 0);
+      attributes = "{rmode = #pto<round_mode " + backend::pto_ops_detail::round_modes.at(mode) +
+                   ">, satmode = #pto<saturation_mode OFF>}";
+    } else if (conversion->kind == K::Compare || conversion->kind == K::CompareScalar) {
+      attributes = "{cmpMode = #pto<cmp " +
+                   backend::pto_ops_detail::cmp_modes.at(call->GetKwarg<int>("cmp_type")) + ">}";
+    }
+    Emit(std::string(conversion->native_op) + " " +
+         BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back(), attributes));
   } else if (ir::IsOp(call, "buffer.matmul") || ir::IsOp(call, "buffer.matmul_acc")) {
     // The accumulating form names its destination as the running-sum input:
     // PTOAS requires ins(acc) and outs to be the same tile.
@@ -672,27 +784,36 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     std::vector<ir::ExprPtr> inputs{call->args_[0], call->args_[1]};
     if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
     Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
-         BufferInsOutsClause(inputs, call->args_[2]));
+         BufferInsOutsClause(inputs, call->args_[2]) +
+         FormatMatmulTf32Attr(call,
+                              backend_->RequireExtension<backend::AscendTargetSpec>().supports_matmul_tf32));
   } else if (ir::IsOp(call, "buffer.extract")) {
-    const std::string row = EmitBufferIntegerOperand(call->args_[1], DataType::INDEX);
-    const std::string col = EmitBufferIntegerOperand(call->args_[2], DataType::INDEX);
+    const std::string row = EmitArithOperand(call->args_[1], "index");
+    const std::string col = EmitArithOperand(call->args_[2], "index");
     Emit("pto.textract ins(" + GetExprAsCode(call->args_[0]) + ", " + row + ", " + col + " : " +
          GetExprTypeAnnotation(call->args_[0]) + ", index, index) outs(" + GetExprAsCode(call->args_[3]) +
          " : " + GetExprTypeAnnotation(call->args_[3]) + ")");
+  } else if (ir::IsOp(call, "buffer.transpose")) {
+    Emit(std::string(backend::GetPtoNativeOpSpec("tile.transpose").native_op) + " " +
+         BufferInsOutsClause({call->args_[0], call->args_[1]}, call->args_[2]));
   } else {
     const auto* recipe = backend::FindBufferElementwiseRecipe(call->op_->name_);
-    INTERNAL_CHECK_SPAN(recipe || ir::IsOp(call, "buffer.copy"), call->span_)
+    const auto* axis_recipe = backend::FindBufferAxisRecipe(call->op_->name_);
+    INTERNAL_CHECK_SPAN(recipe || axis_recipe || ir::IsOp(call, "buffer.copy"), call->span_)
         << "Internal error: missing preflighted buffer emitter for " << call->op_->name_;
-    const size_t input_count = recipe ? recipe->inputs.size() : 1;
+    const size_t input_count = recipe ? recipe->inputs.size() : axis_recipe ? axis_recipe->InputCount() : 1;
     std::ostringstream line;
-    line << (recipe ? recipe->native_op : "pto.tmov") << " "
+    line << (recipe        ? recipe->native_op
+             : axis_recipe ? axis_recipe->native_op
+                           : "pto.tmov")
+         << " "
          << BufferInsOutsClause(
                 {call->args_.begin(), call->args_.begin() + static_cast<std::ptrdiff_t>(input_count)},
                 call->args_.back());
     if (recipe && recipe->precision != backend::BufferPrecisionKind::None &&
         call->GetKwarg<bool>("high_precision", false)) {
-      line << " {precisionType = #pto<" << backend::BufferPrecisionAttributeName(recipe->precision)
-           << " high_precision>}";
+      line << backend::pto_ops_detail::FormatPrecisionAttribute(
+          backend::BufferPrecisionAttributeName(recipe->precision));
       // Report the logical op, not `recipe->buffer_op`: the user wrote
       // `tile.div`, and lowering it through Buffer IR must not change what the
       // diagnostic names.

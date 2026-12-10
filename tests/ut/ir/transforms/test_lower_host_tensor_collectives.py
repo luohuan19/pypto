@@ -55,7 +55,7 @@ def _collect_for_stmts(stmt: ir.Stmt) -> list[ir.ForStmt]:
     def walk(s: ir.Stmt) -> None:
         if isinstance(s, ir.ForStmt):
             found.append(s)
-            walk(s.body)
+            walk(s.body.stmts)
         if isinstance(s, ir.SeqStmts):
             for child in s.stmts:
                 walk(child)
@@ -187,7 +187,7 @@ def _match_builtin_dispatch(
     * every argument as the expected window-bound DistributedTensor, in order
       (a reordered arg or a wrong window view for an arg fails),
     * the exact arg directions, and
-    * the complete kwarg dict and attr set, with ``device`` bound to the loop
+    * the complete kwarg dict and attr set, with ``worker`` bound to the loop
       var.
     """
 
@@ -196,9 +196,10 @@ def _match_builtin_dispatch(
     dispatch = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == op_name
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == op_name
     ]
     assert len(dispatch) == 1, f"expected exactly one {builtin_name} dispatch loop, found {len(dispatch)}"
     loop = dispatch[0]
@@ -217,12 +218,12 @@ def _match_builtin_dispatch(
         "dispatch loop bound must be pld.system.world_size()"
     )
 
-    body = loop.body
+    (body,) = loop.body.stmts
     assert isinstance(body, ir.EvalStmt)
     call = _as_call(body.expr)
 
-    # device attr is bound to the loop induction var
-    assert call.attrs["device"] is loop.loop_var
+    # The worker attr binds the loop induction variable.
+    assert call.attrs["worker"] is loop.loop_var
 
     # every leading argument is the expected window-bound DistributedTensor, in
     # order; an optional trailing scalar (e.g. all_to_all_v's core_num) is
@@ -252,8 +253,8 @@ def _match_builtin_dispatch(
     # complete kwarg dict
     assert dict(call.kwargs) == kwargs, f"kwargs mismatch: {dict(call.kwargs)} != {kwargs}"
 
-    # exact attr key set plus op-specific values (device / arg_directions above)
-    expected_attr_keys = {"device", "arg_directions", *(attrs or {})}
+    # Exact attr key set plus op-specific values (worker / arg_directions above).
+    expected_attr_keys = {"worker", "arg_directions", *(attrs or {})}
     assert set(call.attrs.keys()) == expected_attr_keys, (
         f"attr key mismatch: {set(call.attrs.keys())} != {expected_attr_keys}"
     )
@@ -518,9 +519,10 @@ def test_host_allreduce_resolves_non_innermost_comm_domain_scope():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == ir.get_op("builtin.tensor.allreduce").name
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == ir.get_op("builtin.tensor.allreduce").name
     ]
     assert len(builtin_loops) == 1
     assert isinstance(builtin_loops[0].stop, ir.Call)
@@ -768,6 +770,19 @@ def test_host_allreduce_rejects_aliased_src_signal_windows():
         passes.lower_host_tensor_collectives()(program)
 
 
+def test_host_barrier_rejects_external_signal_without_local_scope():
+    @pl.program
+    class P:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, signal: pld.DistributedTensor[[4], pl.INT32]):
+            pld.tensor.barrier(signal)
+            return 0
+
+    program = passes.materialize_comm_domain_scopes()(P)
+    with pytest.raises(ValueError, match="barrier signal requires a locally allocated window"):
+        passes.lower_host_tensor_collectives()(program)
+
+
 def test_host_barrier_lowers_to_builtin_world_size_loop():
     @pl.program
     class P:
@@ -829,9 +844,10 @@ def test_host_barrier_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_BARRIER
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_BARRIER
     ]
     assert len(builtin_loops) == 1
 
@@ -863,8 +879,8 @@ def test_host_broadcast_lowers_to_builtin_world_size_loop():
         "builtin.tensor.broadcast",
         arg_names=["data", "signal"],
         arg_directions=[ir.ArgDirection.InOut, ir.ArgDirection.InOut],
-        kwargs={"root": 0, "dtype": pl.FP32},
-        attrs={"root": 0, "dtype": pl.FP32},
+        kwargs={"root": 0, "dtype": pl.FP32, "core_num": 1},
+        attrs={"root": 0, "dtype": pl.FP32, "core_num": 1},
     )
 
 
@@ -898,9 +914,10 @@ def test_host_broadcast_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_BROADCAST
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_BROADCAST
     ]
     assert len(builtin_loops) == 1
 
@@ -932,8 +949,8 @@ def test_host_reduce_scatter_lowers_to_builtin_world_size_loop():
         "builtin.tensor.reduce_scatter",
         arg_names=["data", "signal"],
         arg_directions=[ir.ArgDirection.InOut, ir.ArgDirection.InOut],
-        kwargs={"op": int(pld.ReduceOp.Sum), "dtype": pl.FP32},
-        attrs={"op": int(pld.ReduceOp.Sum), "dtype": pl.FP32},
+        kwargs={"op": int(pld.ReduceOp.Sum), "dtype": pl.FP32, "core_num": 1},
+        attrs={"op": int(pld.ReduceOp.Sum), "dtype": pl.FP32, "core_num": 1},
     )
 
 
@@ -969,9 +986,10 @@ def test_host_reduce_scatter_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_REDUCE_SCATTER
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_REDUCE_SCATTER
     ]
     assert len(builtin_loops) == 1
 
@@ -1916,7 +1934,10 @@ def test_host_all_to_all_v_rejects_aliased_target_recv_counts_windows():
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
             input_buf = pld.alloc_window_buffer(8 * 256 * pl.FP32.get_byte())
-            recv_buf = pld.alloc_window_buffer(4 * pl.INT32.get_byte())
+            # `data` aliases this allocation, so the allocation must fit its
+            # [8, 256] FP32 view before the aliasing check can be exercised;
+            # every window view must fit its backing allocation.
+            recv_buf = pld.alloc_window_buffer(8 * 256 * pl.FP32.get_byte())
             signal_buf = pld.alloc_window_buffer(4 * pl.INT32.get_byte())
             counts_buf = pld.alloc_window_buffer(4 * pl.INT32.get_byte())
             inp = pld.window(input_buf, [8, 256], dtype=pl.FP32)

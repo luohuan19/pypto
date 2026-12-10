@@ -11,7 +11,6 @@
 
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
 
-#include <any>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -27,9 +26,9 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -39,6 +38,7 @@ namespace ir {
 namespace dce {
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
+using transform_utils::ExprContainsCallLike;
 
 std::string GetStmtOpName(const StmtPtr& stmt) {
   CallPtr call;
@@ -68,26 +68,39 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   // `IsOp` is the right helper for testing a single operator, not a twelve-way
   // membership test on a hot path.
   //
-  // The list is hand-maintained and is not derived from operator metadata,
-  // because no registry property answers "is a call to this operator
-  // removable"; the write predicates (`WritesAnyArg` and friends) answer
-  // whether an operator writes *through an argument*, which is a different
-  // question and unsound as a stand-in.
+  // The list remains hand-maintained for non-register side effects: writing
+  // through an argument does not generally imply a non-removable operation.
+  // The narrow exception below is a registered RegOp with WritesAnyArg(): a
+  // register store mutates Tile storage through argument 0, which ordinary SSA
+  // uses do not capture, so it must survive even when its alias result is unused.
   static const std::unordered_set<std::string> side_effect_ops = [] {
     const auto& registry = OpRegistry::GetInstance();
     auto validated = [&registry](const char* op_name) { return registry.GetOp(op_name)->name_; };
-    return std::unordered_set<std::string>{validated("tile.tpush_to_aiv"),
-                                           validated("tile.tpush_to_aic"),
-                                           validated("tile.tpop_from_aic"),
-                                           validated("tile.tpop_from_aiv"),
-                                           validated("tile.store"),
-                                           validated("tile.assemble"),
-                                           validated("system.tfree_to_aic"),
-                                           validated("system.tfree_to_aiv"),
-                                           validated("system.reserve_buffer"),
-                                           validated("system.import_peer_buffer"),
-                                           validated("system.aic_initialize_pipe"),
-                                           validated("system.aiv_initialize_pipe")};
+    return std::unordered_set<std::string>{
+        validated("reg.mem_bar"), validated("tile.tpush_to_aiv"), validated("tile.tpush_to_aic"),
+        validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"), validated("tile.store"),
+        validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
+        validated("tile.mark_remote_written"), validated("system.tfree_to_aic"),
+        validated("system.tfree_to_aiv"), validated("system.reserve_buffer"),
+        validated("system.import_peer_buffer"),
+        // Registering a module creates a worker-local runtime resource.
+        validated("pld.system.register_ccu"),
+        // TPUSH reads quantization state outside the SSA use graph.
+        validated("system.set_quant_scalar"), validated("system.set_quant_vector"),
+        validated("system.aic_initialize_pipe"), validated("system.aiv_initialize_pipe"),
+        validated("system.set_intra_block"), validated("system.wait_intra_block"),
+        validated("system.get_buf"), validated("system.rls_buf"),
+        // Async transfers write the destination through
+        // argument 0 (ReadWrite) and return that same buffer.
+        // They are not RegOps, so the WritesAnyArg() fast path
+        // above does not see their effect; without these entries
+        // an unused-result assignment is deleted.
+        validated("pld.tensor.put_async"), validated("pld.tensor.get_async"),
+        // Submission and in-kernel wait are observable even with unused SSA results.
+        // Session initialization and completion handoff are also observable.
+        validated("pld.system.make_session"), validated("pld.tensor.get_async_event"),
+        validated("pld.tile.get_async"), validated("pld.tile.put_async"), validated("pld.system.wait_event"),
+        validated("pld.system.defer_wait_event")};
   }();
   // A Submit launches an asynchronous task — intrinsically side-effecting
   // regardless of the kernel's body. Short-circuit so a Submit assignment is
@@ -96,7 +109,18 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) value = assign->value_;
   if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) value = eval->expr_;
   if (value && As<Submit>(value)) return true;
-  return side_effect_ops.count(GetStmtOpName(stmt)) > 0;
+  const auto call = As<Call>(value);
+  // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
+  if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
+  // Destination-passing MX loads update the underlying tile even if the alias is unused.
+  if (op_predicates::IsMxScaleGather(call)) return true;
+  const auto name = GetStmtOpName(stmt);
+  const auto& registry = OpRegistry::GetInstance();
+  if (registry.IsRegistered(name)) {
+    const auto& entry = registry.GetEntry(name);
+    if (entry.GetRegSpec() && entry.WritesAnyArg()) return true;
+  }
+  return side_effect_ops.count(name) > 0;
 }
 
 void CollectAllAssignStmts(const std::vector<StmtPtr>& stmts,
@@ -106,14 +130,14 @@ void CollectAllAssignStmts(const std::vector<StmtPtr>& stmts,
       assigns.push_back(assign);
     }
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(for_stmt->body_), assigns);
+      CollectAllAssignStmts(for_stmt->body_->stmts_->stmts_, assigns);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(if_stmt->then_body_), assigns);
-      if (if_stmt->else_body_.has_value()) {
-        CollectAllAssignStmts(FlattenBody(if_stmt->else_body_.value()), assigns);
+      CollectAllAssignStmts(if_stmt->then_body_->stmts_->stmts_, assigns);
+      if (if_stmt->HasElse()) {
+        CollectAllAssignStmts(if_stmt->else_body_->stmts_->stmts_, assigns);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(while_stmt->body_), assigns);
+      CollectAllAssignStmts(while_stmt->body_->stmts_->stmts_, assigns);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       CollectAllAssignStmts(FlattenBody(scope_stmt->body_), assigns);
     }
@@ -124,6 +148,58 @@ namespace {
 
 using loop_repair::MakeBody;
 using RemovablePredicate = std::function<bool(const StmtPtr&)>;
+
+/// DCE must keep values referenced only by storage metadata alive. In particular,
+/// Simplify preserves allocated MemRef identities, so their byte offsets may
+/// still name a scalar whose ordinary uses were replaced by a constant. The
+/// shared type walker deliberately omits those offsets for SSA verification;
+/// add them here without changing that contract or rebuilding any MemRef.
+class DceVarDefUseCollector : public var_collectors::VarDefUseCollector {
+ public:
+  void VisitExpr(const ExprPtr& expr) override {
+    if (!expr) return;
+    // Covers operand and result types uniformly, including Submit's tuple type.
+    VisitTypeExprs(expr->GetType());
+    var_collectors::VarDefUseCollector::VisitExpr(expr);
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    // Definition types are not visited by VarDefUseCollector: definitions must
+    // not themselves count as uses, but expressions embedded in their types do.
+    if (auto assign = As<AssignStmt>(stmt)) {
+      VisitTypeExprs(assign->var_->GetType());
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(control)) VisitBinderTypes(loop->iter_args_);
+      VisitBinderTypes(control->return_vars_);
+    }
+    var_collectors::VarDefUseCollector::VisitStmt(stmt);
+  }
+
+  void VisitTypeExprs(const TypePtr& type) {
+    // Types may be shared or recursively reference a Var carrying the same
+    // type. Visit each identity once per collection to bound this extra walk.
+    if (!type || !visited_types_.insert(type.get()).second) return;
+    if (auto tuple = As<TupleType>(type)) {
+      for (const auto& element : tuple->types_) VisitTypeExprs(element);
+      return;
+    }
+    var_collectors::VisitTypeExprFields(*this, type);
+    if (auto shaped = As<ShapedType>(type); shaped && shaped->memref_.has_value()) {
+      const auto& memref = *shaped->memref_;
+      if (memref && memref->byte_offset_) VisitExpr(memref->byte_offset_);
+    }
+  }
+
+ private:
+  template <typename Binders>
+  void VisitBinderTypes(const Binders& binders) {
+    for (const auto& binder : binders) {
+      if (binder) VisitTypeExprs(binder->GetType());
+    }
+  }
+
+  std::unordered_set<const Type*> visited_types_;
+};
 
 /// Collect live-root variables.
 ///
@@ -136,27 +212,20 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
                                 std::unordered_set<const Var*>& live) {
   auto collect_expr_refs = [&](const ExprPtr& expr) {
     if (!expr) return;
-    var_collectors::VarDefUseCollector collector;
+    DceVarDefUseCollector collector;
     collector.VisitExpr(expr);
     live.insert(collector.var_uses.begin(), collector.var_uses.end());
   };
-  auto collect_iter_arg_refs = [&](const auto& loop_stmt) {
-    for (const auto& iter_arg : loop_stmt->iter_args_) {
-      collect_expr_refs(iter_arg->initValue_);
-    }
-  };
-
   for (const auto& stmt : stmts) {
     // Live-root: non-candidate leaf statements contribute their refs. For
-    // AssignStmt/EvalStmt/ReturnStmt/YieldStmt we use the full subtree
+    // AssignStmt/EvalStmt/ReturnStmt we use the full subtree
     // collector because they have no nested bodies — it is equivalent to
     // walking their direct Expr fields.
-    bool is_leaf = std::dynamic_pointer_cast<const AssignStmt>(stmt) ||
+    bool is_leaf = As<SimtLaunchStmt>(stmt) || std::dynamic_pointer_cast<const AssignStmt>(stmt) ||
                    std::dynamic_pointer_cast<const EvalStmt>(stmt) ||
-                   std::dynamic_pointer_cast<const ReturnStmt>(stmt) ||
-                   std::dynamic_pointer_cast<const YieldStmt>(stmt);
+                   std::dynamic_pointer_cast<const ReturnStmt>(stmt);
     if (is_leaf && !is_removable(stmt)) {
-      var_collectors::VarDefUseCollector collector;
+      DceVarDefUseCollector collector;
       collector.VisitStmt(stmt);
       auto all_refs = collector.GetAllVarRefs();
       live.insert(all_refs.begin(), all_refs.end());
@@ -165,22 +234,25 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
     // Control-flow headers: add direct-field refs (bounds, conditions,
     // iter-arg initializers) but defer body traversal to the recursive
     // call so nested candidate assignments remain eligible for removal.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      collect_expr_refs(for_stmt->start_);
-      collect_expr_refs(for_stmt->stop_);
-      collect_expr_refs(for_stmt->step_);
-      collect_iter_arg_refs(for_stmt);
-      FindLiveRootsRecursiveImpl(FlattenBody(for_stmt->body_), is_removable, live);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      collect_expr_refs(if_stmt->condition_);
-      FindLiveRootsRecursiveImpl(FlattenBody(if_stmt->then_body_), is_removable, live);
-      if (if_stmt->else_body_.has_value()) {
-        FindLiveRootsRecursiveImpl(FlattenBody(if_stmt->else_body_.value()), is_removable, live);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        for (const auto& value : body->yield_values_) collect_expr_refs(value);
+      });
+      if (auto for_stmt = As<ForStmt>(control)) {
+        collect_expr_refs(for_stmt->start_);
+        collect_expr_refs(for_stmt->stop_);
+        collect_expr_refs(for_stmt->step_);
+      } else if (auto while_stmt = As<WhileStmt>(control)) {
+        collect_expr_refs(while_stmt->condition_);
+      } else if (auto branch = As<IfStmt>(control)) {
+        collect_expr_refs(branch->condition_);
       }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      collect_expr_refs(while_stmt->condition_);
-      collect_iter_arg_refs(while_stmt);
-      FindLiveRootsRecursiveImpl(FlattenBody(while_stmt->body_), is_removable, live);
+      if (auto loop = As<LoopStmt>(control)) {
+        for (const auto& iter_arg : loop->iter_args_) collect_expr_refs(iter_arg->initValue_);
+      }
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        FindLiveRootsRecursiveImpl(body->stmts_->stmts_, is_removable, live);
+      });
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       // ScopeStmt's own attrs_ can reference Vars defined in the enclosing
       // scope:
@@ -196,29 +268,17 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
       // ``with pl.spmd(n):``) that can reference scalar Vars; we collect
       // those refs too so a scalar assigned only for the block count is
       // not deleted.
-      auto add_var = [&](const VarPtr& v) {
-        if (v) live.insert(v.get());
-      };
       for (const auto& [k, v] : scope_stmt->attrs_) {
-        if (k == kAttrManualDepEdges || k == kAttrArgDirOverrideVars || k == kAttrDumpVars) {
-          if (const auto* edges = std::any_cast<std::vector<VarPtr>>(&v)) {
-            for (const auto& e : *edges) add_var(e);
-          }
-        } else if (k == kAttrTaskIdVar) {
-          if (const auto* var = std::any_cast<VarPtr>(&v)) add_var(*var);
-        } else if (k == kAttrPredicate) {
-          // ``with pl.spmd(..., predicate=(t[i] > 0)):`` — an Expr, so collect
-          // every Var it references (the operand tensor and its indices)
-          // rather than remapping a single Var. DCE runs at pass 5, well
-          // before OutlineSpmdScopes moves this onto Submit::predicate_, so
-          // the attr is live IR here: without this the operand's feeding
-          // assignment looks dead and its removal leaves a dangling reference
-          // — the same failure mode as issue #1456 above.
-          if (const auto* pred = std::any_cast<ExprPtr>(&v)) collect_expr_refs(*pred);
-        }
+        (void)k;
+        ForEachAttrExpr(v, collect_expr_refs);
       }
       if (auto spmd = std::dynamic_pointer_cast<const SpmdScopeStmt>(scope_stmt)) {
         collect_expr_refs(spmd->core_num_);
+      }
+      // Slot sizes can retain symbolic body-defined scalars even when folding
+      // has removed their ordinary uses. Domain allocation still needs them.
+      if (auto comm = As<CommDomainScopeStmt>(scope_stmt)) {
+        for (const auto& slot : comm->slots_) collect_expr_refs(slot->size_);
       }
       FindLiveRootsRecursiveImpl(FlattenBody(scope_stmt->body_), is_removable, live);
     }
@@ -244,46 +304,35 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
       if (is_removable(stmt) && !live.count(assign->var_.get())) continue;
       result.push_back(stmt);
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto original = FlattenBody(for_stmt->body_);
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      const auto& original = loop->body_->stmts_->stmts_;
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
       if (SameFlattenedBody(filtered, original)) {
         result.push_back(stmt);
-        continue;
+      } else {
+        auto body = loop->body_->WithStmts(std::move(filtered));
+        result.push_back(loop->WithBody(std::move(body)));
       }
-      auto new_for = MutableCopy(for_stmt);
-      new_for->body_ = MakeBody(filtered, for_stmt->span_);
-      result.push_back(new_for);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto then_orig = FlattenBody(if_stmt->then_body_);
+      auto then_orig = if_stmt->then_body_->stmts_->stmts_;
       auto filtered_then = FilterDeadCodeImpl(then_orig, is_removable, live);
       bool then_unchanged = SameFlattenedBody(filtered_then, then_orig);
       bool else_unchanged = true;
-      std::optional<StmtPtr> filtered_else;
-      if (if_stmt->else_body_.has_value()) {
-        auto else_orig = FlattenBody(if_stmt->else_body_.value());
+      auto filtered_else = if_stmt->else_body_;
+      if (if_stmt->HasElse()) {
+        auto else_orig = if_stmt->else_body_->stmts_->stmts_;
         auto fe = FilterDeadCodeImpl(else_orig, is_removable, live);
         else_unchanged = SameFlattenedBody(fe, else_orig);
-        filtered_else = MakeBody(fe, if_stmt->span_);
+        filtered_else = if_stmt->else_body_->WithStmts(fe);
       }
       if (then_unchanged && else_unchanged) {
         result.push_back(stmt);
         continue;
       }
       auto new_if = MutableCopy(if_stmt);
-      new_if->then_body_ = MakeBody(filtered_then, if_stmt->span_);
+      new_if->then_body_ = if_stmt->then_body_->WithStmts(filtered_then);
       new_if->else_body_ = filtered_else;
       result.push_back(new_if);
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto original = FlattenBody(while_stmt->body_);
-      auto filtered = FilterDeadCodeImpl(original, is_removable, live);
-      if (SameFlattenedBody(filtered, original)) {
-        result.push_back(stmt);
-        continue;
-      }
-      auto new_while = MutableCopy(while_stmt);
-      new_while->body_ = MakeBody(filtered, while_stmt->span_);
-      result.push_back(new_while);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto original = FlattenBody(scope_stmt->body_);
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
@@ -301,6 +350,10 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
         new_scope = copy;
       } else if (auto cluster = std::dynamic_pointer_cast<const ClusterScopeStmt>(stmt)) {
         auto copy = MutableCopy(cluster);
+        copy->body_ = new_body;
+        new_scope = copy;
+      } else if (auto reg = std::dynamic_pointer_cast<const RegScopeStmt>(stmt)) {
+        auto copy = MutableCopy(reg);
         copy->body_ = new_body;
         new_scope = copy;
       } else if (auto hierarchy = std::dynamic_pointer_cast<const HierarchyScopeStmt>(stmt)) {
@@ -321,6 +374,10 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
         new_scope = copy;
       } else if (auto graph = std::dynamic_pointer_cast<const GraphScopeStmt>(stmt)) {
         auto copy = MutableCopy(graph);
+        copy->body_ = new_body;
+        new_scope = copy;
+      } else if (auto comm = std::dynamic_pointer_cast<const CommDomainScopeStmt>(stmt)) {
+        auto copy = MutableCopy(comm);
         copy->body_ = new_body;
         new_scope = copy;
       } else {
@@ -344,9 +401,9 @@ void MarkBinderTypeRefsLive(const std::vector<StmtPtr>& stmts, std::unordered_se
     if (!var) {
       return;
     }
-    for (const Var* ref : var_collectors::CollectTypeVars(var->GetType())) {
-      live.insert(ref);
-    }
+    DceVarDefUseCollector collector;
+    collector.VisitTypeExprs(var->GetType());
+    live.insert(collector.var_uses.begin(), collector.var_uses.end());
   };
   auto mark_all = [&mark](const auto& binders) {
     for (const auto& binder : binders) {
@@ -357,20 +414,20 @@ void MarkBinderTypeRefsLive(const std::vector<StmtPtr>& stmts, std::unordered_se
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
       mark_all(for_stmt->iter_args_);
       mark_all(for_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(for_stmt->body_), live);
+      MarkBinderTypeRefsLive(for_stmt->body_->stmts_->stmts_, live);
       continue;
     }
     if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
       mark_all(while_stmt->iter_args_);
       mark_all(while_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(while_stmt->body_), live);
+      MarkBinderTypeRefsLive(while_stmt->body_->stmts_->stmts_, live);
       continue;
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       mark_all(if_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(if_stmt->then_body_), live);
-      if (if_stmt->else_body_.has_value()) {
-        MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(*if_stmt->else_body_), live);
+      MarkBinderTypeRefsLive(if_stmt->then_body_->stmts_->stmts_, live);
+      if (if_stmt->HasElse()) {
+        MarkBinderTypeRefsLive(if_stmt->else_body_->stmts_->stmts_, live);
       }
       continue;
     }
@@ -399,18 +456,10 @@ std::vector<StmtPtr> EliminateDeadCodeCore(const std::vector<StmtPtr>& stmts,
   std::vector<std::unordered_set<const Var*>> assign_uses;
   assign_uses.reserve(all_assigns.size());
   for (const auto& assign : all_assigns) {
-    var_collectors::VarDefUseCollector collector;
+    DceVarDefUseCollector collector;
     collector.VisitExpr(assign->value_);
+    collector.VisitTypeExprs(assign->var_->GetType());
     auto uses = std::move(collector.var_uses);
-    // A Var can also be referenced from a TYPE, not just from an expression: a
-    // tile's valid_shape may be a per-lane extent over the region's subblock
-    // index (split_axis::LocalizeExplicitBoundaryValid). Those are real uses —
-    // the use-after-def verifier already walks type expr fields
-    // (verify_use_after_def.cpp) — so missing them here would delete the
-    // subblock-index binding and leave the type dangling.
-    for (const Var* ref : var_collectors::CollectTypeVars(assign->var_->GetType())) {
-      uses.insert(ref);
-    }
     assign_uses.emplace_back(std::move(uses));
   }
 
@@ -432,37 +481,6 @@ std::vector<StmtPtr> EliminateDeadCodeCore(const std::vector<StmtPtr>& stmts,
 /// a known side-effect op is a removal candidate.
 bool IsRemovableForDefaultDce(const StmtPtr& stmt) {
   return std::dynamic_pointer_cast<const AssignStmt>(stmt) != nullptr && !IsSideEffectOp(stmt);
-}
-
-/// Walk an expression tree and report whether any Call or Submit appears.
-/// Both are call-like and side-effecting from the DCE perspective: a Call
-/// may invoke a kernel with arbitrary side effects, and a Submit launches
-/// an asynchronous task. Either form must be preserved conservatively
-/// because the IR has no purity annotations yet.
-class CallLikeFinder : public IRVisitor {
- public:
-  bool found = false;
-
- private:
-  using IRVisitor::VisitExpr_;
-  void VisitExpr_(const CallPtr& op) override {
-    found = true;
-    // Keep walking — nested args may also contain Calls, but early-exit
-    // would require throwing. The overhead is bounded by the expression
-    // size which is small.
-    IRVisitor::VisitExpr_(op);
-  }
-  void VisitExpr_(const SubmitPtr& op) override {
-    found = true;
-    IRVisitor::VisitExpr_(op);
-  }
-};
-
-bool ExprContainsCallLike(const ExprPtr& expr) {
-  if (!expr) return false;
-  CallLikeFinder finder;
-  finder.VisitExpr(expr);
-  return finder.found;
 }
 
 bool IsTaskIdTupleElement(const AssignStmtPtr& assign) {
@@ -499,28 +517,7 @@ bool IsRemovableScalarAssign(const StmtPtr& stmt) {
 // return_vars, and ForStmt / WhileStmt loop-carried slots.
 // ============================================================================
 
-/// Filter a branch's trailing YieldStmt in place, keeping only `kept_indices`.
-/// When `kept_indices` is empty, the trailing YieldStmt is removed entirely.
-/// No-op when the branch does not end in a YieldStmt.
-void FilterTrailingYieldSlots(std::vector<StmtPtr>& branch, const std::vector<size_t>& kept_indices) {
-  if (branch.empty()) return;
-  auto yield = std::dynamic_pointer_cast<const YieldStmt>(branch.back());
-  if (!yield) return;
-  if (kept_indices.empty()) {
-    branch.pop_back();
-    return;
-  }
-  std::vector<ExprPtr> new_values;
-  new_values.reserve(kept_indices.size());
-  for (size_t idx : kept_indices) {
-    INTERNAL_CHECK_SPAN(idx < yield->value_.size(), yield->span_)
-        << "Internal error: yield index " << idx << " out of range " << yield->value_.size();
-    new_values.push_back(yield->value_[idx]);
-  }
-  branch.back() = std::make_shared<YieldStmt>(std::move(new_values), yield->span_);
-}
-
-/// True when the trailing `YieldStmt` of @p body feeds slot @p slot with an
+/// True when the yield operand list of @p body feeds slot @p slot with an
 /// expression containing a `Call` / `Submit`.
 ///
 /// Dropping a slot deletes that expression, and until `FlattenCallExpr` runs a
@@ -528,11 +525,9 @@ void FilterTrailingYieldSlots(std::vector<StmtPtr>& branch, const std::vector<si
 /// The IR has no purity annotations, so an effect there keeps the slot alive,
 /// matching how `IsRemovableScalarAssign` refuses to drop a call-backed
 /// assignment.
-bool YieldSlotHasCallLike(const std::vector<StmtPtr>& body, size_t slot) {
-  if (body.empty()) return false;
-  auto yield = std::dynamic_pointer_cast<const YieldStmt>(body.back());
-  if (!yield || slot >= yield->value_.size()) return false;
-  return ExprContainsCallLike(yield->value_[slot]);
+bool YieldSlotHasCallLike(const ControlFlowBodyPtr& yield, size_t slot) {
+  if (!yield || slot >= yield->yield_values_.size()) return false;
+  return ExprContainsCallLike(yield->yield_values_[slot]);
 }
 
 /// MutableCopy + replace body, dispatching on concrete ScopeStmt subtype.
@@ -545,6 +540,11 @@ StmtPtr RebuildScopeWithBody(const std::shared_ptr<const ScopeStmt>& scope_stmt,
   }
   if (auto cluster = std::dynamic_pointer_cast<const ClusterScopeStmt>(scope_stmt)) {
     auto copy = MutableCopy(cluster);
+    copy->body_ = new_body;
+    return copy;
+  }
+  if (auto reg = std::dynamic_pointer_cast<const RegScopeStmt>(scope_stmt)) {
+    auto copy = MutableCopy(reg);
     copy->body_ = new_body;
     return copy;
   }
@@ -573,6 +573,11 @@ StmtPtr RebuildScopeWithBody(const std::shared_ptr<const ScopeStmt>& scope_stmt,
     copy->body_ = new_body;
     return copy;
   }
+  if (auto comm = std::dynamic_pointer_cast<const CommDomainScopeStmt>(scope_stmt)) {
+    auto copy = MutableCopy(comm);
+    copy->body_ = new_body;
+    return copy;
+  }
   INTERNAL_CHECK_SPAN(false, scope_stmt->span_) << "Unhandled ScopeStmt subtype: " << scope_stmt->TypeName();
   return scope_stmt;
 }
@@ -580,7 +585,7 @@ StmtPtr RebuildScopeWithBody(const std::shared_ptr<const ScopeStmt>& scope_stmt,
 /// Walk `stmts` and drop every yielded slot whose consuming Var* is not in
 /// `live_uses`: an IfStmt's `return_vars_[i]`, or a loop's carried slot (both
 /// `iter_args_[i]` and `return_vars_[i]` unused), plus the matching slot from
-/// the trailing YieldStmt that feeds it. Recurses into nested branches, scope
+/// the yield operand that feeds it. Recurses into nested branches, scope
 /// bodies, and loop bodies. Sets `*changed` when any node was rewritten (used
 /// by the fixed-point loop in EliminateDeadYieldSlots).
 std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts,
@@ -600,8 +605,7 @@ bool IsTaskIdCarrier(const TypePtr& type) {
   return false;
 }
 
-/// Prune dead carried slots from one loop node. `LoopT` is `ForStmt` or
-/// `WhileStmt`; both expose `iter_args_`, `body_` and `return_vars_`.
+/// Prune dead carried slots from one loop node.
 ///
 /// A carried slot has two consumers — the `IterArg` read inside the body and
 /// the `return_var` read after the loop — so it survives if *either* is used.
@@ -610,10 +614,9 @@ bool IsTaskIdCarrier(const TypePtr& type) {
 /// incoming value, every trip overwrites it, and nothing downstream reads the
 /// result. That spurious carry is what makes an earlier device scope look like
 /// it must return the scalar (see `PlanScalarOutputHoist`).
-template <typename LoopT>
-StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
-                              const std::unordered_set<const Var*>& live_uses, bool* changed) {
-  auto original = FlattenBody(loop->body_);
+StmtPtr RewriteLoopCarrySlots(const LoopStmtPtr& loop, const std::unordered_set<const Var*>& live_uses,
+                              bool* changed) {
+  auto original = loop->body_->stmts_->stmts_;
   auto rewritten = RewriteDeadYieldSlotsOnce(original, live_uses, changed);
 
   INTERNAL_CHECK_SPAN(loop->iter_args_.size() == loop->return_vars_.size(), loop->span_)
@@ -626,10 +629,11 @@ StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
   kept_indices.reserve(loop->iter_args_.size());
   new_iter_args.reserve(loop->iter_args_.size());
   new_return_vars.reserve(loop->return_vars_.size());
+  auto yield = loop->body_;
   for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
-    if (live_uses.count(loop->iter_args_[i].get()) || live_uses.count(loop->return_vars_[i].get()) ||
-        IsTaskIdCarrier(loop->iter_args_[i]->GetType()) ||
-        ExprContainsCallLike(loop->iter_args_[i]->initValue_) || YieldSlotHasCallLike(rewritten, i)) {
+    if (!yield || live_uses.count(loop->iter_args_[i].get()) ||
+        live_uses.count(loop->return_vars_[i].get()) || IsTaskIdCarrier(loop->iter_args_[i]->GetType()) ||
+        ExprContainsCallLike(loop->iter_args_[i]->initValue_) || YieldSlotHasCallLike(yield, i)) {
       kept_indices.push_back(i);
       new_iter_args.push_back(loop->iter_args_[i]);
       new_return_vars.push_back(loop->return_vars_[i]);
@@ -639,17 +643,12 @@ StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
 
   if (!dropped_any && SameFlattenedBody(rewritten, original)) return loop;
 
-  if (dropped_any) {
-    FilterTrailingYieldSlots(rewritten, kept_indices);
-    *changed = true;
-  }
-  auto new_loop = MutableCopy(loop);
-  new_loop->body_ = MakeBody(rewritten, loop->span_);
-  if (dropped_any) {
-    new_loop->iter_args_ = std::move(new_iter_args);
-    new_loop->return_vars_ = std::move(new_return_vars);
-  }
-  return new_loop;
+  auto new_body = loop->body_->WithStmts(std::move(rewritten));
+  if (!dropped_any) return loop->WithBody(std::move(new_body));
+  *changed = true;
+  return loop->WithLoopState(std::move(new_iter_args),
+                             transform_utils::SelectYieldSlots(new_body, kept_indices),
+                             std::move(new_return_vars));
 }
 
 std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts,
@@ -662,15 +661,15 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
       // Recurse into branches first so a dead inner phi observed in this same
       // pass also gets cleared. The outer fixed-point still iterates until
       // convergence; the inner recursion just shortens the iteration count.
-      auto then_stmts = FlattenBody(if_stmt->then_body_);
+      auto then_stmts = if_stmt->then_body_->stmts_->stmts_;
       auto new_then = RewriteDeadYieldSlotsOnce(then_stmts, live_uses, changed);
       std::optional<std::vector<StmtPtr>> else_stmts;
       std::optional<std::vector<StmtPtr>> new_else;
       // Both optionals are engaged together, so compare them here: a branch with
       // no else body is trivially unchanged.
       bool else_unchanged = true;
-      if (if_stmt->else_body_.has_value()) {
-        else_stmts = FlattenBody(if_stmt->else_body_.value());
+      if (if_stmt->HasElse()) {
+        else_stmts = if_stmt->else_body_->stmts_->stmts_;
         new_else = RewriteDeadYieldSlotsOnce(*else_stmts, live_uses, changed);
         else_unchanged = SameFlattenedBody(*new_else, *else_stmts);
       }
@@ -680,10 +679,11 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
       std::vector<VarPtr> new_return_vars;
       kept_indices.reserve(if_stmt->return_vars_.size());
       new_return_vars.reserve(if_stmt->return_vars_.size());
+      auto then_yield = if_stmt->then_body_;
+      auto else_yield = if_stmt->else_body_;
       for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
-        const bool branch_effect =
-            YieldSlotHasCallLike(new_then, i) || (new_else.has_value() && YieldSlotHasCallLike(*new_else, i));
-        if (live_uses.count(if_stmt->return_vars_[i].get()) || branch_effect) {
+        const bool branch_effect = YieldSlotHasCallLike(then_yield, i) || YieldSlotHasCallLike(else_yield, i);
+        if (!then_yield || !else_yield || live_uses.count(if_stmt->return_vars_[i].get()) || branch_effect) {
           kept_indices.push_back(i);
           new_return_vars.push_back(if_stmt->return_vars_[i]);
         }
@@ -697,30 +697,18 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
         continue;
       }
 
-      if (dropped_any) {
-        FilterTrailingYieldSlots(new_then, kept_indices);
-        if (new_else.has_value()) FilterTrailingYieldSlots(*new_else, kept_indices);
-        // Removing every synthetic phi yield can leave an engaged but empty
-        // else, which prints as `else: pass` but reparses as no else. Reset the
-        // optional here; non-empty branches and surviving phis stay intact.
-        if (new_else.has_value() && new_else->empty() && new_return_vars.empty()) {
-          new_else.reset();
-        }
-        *changed = true;
-      }
-
       auto new_if = MutableCopy(if_stmt);
-      new_if->then_body_ = MakeBody(new_then, if_stmt->span_);
-      new_if->else_body_ =
-          new_else.has_value() ? std::optional<StmtPtr>(MakeBody(*new_else, if_stmt->span_)) : std::nullopt;
+      new_if->then_body_ = if_stmt->then_body_->WithStmts(std::move(new_then));
+      if (new_else) new_if->else_body_ = if_stmt->else_body_->WithStmts(std::move(*new_else));
       if (dropped_any) {
+        *changed = true;
+        new_if->then_body_ = transform_utils::SelectYieldSlots(new_if->then_body_, kept_indices);
+        new_if->else_body_ = transform_utils::SelectYieldSlots(new_if->else_body_, kept_indices);
         new_if->return_vars_ = std::move(new_return_vars);
       }
       result.push_back(new_if);
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      result.push_back(RewriteLoopCarrySlots(for_stmt, live_uses, changed));
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      result.push_back(RewriteLoopCarrySlots(while_stmt, live_uses, changed));
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      result.push_back(RewriteLoopCarrySlots(loop, live_uses, changed));
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto original = FlattenBody(scope_stmt->body_);
       auto rewritten = RewriteDeadYieldSlotsOnce(original, live_uses, changed);
@@ -750,10 +738,9 @@ std::vector<StmtPtr> EliminateDeadYieldSlots(const std::vector<StmtPtr>& stmts) 
   std::vector<StmtPtr> cur = stmts;
   while (true) {
     // Collect every Var* that appears as a use anywhere in `cur`. The base
-    // visitor walks ScopeStmt attrs via VisitScopeAttrs and Submit::deps_
-    // through Call/Submit traversal, so all known reference channels are
-    // covered without extra plumbing.
-    var_collectors::VarDefUseCollector collector;
+    // visitor walks ScopeStmt attrs and Submit::deps_; the DCE-specific type
+    // walk also keeps a phi/carry used only by a slot index or byte offset.
+    DceVarDefUseCollector collector;
     for (const auto& s : cur) collector.VisitStmt(s);
 
     bool changed = false;

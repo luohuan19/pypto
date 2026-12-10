@@ -15,6 +15,8 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,9 +31,11 @@
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
 #include "pypto/codegen/distributed/distributed_op_registry.h"
+#include "pypto/codegen/orchestration/orchestration_codegen.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/core/python_string.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -39,8 +43,14 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/external_window.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
+#include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
+#include "task_interface/data_type.h"
 
 namespace pypto {
 namespace codegen {
@@ -67,15 +77,57 @@ std::string BuiltinEntrySymbol(const std::string& variant) {
   }
   return result;
 }
+
+void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr& param) {
+  auto offset = type.memref_ ? ir::As<ir::ConstInt>(type.memref_.value()->byte_offset_) : nullptr;
+  const auto& view = type.tensor_view_;
+  const auto rank = type.shape_.size();
+  CHECK_SPAN(rank > 0 && rank <= MAX_TENSOR_DIMS && type.dtype_.GetBit() >= 8 &&
+                 (!type.memref_ || (offset && offset->value_ == 0)) &&
+                 (!view || (view->layout == ir::TensorLayout::ND && view->pad == ir::PadValue::null &&
+                            (view->stride.empty() || view->stride.size() == rank) &&
+                            (view->valid_shape.empty() || view->valid_shape.size() == rank))),
+             param->span_)
+      << "External DistributedTensor requires a contiguous ND view from the buffer start";
+  (void)DistributedCodegen::DataTypeToSimplerEnum(type.dtype_);
+  int64_t stride = 1;
+  for (size_t i = rank; i-- > 0;) {
+    const auto dim = ir::As<ir::ConstInt>(type.shape_[i]);
+    CHECK_SPAN(dim && dim->value_ > 0, param->span_)
+        << "External DistributedTensor requires a positive static shape";
+    CHECK_SPAN(
+        dim->value_ <= std::numeric_limits<uint32_t>::max() && stride <= std::numeric_limits<uint32_t>::max(),
+        param->span_)
+        << "External window shape and strides must fit uint32";
+    if (view && !view->stride.empty()) {
+      auto actual = ir::As<ir::ConstInt>(view->stride[i]);
+      CHECK_SPAN(actual && actual->value_ == stride, param->span_)
+          << "External DistributedTensor must be contiguous";
+    }
+    if (view && !view->valid_shape.empty()) {
+      auto valid = ir::As<ir::ConstInt>(view->valid_shape[i]);
+      CHECK_SPAN(valid && valid->value_ == dim->value_, param->span_)
+          << "External window requires the full valid shape";
+    }
+    CHECK_SPAN(dim->value_ <= std::numeric_limits<int64_t>::max() / stride, param->span_)
+        << "External window shape exceeds the descriptor size limit";
+    stride *= dim->value_;
+  }
+}
+
 }  // namespace
 
 // ========================================================================
 // Public API
 // ========================================================================
 
-std::string DistributedCodegen::Generate(const ir::ProgramPtr& program) {
+std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
+                                         const std::map<std::string, OrchestrationResult>& chip_results) {
   CHECK(program != nullptr) << "Cannot generate code for null program";
   VerifyDistributedCodegenPreconditions(program);
+  // Share recursive HOST return maps across all CHIP entries in this immutable
+  // program. RAII clears the cache on normal return and exception unwinding.
+  ir::return_lineage::ScopedTraceCache return_cache(/*require_terminal_returns=*/true);
 
   program_ = program;
   emitter_.Clear();
@@ -89,12 +141,29 @@ std::string DistributedCodegen::Generate(const ir::ProgramPtr& program) {
   host_orch_var_defs_.clear();
   unwrap_hoisted_var_refs_ = false;
   tuple_element_tensors_.clear();
+  returned_param_indices_.clear();
+  rank_wire_args_.clear();
   tuple_element_task_handles_.clear();
   emitted_builtin_variants_.clear();
   builtin_next_level_specs_.clear();
 
   comm_domain_stack_.clear();
 
+  ccu_definitions_.clear();
+  ccu_binding_tables_.clear();
+  ccu_tables_after_registration_.clear();
+  allocation_domains_.clear();
+  // Consume the actual CHIP codegen table. Reconstructing IDs from another IR
+  // scan can disagree with dispatch order or include kernels not packaged.
+  for (const auto& [callable, result] : chip_results) {
+    for (const auto& module : result.ccu_modules) {
+      for (const auto& wrapper : module.wrappers) {
+        auto call = ir::CcuWrapperCall(program->GetFunction(wrapper), program);
+        INTERNAL_CHECK(call) << "CCU module must name an AIV submission wrapper";
+        ccu_definitions_.emplace(std::make_pair(callable, call->op_->name_), module.ccu_id);
+      }
+    }
+  }
   ClassifyFunctions();
   CHECK(!workers_.empty() || !orchestrators_.empty())
       << "Program has no distributed functions (no functions with level/role metadata)";
@@ -251,6 +320,7 @@ std::vector<ir::FunctionPtr> DistributedCodegen::SortFunctionsByRoleAndLevel() c
 
 void DistributedCodegen::EmitImports() {
   emitter_.EmitLine("import torch");
+  emitter_.EmitLine("from pypto.runtime.distributed_args import read_host_scalar");
   // ``DataType`` is used when a comm-domain Buffer constructs its address-free
   // wire Tensor view.
   // ``CommBufferSpec`` is the spec list passed to ``orch.allocate_domain``
@@ -259,20 +329,95 @@ void DistributedCodegen::EmitImports() {
   emitter_.EmitLine(
       "from simpler.task_interface import "
       "CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType");
-  emitter_.EmitLine("from pypto.runtime.tensor_arg import make_tensor_arg");
+  emitter_.EmitLine("from pypto.runtime.tensor_arg import make_tensor_arg, check_window_capacity");
   // ``_submit_chip`` resolves a comm-less dispatch's chip and namespaces the
   // per-dispatch DFX ``output_prefix`` (``<base>/rank{worker}/d{k}``); the
   // namespacing half is a no-op when DFX is off.
-  emitter_.EmitLine("from pypto.runtime.distributed_runner import _submit_chip");
+  emitter_.EmitLine("from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip");
+  emitter_.EmitLine("from pypto.runtime.distributed_runner import prepare_rank_column");
+}
+
+void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
+  emitter_.EmitLine("from pypto.runtime.distributed_args import decode_domain_ref");
+  emitter_.EmitLine("__run_domains = {}");
+  size_t scalar_offset = 0;
+  std::vector<size_t> windows;
+  for (size_t i = 0; i < func->params_.size(); ++i) {
+    const auto& param = func->params_[i];
+    const auto type = param->GetType();
+    if (ir::IsA<ir::CommCtxType>(type)) break;
+    const auto name = SanitizeName(param->name_hint_);
+    if (ir::IsA<ir::DistributedTensorType>(type)) {
+      windows.push_back(i);
+      emitter_.EmitLine("__index_" + std::to_string(i) + " = _args.scalar(" +
+                        std::to_string(scalar_offset++) + ")");
+    } else if (ir::IsA<ir::ScalarType>(type)) {
+      // Preserve the typed host value for Python control flow. TaskArgs.scalar() exposes raw uint64 bits.
+      ++scalar_offset;
+      emitter_.EmitLine(name + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
+    } else {
+      CHECK_SPAN(ir::IsA<ir::TensorType>(type), param->span_) << "Unsupported HOST entry parameter";
+      if (name != param->name_hint_) {
+        emitter_.EmitLine("tensors[" + QuotePythonString(name) + "] = tensors[" +
+                          QuotePythonString(param->name_hint_) + "]");
+      }
+    }
+  }
+
+  // The CommCtx suffix has one three-scalar domain reference for each window, in declaration order.
+  for (const auto i : windows) {
+    const auto id = std::to_string(i);
+    const auto ref = "__ref_" + id;
+    const auto domain = "__domain_" + id;
+    const auto index = "__index_" + id;
+    const auto slot = "__slot_" + id;
+    emitter_.EmitLine(ref + " = decode_domain_ref(_args, " + std::to_string(scalar_offset) + ")");
+    scalar_offset += 3;
+    emitter_.EmitLine("if " + ref + " not in __run_domains:");
+    emitter_.EmitLine("    __run_domains[" + ref + "] = orch.get_domain(" + ref + ")");
+    emitter_.EmitLine(domain + " = __run_domains[" + ref + "]");
+    emitter_.EmitLine(slot + " = " + domain + ".buffers[" + index + "].name");
+  }
+}
+
+void DistributedCodegen::EmitExternalWindowCapacityCheck(size_t i, const ir::DistributedTensorTypePtr& type) {
+  const auto id = std::to_string(i);
+  emitter_.EmitLine("check_window_capacity(name=__slot_" + id + ", shapes=" + FormatShapeTuple(type->shape_) +
+                    ", element_bytes=" + std::to_string(type->dtype_.GetByte()) + ", slot_nbytes=__domain_" +
+                    id + ".buffers[__index_" + id + "].count)");
 }
 
 void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
-  declared_vars_.clear();
+  window_source_keys_.clear();
+  requires_host_domain_ = false;
   task_args_counter_ = 0;
   current_func_ = func;
 
   bool is_sub_worker = func->role_.has_value() && *func->role_ == ir::Role::SubWorker;
   is_worker_context_ = is_sub_worker;
+
+  external_windows_.clear();
+  const bool external =
+      std::any_of(func->params_.begin(), func->params_.end(),
+                  [](const auto& param) { return ir::IsA<ir::DistributedTensorType>(param->GetType()); }) &&
+      func->level_ == ir::Level::HOST;
+  if (external) {
+    auto analysis = ir::AnalyzeExternalWindows(program_, func);
+    external_windows_ = std::move(analysis.parameter_indices);
+    std::ostringstream requirements;
+    requirements << "{";
+    for (size_t i = 0; i < func->params_.size(); ++i) {
+      const auto& param = func->params_[i];
+      auto dist = ir::As<ir::DistributedTensorType>(param->GetType());
+      if (!dist) continue;
+      ValidateWindowParam(*dist, param);
+      const auto& use = analysis.uses.at(i);
+      requirements << i << ":(" << (use.all_workers ? "True" : "False") << ",(";
+      for (auto worker : use.workers) requirements << worker << ",";
+      requirements << ")," << (use.uses_urma ? "'urma'" : use.uses_mapped_peer ? "'mapped'" : "None") << "),";
+    }
+    emitter_.EmitLine("_PYPTO_WINDOW_REQUIREMENTS = " + requirements.str() + "}");
+  }
 
   // Build function signature
   // Orchestrators: def func(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size):
@@ -292,7 +437,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   std::ostringstream sig;
   sig << "def " << func->name_ << "(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size";
   if (ir::LevelToLinquLevel(func->level_.value_or(ir::Level::AIV)) >= 3) {
-    sig << ", _domain_provider=None";
+    sig << ", _domain_provider=None, _window_sources=None";
   }
   sig << "):";
   emitter_.EmitLine(sig.str());
@@ -304,7 +449,12 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // pl.Scalar[pl.BOOL]) may appear in bare-name contexts such as ``if``
   // conditions.  Emitting ``name = tensors["name"]`` at the top of the
   // function body ensures the bare name resolves correctly.
-  RegisterParamsAndEmitScalarBindings(func);
+  ReserveLocalNames(func);
+  if (external) {
+    EmitExternalWindowArgs(func);
+  } else {
+    EmitScalarBindings(func);
+  }
 
   // For HOST orchestrators, pre-collect AssignStmt defs so the upcoming
   // ``VisitStmt_(CommDomainScopeStmtPtr)`` can unwrap CSE / SSA-hoisted
@@ -335,6 +485,19 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   }
 
   emitter_.DecreaseIndent();
+  if (external) {
+    emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
+  }
+  if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
+  // Validate runtime bindings before Worker initialization without opening files
+  // during compilation or serializing process-local handles into the artifact.
+  if (!window_source_keys_.empty()) {
+    std::ostringstream keys;
+    keys << func->name_ << "._window_source_keys = (";
+    for (const auto& key : window_source_keys_) keys << QuotePythonString(key) << ",";
+    keys << ")";
+    emitter_.EmitLine(keys.str());
+  }
   emitter_.EmitLine("");
   is_worker_context_ = false;
 }
@@ -348,11 +511,39 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   void VisitStmt_(const ir::AssignStmtPtr& op) override {
     if (auto var = ir::As<ir::Var>(op->var_)) {
       defs_[var.get()] = op->value_;
+      if (auto call = ir::As<ir::Call>(op->value_); ir::IsOp(call, "pld.system.register_ccu")) {
+        if (auto worker = ir::As<ir::ConstInt>(call->GetAttr<ir::ExprPtr>(ir::kAttrWorker))) {
+          registrations.emplace(var.get(), Registration{worker->value_, registrations.size()});
+        }
+      }
     }
     IRVisitor::VisitStmt_(op);
   }
 
+  void VisitExpr_(const ir::CallPtr& op) override {
+    CollectBindingTable(op);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitExpr_(const ir::SubmitPtr& op) override {
+    CollectBindingTable(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  struct Registration {
+    int64_t worker;
+    size_t order;
+  };
+  std::unordered_map<const ir::Var*, Registration> registrations;
+  std::vector<std::vector<ir::VarPtr>> binding_tables;
+
  private:
+  template <typename T>
+  void CollectBindingTable(const T& op) {
+    if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
+      binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
+    }
+  }
+
   std::unordered_map<const ir::Var*, ir::ExprPtr>& defs_;
 };
 
@@ -363,6 +554,46 @@ void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   if (!func->body_) return;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
+
+  // Place each table immediately after its last registration. All handles are then live
+  // in the owning domains, and repeated dispatches can share it across rank loops.
+  for (const auto& bindings : collector.binding_tables) {
+    if (ccu_binding_tables_.count(bindings)) continue;
+    INTERNAL_CHECK(!bindings.empty()) << "Empty worker-indexed CCU binding table";
+    std::map<int64_t, std::vector<ir::VarPtr>> rows;
+    const ir::Var* last = nullptr;
+    size_t last_order = 0;
+    for (const auto& reg : bindings) {
+      const auto it = collector.registrations.find(reg.get());
+      INTERNAL_CHECK_SPAN(it != collector.registrations.end(), reg->span_)
+          << "CCU binding table requires a direct registration with a constant worker";
+      rows[it->second.worker].push_back(reg);
+      if (it->second.order >= last_order) {
+        last = reg.get();
+        last_order = it->second.order;
+      }
+    }
+    std::string name = "__ccu_bindings_" + std::to_string(ccu_binding_tables_.size());
+    while (!local_names_.insert(name).second) name += "_";
+    ccu_binding_tables_.emplace(bindings, name);
+    auto& lines = ccu_tables_after_registration_[last];
+    lines.push_back(name + " = {");
+    for (const auto& [worker, regs] : rows) {
+      lines.push_back("    " + std::to_string(worker) + ": " + FormatCcuBindings(regs) + ",");
+    }
+    lines.emplace_back("}");
+  }
+}
+
+std::string DistributedCodegen::FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const {
+  std::string row = "[";
+  for (const auto& reg : regs) {
+    INTERNAL_CHECK_SPAN(ir::IsA<ir::CcuRegistrationType>(reg->GetType()), reg->span_)
+        << "CCU binding must reference a HOST registration";
+    if (row.size() > 1) row += ", ";
+    row += GetVarName(reg);
+  }
+  return row + "]";
 }
 
 namespace {
@@ -508,7 +739,9 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         << "expressions. Host-slice dynamic dims must be recoverable from a runtime tensor shape via "
         << "'var' or a single-var affine form (var +/-/*// const_int); at least one tensor parameter "
         << "must expose the variable in one of these forms.";
-    emitter_.EmitLine(SanitizeName(src.var->name_hint_) + " = " + value_expr);
+    const auto name = SanitizeName(src.var->name_hint_);
+    local_names_.insert(name);
+    emitter_.EmitLine(name + " = " + value_expr);
   }
 }
 
@@ -570,11 +803,11 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   }
 
   // Simpler places CommBufferSpecs consecutively. Round every physical
-  // allocation up to the transfer alignment so signal buffers following an
-  // odd-sized FP16 data buffer remain CCU-safe. ``count`` below retains the
-  // logical byte count, so the padding is not exposed through a
-  // DistributedTensor view. Aligning the final slot also provides safe tail
-  // storage for an FP16 remote TLOAD rounded to the same granularity.
+  // allocation up to a D-cache line so scalar writeback in one slot cannot
+  // overwrite peer signal credits in a neighbouring slot. ``count`` below
+  // retains the logical byte count, so the padding is not exposed through a
+  // DistributedTensor view. This also keeps odd-sized FP16 buffers CCU-safe
+  // and provides tail storage for remote TLOADs rounded to 32 bytes.
   // Parenthesise each summand to keep operator precedence safe under any
   // sub-expression shape.
   std::ostringstream window_size_expr;
@@ -583,11 +816,58 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     window_size_expr << "(" << slot_alloc_nbytes[i] << ")";
   }
 
+  if (op->slots_.front()->memory_source_ == "host") {
+    requires_host_domain_ = true;
+    emitter_.EmitLine("from simpler.task_interface import AddressSpace");
+  }
+  // One Simpler callback initializes all named slots after every rank is mapped.
+  // Keep logical extents separate from the aligned physical buffer sizes below.
+  std::ostringstream initializers;
+  for (size_t i = 0; i < op->slots_.size(); ++i) {
+    const auto& slot = op->slots_[i];
+    if (slot->init_.empty()) continue;
+    window_source_keys_.insert(slot->init_);
+    initializers << "(" << QuotePythonString(SanitizeName(slot->name_hint_)) << ", "
+                 << QuotePythonString(slot->init_) << ", " << slot_nbytes[i] << "),";
+  }
+  if (!initializers.str().empty()) {
+    emitter_.EmitLine("from pypto.runtime.window_sources import make_window_initializer");
+  }
+  const bool has_ccu = std::find(op->engines_.begin(), op->engines_.end(), "ccu") != op->engines_.end();
+  if (has_ccu) {
+    emitter_.EmitLine("from simpler.workspace_config import CcuConfig, normalize_workspace_configs");
+  }
   emitter_.EmitLine("with (_domain_provider or orch.allocate_domain)(");
   emitter_.IncreaseIndent();
   emitter_.EmitLine(std::string("name=\"") + domain_name + "\",");
   emitter_.EmitLine("workers=" + workers.str() + ",");
+  const auto& memory_source = op->slots_.front()->memory_source_;
+  for (const auto& slot : op->slots_) {
+    CHECK_SPAN(slot->memory_source_ == memory_source, op->span_)
+        << "CommDomain slots must have the same memory_source";
+  }
+  if (memory_source == "host") {
+    emitter_.EmitLine("memory_source=AddressSpace.HOST,");
+  }
+  if (!initializers.str().empty()) {
+    emitter_.EmitLine("initializer=make_window_initializer(_window_sources, (" + initializers.str() +
+                      "), len(" + workers.str() + ")),");
+  }
   emitter_.EmitLine("window_size=" + window_size_expr.str() + ",");
+  if (!op->engines_.empty()) {
+    std::ostringstream engines;
+    engines << "workspace_engines=";
+    if (has_ccu) engines << "dict(normalize_workspace_configs(";
+    engines << "(";
+    for (const auto& engine : op->engines_) engines << std::quoted(engine) << ",";
+    engines << ")";
+    if (has_ccu) {
+      engines << "), ccu=CcuConfig(mode=" << std::quoted(ir::CcuModeName(ir::GetDomainCcuEngine(*op)))
+              << "))";
+    }
+    engines << ",";
+    emitter_.EmitLine(engines.str());
+  }
   emitter_.EmitLine("buffers=[");
   emitter_.IncreaseIndent();
   for (size_t i = 0; i < op->slots_.size(); ++i) {
@@ -615,11 +895,13 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   // Push this scope so EmitCallToWorker can resolve DistributedTensor args
   // inside the body to the correct handle var. Pop on exit so a sibling
   // scope's body never sees this one.
+  for (const auto& slot : op->slots_) allocation_domains_[ir::AsVarLike(slot->base_).get()] = op;
   comm_domain_stack_.push_back(op);
   if (op->body_) {
     VisitStmt(op->body_);
   }
   comm_domain_stack_.pop_back();
+  for (const auto& slot : op->slots_) allocation_domains_.erase(ir::AsVarLike(slot->base_).get());
 
   emitter_.DecreaseIndent();
 }
@@ -627,7 +909,6 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
 void DistributedCodegen::EmitEntryFunction() {
   if (!entry_func_) return;
 
-  declared_vars_.clear();
   task_args_counter_ = 0;
   current_func_ = entry_func_;
 
@@ -636,7 +917,8 @@ void DistributedCodegen::EmitEntryFunction() {
   emitter_.IncreaseIndent();
 
   // Register parameter names and emit local bindings for scalar-like params.
-  RegisterParamsAndEmitScalarBindings(entry_func_);
+  ReserveLocalNames(entry_func_);
+  EmitScalarBindings(entry_func_);
 
   // Emit body
   if (entry_func_->body_) {
@@ -658,10 +940,23 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
   emitter_.EmitLine("");
 }
 
-void DistributedCodegen::RegisterParamsAndEmitScalarBindings(const ir::FunctionPtr& func) {
+void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
+  local_names_.clear();
+  if (func->body_) {
+    ir::var_collectors::VarDefUseCollector collector;
+    collector.VisitStmt(func->body_);
+    for (const auto* var : collector.GetAllVarRefs()) {
+      local_names_.insert(SanitizeName(var->name_hint_));
+    }
+  }
   for (const auto& param : func->params_) {
-    std::string name = SanitizeName(param->name_hint_);
-    declared_vars_.insert(name);
+    local_names_.insert(SanitizeName(param->name_hint_));
+  }
+}
+
+void DistributedCodegen::EmitScalarBindings(const ir::FunctionPtr& func) {
+  for (const auto& param : func->params_) {
+    const auto name = SanitizeName(param->name_hint_);
     if (ir::As<ir::ScalarType>(param->GetType()) || ir::IsA<ir::CommCtxType>(param->GetType())) {
       emitter_.EmitLine(name + " = tensors[\"" + name + "\"]");
     }
@@ -716,7 +1011,6 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
   // value has already been emitted in the alloc function. Register the SSA
   // name for downstream tensors[...] references but emit nothing here.
   if (host_orch_body_after_hoist_ && hoisted_allocs_.count(op.get())) {
-    declared_vars_.insert(var_name);
     return;
   }
 
@@ -731,7 +1025,6 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
     // the type's window_buffer_ and never lives in the tensors dict — emitting
     // a tensors[...] alias here would KeyError at run time.
     if (ir::As<ir::DistributedTensorType>(op->var_->GetType())) {
-      declared_vars_.insert(var_name);
       current_target_var_ = "";
       return;
     }
@@ -746,13 +1039,15 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
           << "for tuple var '" << tuple_var << "' index " << tge->index_;
       emitter_.EmitLine(var_name + " = " + it->second);
     } else {
+      CHECK_SPAN(!scalar_type, op->span_)
+          << "Distributed HOST cannot consume a scalar returned by a CHIP dispatch; "
+             "use an explicit output tensor";
       auto it = tuple_element_tensors_.find(std::make_pair(tuple_var, tge->index_));
       INTERNAL_CHECK_SPAN(it != tuple_element_tensors_.end(), op->span_)
           << "Internal error: TupleGetItemExpr unpacking found no Out parameter "
           << "for tuple var '" << tuple_var << "' index " << tge->index_;
       emitter_.EmitLine("tensors[\"" + var_name + "\"] = tensors[\"" + it->second + "\"]");
     }
-    declared_vars_.insert(var_name);
     current_target_var_ = "";
     return;
   }
@@ -760,15 +1055,17 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
   const auto value_call = ir::As<ir::Call>(op->value_);
   const bool distributed_tensor_alias = ir::As<ir::DistributedTensorType>(op->var_->GetType()) &&
                                         ir::As<ir::DistributedTensorType>(op->value_->GetType()) &&
-                                        (!value_call || ir::IsOp(value_call, "pld.tensor.window"));
+                                        !value_call;
   if (distributed_tensor_alias) {
-    declared_vars_.insert(var_name);
+    // A shape-changing alias of a window view bypasses the window handler, so
+    // guard its capacity here as well.
+    EmitWindowCapacityCheck(op->var_->GetType(), op->span_);
     current_target_var_ = "";
     current_expr_value_ = "";
     return;
   }
-  if (value_call && ir::IsOp(value_call, "pld.system.get_comm_ctx")) {
-    declared_vars_.insert(var_name);
+  if ((value_call && ir::IsOp(value_call, "pld.system.get_comm_ctx")) ||
+      (ir::IsA<ir::CommCtxType>(op->var_->GetType()) && ir::AsVarLike(op->value_))) {
     current_target_var_ = "";
     current_expr_value_ = "";
     return;
@@ -779,7 +1076,6 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
 
   // Check if the value is a Call to a hierarchy function or chip function
   if (TryEmitHierarchyCall(op->value_)) {
-    declared_vars_.insert(var_name);
     current_target_var_ = "";
     return;
   }
@@ -794,7 +1090,6 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
     VisitExpr(op->value_);
     if (!current_expr_value_.empty()) {
       emitter_.EmitLine("tensors[\"" + var_name + "\"] = tensors[\"" + current_expr_value_ + "\"]");
-      declared_vars_.insert(var_name);
       current_expr_value_ = "";
     }
     current_target_var_ = "";
@@ -806,8 +1101,11 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
 
   if (!current_expr_value_.empty()) {
     emitter_.EmitLine(var_name + " = " + current_expr_value_);
-    declared_vars_.insert(var_name);
     current_expr_value_ = "";
+    const auto tables = ccu_tables_after_registration_.find(op->var_.get());
+    if (tables != ccu_tables_after_registration_.end()) {
+      for (const auto& line : tables->second) emitter_.EmitLine(line);
+    }
   }
 
   current_target_var_ = "";
@@ -838,11 +1136,50 @@ void DistributedCodegen::VisitStmt_(const ir::ReturnStmtPtr& /* op */) {
   // No Python return statement is generated.
 }
 
+namespace {
+// A column is safe to prepare once when the only operation after the slices
+// is a chip dispatch, and each slice reads an invariant function parameter.
+ir::CallPtr RankLoopDispatch(const ir::SeqStmtsPtr& seq) {
+  if (!seq || seq->stmts_.size() < 2) return nullptr;
+  for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+    auto assign = ir::As<ir::AssignStmt>(seq->stmts_[i]);
+    if (!assign || !ir::IsOp(ir::As<ir::Call>(assign->value_), "tensor.slice")) return nullptr;
+  }
+  const auto& last = seq->stmts_.back();
+  if (auto eval = ir::As<ir::EvalStmt>(last)) return ir::transform_utils::AsCallOrSubmitView(eval->expr_);
+  if (auto assign = ir::As<ir::AssignStmt>(last)) {
+    return ir::transform_utils::AsCallOrSubmitView(assign->value_);
+  }
+  return nullptr;
+}
+
+std::optional<std::string> RankColumnShape(const ir::CallPtr& slice, const ir::VarPtr& rank,
+                                           const std::string& count) {
+  if (slice->args_.size() != 5) return std::nullopt;
+  const auto dims = ir::As<ir::MakeTuple>(slice->args_[1]);
+  const auto offsets = ir::As<ir::MakeTuple>(slice->args_[2]);
+  const auto drop = ir::As<ir::MakeTuple>(slice->args_[4]);
+  if (!dims || !offsets || !drop || drop->elements_.size() != 1 || offsets->elements_.empty() ||
+      offsets->elements_.size() != dims->elements_.size() || offsets->elements_[0] != rank) {
+    return std::nullopt;
+  }
+  auto axis = ir::As<ir::ConstInt>(drop->elements_[0]);
+  if (!axis || axis->value_ != 0) return std::nullopt;
+  std::string shape = "(" + count + ",";
+  for (size_t i = 1; i < dims->elements_.size(); ++i) {
+    auto offset = ir::As<ir::ConstInt>(offsets->elements_[i]);
+    auto dim = ir::As<ir::ConstInt>(dims->elements_[i]);
+    if (!offset || offset->value_ != 0 || !dim) return std::nullopt;
+    shape += " " + std::to_string(dim->value_) + ",";
+  }
+  return shape + ")";
+}
+}  // namespace
+
 void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null ForStmt";
 
   std::string loop_var = SanitizeName(op->loop_var_->name_hint_);
-  declared_vars_.insert(loop_var);
 
   VisitExpr(op->start_);
   std::string start = current_expr_value_;
@@ -856,61 +1193,126 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   std::string step = current_expr_value_;
   current_expr_value_ = "";
 
+  const auto seq = op->body_->stmts_;
+  const auto dispatch =
+      op->iter_args_.empty() && start == "0" && step == "1" ? RankLoopDispatch(seq) : nullptr;
+  auto gv = dispatch ? std::dynamic_pointer_cast<const ir::GlobalVar>(dispatch->op_) : nullptr;
+  auto callee = gv ? program_->GetFunction(gv->name_) : nullptr;
+  std::map<size_t, std::string> columns;
+  if (callee && callee->level_ == ir::Level::CHIP && callee->role_ == ir::Role::Orchestrator) {
+    std::unordered_set<ir::ExprPtr> inputs(current_func_->params_.begin(), current_func_->params_.end());
+    std::unordered_set<ir::ExprPtr> args(dispatch->args_.begin(), dispatch->args_.end());
+    for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+      auto assign = ir::As<ir::AssignStmt>(seq->stmts_[i]);
+      auto slice = ir::As<ir::Call>(assign->value_);
+      auto shape = RankColumnShape(slice, op->loop_var_, stop);
+      if (!shape || !inputs.count(slice->args_[0]) || !args.count(assign->var_)) continue;
+      auto name = SanitizeName(assign->var_->name_hint_);
+      auto source = GetExprAsCode(slice->args_[0]);
+      auto column = "__rank_column_" + name;
+      while (!local_names_.insert(column).second) column += "_";
+      emitter_.EmitLine(column + " = prepare_rank_column(callables, orch._worker, \"" +
+                        SanitizeName(current_func_->name_) + "." + name + "\", tensors[\"" + source +
+                        "\"], " + *shape + ") if " + stop + " > 0 else None");
+      columns.emplace(i, column);
+    }
+  }
+  if (columns.empty()) {
+    EmitLoop("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):", op->iter_args_,
+             op->body_, op->return_vars_);
+    return;
+  }
   emitter_.EmitLine("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):");
   emitter_.IncreaseIndent();
 
-  if (op->body_) {
-    VisitStmt(op->body_);
-  } else {
-    emitter_.EmitLine("pass");
+  for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+    auto it = columns.find(i);
+    if (it == columns.end()) {
+      VisitStmt(seq->stmts_[i]);
+      continue;
+    }
+    const auto& col = it->second;
+    auto name = SanitizeName(ir::As<ir::AssignStmt>(seq->stmts_[i])->var_->name_hint_);
+    auto target = "tensors[\"" + name + "\"]";
+    emitter_.EmitLine("if " + col + " is None:");
+    emitter_.IncreaseIndent();
+    VisitStmt(seq->stmts_[i]);
+    emitter_.DecreaseIndent();
+    emitter_.EmitLine("else:");
+    emitter_.EmitLine("    " + target + " = " + col + "[0][" + loop_var + "]");
+    rank_wire_args_[name] = col + "[1][" + loop_var + "] if " + col + " is not None else " + target;
   }
-
+  VisitStmt(seq->stmts_.back());
+  rank_wire_args_.clear();
   emitter_.DecreaseIndent();
 }
 
-void DistributedCodegen::VisitStmt_(const ir::IfStmtPtr& op) {
-  INTERNAL_CHECK(op != nullptr) << "Internal error: null IfStmt";
-
-  // ConvertToSSA always appends an else carrying the phi's incoming values
-  // (convert_to_ssa_pass.cpp:936-939), so a phi is always defined on both paths.
-  INTERNAL_CHECK_SPAN(op->return_vars_.empty() || op->else_body_.has_value(), op->span_)
-      << "Internal error: IfStmt with return_vars_ must carry an else_body "
-         "holding the phi's incoming values";
-
+void DistributedCodegen::VisitStmt_(const ir::WhileStmtPtr& op) {
   VisitExpr(op->condition_);
-  const std::string condition = current_expr_value_;
-  current_expr_value_ = "";
+  const auto condition = std::exchange(current_expr_value_, "");
+  EmitLoop("while " + condition + ":", op->iter_args_, op->body_, op->return_vars_);
+}
 
-  // Merge each branch's yield into the phi name so post-if consumers see one
-  // name instead of a branch-local SSA name (issue #2180).
-  auto emit_yields = [&](const ir::StmtPtr& body) {
-    const auto yld = ir::transform_utils::GetLastYieldStmt(ir::transform_utils::UnwrapAutoScope(body));
-    if (!yld) return;
-    for (size_t i = 0; i < op->return_vars_.size() && i < yld->value_.size(); ++i) {
-      VisitExpr(yld->value_[i]);
-      const std::string val = current_expr_value_;
-      current_expr_value_ = "";
-      const std::string phi = SanitizeName(op->return_vars_[i]->name_hint_);
-      if (ir::AsTensorTypeLike(op->return_vars_[i]->GetType())) {
-        emitter_.EmitLine("tensors[\"" + phi + "\"] = tensors[\"" + val + "\"]");
-      } else {
-        emitter_.EmitLine(phi + " = " + val);
-      }
-      declared_vars_.insert(phi);
+void DistributedCodegen::EmitLoop(const std::string& header, const std::vector<ir::IterArgPtr>& args,
+                                  const ir::ControlFlowBodyPtr& body,
+                                  const std::vector<ir::VarPtr>& results) {
+  std::vector<ir::VarPtr> carries(args.begin(), args.end());
+  std::vector<ir::ExprPtr> seeds;
+  seeds.reserve(args.size());
+  for (const auto& arg : args) seeds.push_back(arg->initValue_);
+  EmitBindings(carries, seeds);
+  emitter_.EmitLine(header);
+  emitter_.IncreaseIndent();
+  EmitRegion(body, carries);
+  emitter_.DecreaseIndent();
+  EmitBindings(results, std::vector<ir::ExprPtr>(args.begin(), args.end()));
+}
+
+bool DistributedCodegen::EmitBindings(const std::vector<ir::VarPtr>& targets,
+                                      const std::vector<ir::ExprPtr>& values) {
+  std::ostringstream lhs, rhs;
+  for (size_t i = 0; i < targets.size(); ++i) {
+    if (external_windows_.count(targets[i].get())) continue;
+    if (lhs.tellp() > 0) {
+      lhs << ", ";
+      rhs << ", ";
     }
-  };
+    const auto name = SanitizeName(targets[i]->name_hint_);
+    VisitExpr(values[i]);
+    const auto value = std::exchange(current_expr_value_, "");
+    if (ir::AsTensorTypeLike(targets[i]->GetType())) {
+      lhs << "tensors[\"" << name << "\"]";
+      rhs << "tensors[\"" << value << "\"]";
+    } else {
+      lhs << name;
+      rhs << value;
+    }
+  }
+  // Evaluate all sources before updating carries (a loop may swap two values).
+  if (lhs.tellp() == 0) return false;
+  emitter_.EmitLine(lhs.str() + " = " + rhs.str());
+  return true;
+}
 
+void DistributedCodegen::EmitRegion(const ir::ControlFlowBodyPtr& body,
+                                    const std::vector<ir::VarPtr>& targets) {
+  VisitStmt(body->stmts_);
+  const bool bound = EmitBindings(targets, body->yield_values_);
+  if (!bound && body->stmts_->stmts_.empty()) emitter_.EmitLine("pass");
+}
+
+void DistributedCodegen::VisitStmt_(const ir::IfStmtPtr& op) {
+  VisitExpr(op->condition_);
+  const auto condition = std::exchange(current_expr_value_, "");
   emitter_.EmitLine("if " + condition + ":");
   emitter_.IncreaseIndent();
-  VisitStmt(op->then_body_);
-  emit_yields(op->then_body_);
+  EmitRegion(op->then_body_, op->return_vars_);
   emitter_.DecreaseIndent();
 
-  if (op->else_body_.has_value()) {
+  if (op->HasElse()) {
     emitter_.EmitLine("else:");
     emitter_.IncreaseIndent();
-    VisitStmt(*op->else_body_);
-    emit_yields(*op->else_body_);
+    EmitRegion(op->else_body_, op->return_vars_);
     emitter_.DecreaseIndent();
   }
 }
@@ -928,6 +1330,22 @@ void DistributedCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
 
 void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null Call";
+
+  if (ir::IsOp(op, "pld.system.register_ccu")) {
+    auto allocation = ir::AsVarLike(op->args_.at(0));
+    const auto domain = allocation_domains_.find(allocation.get());
+    CHECK_SPAN(domain != allocation_domains_.end(), op->span_)
+        << "register_ccu requires an allocation token in a live domain";
+    const auto callable = op->GetKwarg<std::string>("chip_callee");
+    auto def = ccu_definitions_.find({callable, op->GetKwarg<std::string>("callee")});
+    CHECK_SPAN(def != ccu_definitions_.end(), op->span_)
+        << "register_ccu requires the consuming CHIP callable's generated CCU table";
+    const auto device = ResolveRankExpr(op);
+    INTERNAL_CHECK_SPAN(!device.empty(), op->span_) << "CCU registration requires an explicit device";
+    current_expr_value_ = HandleVarForScope(domain->second) + ".get_or_register_ccu(callables[\"" + callable +
+                          "\"], ccu_id=" + std::to_string(def->second) + ", worker=" + device + ")";
+    return;
+  }
 
   // Check if callee is a GlobalVar (program function reference)
   if (auto gv = std::dynamic_pointer_cast<const ir::GlobalVar>(op->op_)) {
@@ -972,6 +1390,26 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
     return;
   }
 
+  // HOST control flow may inspect caller-owned CPU input metadata before dispatch.
+  // Reading a worker result here would require an explicit completion fence.
+  if (ir::IsOp(op, "tensor.read")) {
+    const auto& params = current_func_->params_;
+    const auto it = std::find(params.begin(), params.end(), op->args_.at(0));
+    CHECK_SPAN(it != params.end() &&
+                   current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
+               op->span_)
+        << "HOST tensor.read requires a read-only entry tensor";
+    const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
+    INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
+    std::string index_args;
+    for (const auto& index : indices->elements_) {
+      index_args += ", " + GetExprAsCode(index);
+    }
+    current_expr_value_ =
+        "read_host_scalar(tensors[" + QuotePythonString((*it)->name_hint_) + "]" + index_args + ")";
+    return;
+  }
+
   // tensor.create → orch.alloc() for HOST-level orchestrators
   if (ir::IsOp(op, "tensor.create")) {
     EmitTensorCreate(op);
@@ -982,7 +1420,7 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   // every emitted orchestrator's signature (see EmitFunction / EmitEntryFunction).
   // The runner fills it with len(DistributedConfig.device_ids) — present for
   // comm-less programs too, so this lowering is uniform.
-  if (ir::IsOp(op, "pld.system.world_size")) {
+  if (ir::IsOp(op, "pld.system.world_size") || ir::IsOp(op, "pld.system.num_workers")) {
     current_expr_value_ = "world_size";
     return;
   }
@@ -1041,6 +1479,10 @@ void DistributedCodegen::VisitExpr_(const ir::VarPtr& op) {
       return;
     }
   }
+  current_expr_value_ = SanitizeName(op->name_hint_);
+}
+
+void DistributedCodegen::VisitExpr_(const ir::IterArgPtr& op) {
   current_expr_value_ = SanitizeName(op->name_hint_);
 }
 
@@ -1110,11 +1552,11 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   //
   // Keyed on each buffer's OWNING scope (``ScopeForWindowBuffer``), not on the innermost
   // lexical scope: a dispatch nested inside an inner domain may consume an outer domain's
-  // buffer, and this path — unlike the builtin-collective emitter, which asserts all its
-  // window args share one scope — places no such restriction on user kernels. Attaching the
-  // WAW edge to the lexically-innermost scope would then chain the dispatch into a domain it
+  // buffer. Both user kernels and builtin collectives may consume several domains.
+  // Attaching the WAW edge to the lexically-innermost scope would chain the dispatch into a domain it
   // does not actually touch while leaving the domain it *does* touch unordered.
   std::vector<ir::CommDomainScopeStmtPtr> comm_arg_scopes;
+  std::vector<size_t> external_args;
 
   // Build TaskArgs from callee's parameter directions
   emitter_.EmitLine(ta_var + " = TaskArgs()");
@@ -1125,11 +1567,12 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   // would be rejected at run time. Order within the scalar list is preserved,
   // so the layout still matches the callee parameter list.
   std::vector<std::string> scalar_lines;
+  size_t tensor_index = 0;
 
   for (size_t i = 0; i < call->args_.size(); ++i) {
     if (ir::IsA<ir::CommCtxType>(call->args_[i]->GetType())) {
       scalar_lines.push_back(ta_var + ".add_scalar(" +
-                             ResolveCommCtxArg(call->args_[i], rank_expr, call->span_) + ")");
+                             ResolveCommCtxArg(call->args_[i], rank_expr, call->span_, external_args) + ")");
       continue;
     }
 
@@ -1142,28 +1585,38 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     // ObjectKind match, so plain TensorType falls through to the worker-aware
     // make_tensor_arg path.
     if (auto dist_type = ir::As<ir::DistributedTensorType>(call->args_[i]->GetType())) {
+      ++tensor_index;
       INTERNAL_CHECK_SPAN(!rank_expr.empty(), call->span_)
           << "Call passing DistributedTensor args must carry device= attr "
              "(N3 parser writes attrs[\"device\"] on chip-orch dispatch sites)";
-      INTERNAL_CHECK_SPAN(dist_type->window_buffer_.has_value(), call->span_)
-          << "DistributedTensorType arg must have window_buffer_ populated by N4 pass";
-      const auto& window_buffer = dist_type->window_buffer_.value();
-      const std::string name = SanitizeName(window_buffer->name_hint_);
-      const std::string shape = FormatShapeTuple(dist_type->shape_);
-      const std::string dtype_enum = "DataType." + DataTypeToSimplerEnum(dist_type->dtype_);
       std::string tag = "TensorArgType.INOUT";
       if (i < callee->param_directions_.size()) {
         tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
       }
-      const auto owning_scope = ScopeForWindowBuffer(window_buffer);
-      if (std::none_of(
-              comm_arg_scopes.begin(), comm_arg_scopes.end(),
-              [&](const ir::CommDomainScopeStmtPtr& seen) { return seen.get() == owning_scope.get(); })) {
-        comm_arg_scopes.push_back(owning_scope);
+      const auto arg = ir::AsVarLike(call->args_[i]);
+      const auto external = external_windows_.find(arg.get());
+      std::string domain, slot;
+      if (external != external_windows_.end()) {
+        CHECK_SPAN(!is_sub, call->span_) << "External windows require a CHIP dispatch";
+        const auto index = external->second;
+        external_args.push_back(index);
+        domain = "__domain_" + std::to_string(index);
+        slot = "__slot_" + std::to_string(index);
+        if (arg != current_func_->params_[index]) EmitExternalWindowCapacityCheck(index, dist_type);
+      } else {
+        CHECK_SPAN(dist_type->window_buffer_.has_value(), call->span_)
+            << "DistributedTensor must originate from an external parameter or a local window";
+        const auto& window = dist_type->window_buffer_.value();
+        const auto scope = ScopeForWindowBuffer(window);
+        if (std::find(comm_arg_scopes.begin(), comm_arg_scopes.end(), scope) == comm_arg_scopes.end()) {
+          comm_arg_scopes.push_back(scope);
+        }
+        domain = HandleVarForScope(scope);
+        slot = "\"" + SanitizeName(window->name_hint_) + "\"";
       }
-      const std::string handle_var = HandleVarForScope(owning_scope);
-      emitter_.EmitLine(ta_var + ".add_tensor(" + handle_var + "[" + rank_expr + "].buffers[\"" + name +
-                        "\"].tensor(shapes=" + shape + ", dtype=" + dtype_enum + "), " + tag + ")");
+      emitter_.EmitLine(ta_var + ".add_tensor(" + domain + "[" + rank_expr + "].buffers[" + slot +
+                        "].tensor(shapes=" + FormatShapeTuple(dist_type->shape_) + ", dtype=DataType." +
+                        DataTypeToSimplerEnum(dist_type->dtype_) + "), " + tag + ")");
       continue;
     }
 
@@ -1173,8 +1626,16 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       if (i < callee->param_directions_.size()) {
         tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
       }
-      emitter_.EmitLine(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + arg_str + "\"]), " +
-                        tag + ")");
+      if (is_sub) {
+        emitter_.EmitLine(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + arg_str +
+                          "\"]), " + tag + ")");
+      } else {
+        auto wire = rank_wire_args_.find(arg_str);
+        auto arg = wire == rank_wire_args_.end() ? "tensors[\"" + arg_str + "\"]" : wire->second;
+        emitter_.EmitLine("add_chip_tensor_arg(" + ta_var + ", orch._worker, " + arg + ", " + tag +
+                          ", callables, \"" + callee->name_ + "\", " + std::to_string(tensor_index) + ")");
+      }
+      ++tensor_index;
       continue;
     }
 
@@ -1196,40 +1657,101 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   // (it's only seeded from input parameter names in the runtime), so allocate
   // a fresh shared-memory tensor for it before emitting ``add_tensor``.
   std::string target = current_target_var_;
-  if (!target.empty() && !callee->return_types_.empty()) {
-    bool has_out_param = false;
-    for (const auto& dir : callee->param_directions_) {
-      if (dir == ir::ParamDirection::Out || dir == ir::ParamDirection::InOut) {
-        has_out_param = true;
-        break;
+  // Parameter direction describes write effects, not which values are returned.
+  // A stateful CHIP entry may mutate KV/cache arguments without returning them,
+  // and its declared results may be reordered or repeat the same parameter.
+  // HOST codegen accepts both normalized and raw typed callees. Trace their
+  // return lineage conservatively rather than inferring normalization from type.
+  // Memoize per callee so repeated HOST calls do not rescan a large CHIP body.
+  std::vector<std::pair<size_t, size_t>> mapped_tensor_params;
+  CHECK_SPAN(target.empty() || is_sub || submit || !ir::As<ir::ScalarType>(call->GetType()), call->span_)
+      << "Distributed HOST cannot consume a scalar returned by a CHIP dispatch; use an explicit output "
+         "tensor";
+  const auto& declared_results = callee->return_types_;
+  // Plain Call already carries the parser's effective type when the callee
+  // has no annotation. Use it to bind the result instead of dropping it.
+  const auto inferred_result = declared_results.empty() && !submit ? call->GetType() : nullptr;
+  const auto nested_tuple =
+      ir::As<ir::TupleType>(declared_results.size() == 1 ? declared_results.front() : inferred_result);
+  const size_t result_count = nested_tuple
+                                  ? nested_tuple->types_.size()
+                                  : (ir::AsTensorTypeLike(inferred_result) ? 1 : declared_results.size());
+  const bool has_writable_param =
+      std::any_of(callee->param_directions_.begin(), callee->param_directions_.end(), [](auto direction) {
+        return direction == ir::ParamDirection::Out || direction == ir::ParamDirection::InOut;
+      });
+  if (!target.empty() && result_count != 0) {
+    auto [mapping_it, inserted] = returned_param_indices_.try_emplace(callee.get());
+    if (inserted) {
+      // HOST codegen also accepts raw typed callees. FunctionType alone is
+      // not evidence of SSA/ReturnParamsExplicit: guard formal rebinding in
+      // the shared analysis, then cache its result for repeated HOST calls.
+      const auto ret = nested_tuple ? ir::return_lineage::FindFirstReturn(callee->body_) : nullptr;
+      const bool project_tuple =
+          ret && ret->value_.size() == 1 && ir::As<ir::TupleType>(ret->value_[0]->GetType());
+      mapping_it->second = project_tuple
+                               ? ir::return_lineage::ReturnedTupleElementParamIndices(callee, program_)
+                               : ir::return_lineage::ReturnedParamIndices(callee, program_);
+    }
+    const auto& returned_params = mapping_it->second;
+    bool has_unknown_tensor_result = false;
+    for (size_t result = 0; result < result_count; ++result) {
+      const auto& type = nested_tuple ? nested_tuple->types_[result]
+                                      : (inferred_result ? inferred_result : declared_results[result]);
+      if (!ir::AsTensorTypeLike(type)) continue;
+      if (result >= returned_params.size()) {
+        has_unknown_tensor_result = true;
+        continue;
+      }
+      const auto& parameter = returned_params[result];
+      if (!parameter.has_value()) {
+        has_unknown_tensor_result = true;
+        continue;
+      }
+      const size_t index = *parameter;
+      INTERNAL_CHECK_SPAN(index < callee->params_.size(), call->span_)
+          << "Distributed HOST returned parameter index is out of range";
+      mapped_tensor_params.emplace_back(result, index);
+    }
+    if (has_unknown_tensor_result) {
+      CHECK_SPAN(mapped_tensor_params.empty(), call->span_)
+          << "Distributed HOST mixed known and unresolved tensor returns require explicit output parameters "
+             "in '"
+          << callee->name_ << "'";
+      // SubWorkers retain their task-argument ABI. A CHIP return with an
+      // explicit but unknown source cannot use the implicit output slot:
+      // the generated CHIP entry would never write to that extra argument.
+      CHECK_SPAN(is_sub || (returned_params.empty() && has_writable_param), call->span_)
+          << "Distributed HOST cannot bind unresolved explicit tensor returns in '" << callee->name_
+          << "'; return caller-supplied tensor parameters with fixed identities";
+    }
+  }
+  const bool explicit_tensor_returns = !mapped_tensor_params.empty();
+  if (is_sub && !target.empty() && !declared_results.empty() && !has_writable_param &&
+      !explicit_tensor_returns) {
+    // Allocate a shared-memory tensor for the return value if absent.
+    // share_memory_() is required for fork-based distributed visibility.
+    auto ret_type = std::dynamic_pointer_cast<const ir::TensorType>(callee->return_types_.front());
+    INTERNAL_CHECK(ret_type) << "Distributed callee return must be TensorType";
+    std::string shape = "(";
+    for (size_t i = 0; i < ret_type->shape_.size(); ++i) {
+      if (i > 0) shape += ", ";
+      const auto& dim = ret_type->shape_[i];
+      if (auto const_int = std::dynamic_pointer_cast<const ir::ConstInt>(dim)) {
+        shape += std::to_string(const_int->value_);
+      } else if (auto var = std::dynamic_pointer_cast<const ir::Var>(dim)) {
+        shape += SanitizeName(var->name_hint_);
+      } else {
+        CHECK(false) << "Distributed callee return shape dim " << i << " must be ConstInt or Var";
       }
     }
-    if (!has_out_param) {
-      // Allocate a shared-memory tensor for the return value if absent.
-      // share_memory_() is required for fork-based distributed visibility.
-      auto ret_type = std::dynamic_pointer_cast<const ir::TensorType>(callee->return_types_.front());
-      INTERNAL_CHECK(ret_type) << "Distributed callee return must be TensorType";
-      std::string shape = "(";
-      for (size_t i = 0; i < ret_type->shape_.size(); ++i) {
-        if (i > 0) shape += ", ";
-        const auto& dim = ret_type->shape_[i];
-        if (auto const_int = std::dynamic_pointer_cast<const ir::ConstInt>(dim)) {
-          shape += std::to_string(const_int->value_);
-        } else if (auto var = std::dynamic_pointer_cast<const ir::Var>(dim)) {
-          shape += SanitizeName(var->name_hint_);
-        } else {
-          CHECK(false) << "Distributed callee return shape dim " << i << " must be ConstInt or Var";
-        }
-      }
-      if (ret_type->shape_.size() == 1) shape += ",";
-      shape += ")";
-      const std::string torch_dtype = DataTypeToPythonDType(ret_type->dtype_);
-      emitter_.EmitLine("if \"" + target + "\" not in tensors:");
-      emitter_.EmitLine("    tensors[\"" + target + "\"] = torch.zeros(" + shape + ", dtype=torch." +
-                        torch_dtype + ").share_memory_()");
-      emitter_.EmitLine(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + target +
-                        "\"]), TensorArgType.OUTPUT_EXISTING)");
-    }
+    if (ret_type->shape_.size() == 1) shape += ",";
+    shape += ")";
+    emitter_.EmitLine("if \"" + target + "\" not in tensors:");
+    emitter_.EmitLine("    tensors[\"" + target + "\"] = " + HostZerosExpr(shape, ret_type->dtype_) +
+                      ".share_memory_()");
+    emitter_.EmitLine(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + target +
+                      "\"]), TensorArgType.OUTPUT_EXISTING)");
   }
 
   // Append the per-rank comm ordering token as the LAST TENSOR — after every
@@ -1241,6 +1763,17 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   // orchestration entry simply does not index it. That is what keeps this fix
   // host-side only — no chip .cpp regeneration, no `expected_arg_count` change.
   if (!is_sub && !rank_expr.empty()) {
+    if (!external_args.empty()) {
+      std::string refs;
+      std::set<size_t> seen;
+      for (auto index : external_args) {
+        if (seen.insert(index).second) refs += "__ref_" + std::to_string(index) + ",";
+      }
+      emitter_.EmitLine("for __ref in dict.fromkeys((" + refs + ")):");
+      emitter_.EmitLine("    __token = tensors['.domain_tokens'][__ref][" + rank_expr +
+                        "].tensor((1,), DataType.INT32)");
+      emitter_.EmitLine("    " + ta_var + ".add_tensor(__token, TensorArgType.INOUT)");
+    }
     for (const auto& scope : comm_arg_scopes) {
       const std::string ord_key = HandleVarForScope(scope) + "_ord";
       emitter_.EmitLine(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + ord_key + "\"][" +
@@ -1282,8 +1815,16 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     }
     emitter_.EmitLine("_keep.append(" + ta_var + ")");
     const std::string worker_arg = rank_expr.empty() ? "None" : rank_expr;
+    std::string ccu_config;
+    // SubmitToCallView carries both binding attrs through to this common dispatch path.
+    if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
+      const auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
+      ccu_config = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
+    } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
+      ccu_config = ", ccu_bindings=" + FormatCcuBindings(regs);
+    }
     const std::string submit_expr = "_submit_chip(orch, callables[\"" + callee->name_ + "\"], " + ta_var +
-                                    ", config, " + worker_arg + ")";
+                                    ", config, " + worker_arg + ccu_config + ")";
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
       // tuple (the parser builds ``TupleType([*callee returns, Scalar[TASK_ID]])``).
@@ -1305,6 +1846,33 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     }
   }
 
+  if (explicit_tensor_returns) {
+    INTERNAL_CHECK_SPAN(call->args_.size() == callee->params_.size(), call->span_)
+        << "Internal error: distributed HOST explicit return mapping requires every callee argument for '"
+        << callee->name_ << "'";
+    const bool tuple_result = submit || nested_tuple || result_count > 1;
+    for (const auto& [result, index] : mapped_tensor_params) {
+      const auto& arg = call->args_[index];
+      INTERNAL_CHECK_SPAN(ir::AsTensorTypeLike(arg->GetType()), call->span_)
+          << "Internal error: distributed HOST returned parameter " << index
+          << " requires a tensor argument in '" << callee->name_ << "'";
+      // A single DistributedTensor is addressed through its window buffer,
+      // not through the plain tensor dictionary (same as the legacy path).
+      if (!tuple_result && ir::As<ir::DistributedTensorType>(arg->GetType())) continue;
+      VisitExpr(arg);
+      const std::string returned_arg = current_expr_value_;
+      current_expr_value_.clear();
+      if (tuple_result) {
+        tuple_element_tensors_[std::make_pair(target, static_cast<int>(result))] = returned_arg;
+      } else {
+        emitter_.EmitLine("tensors[\"" + target + "\"] = tensors[\"" + returned_arg + "\"]");
+      }
+    }
+    return;
+  }
+
+  // Preserve the legacy implicit-output and shared-output allocation paths.
+  // An unresolved explicit return cannot select a writable argument above.
   // If this call has an assignment target (return value), alias it to the OUT
   // parameter tensor.  In simpler's runtime model, the callee writes in-place
   // to the OUT parameter, so the return value is the same tensor.
@@ -1409,13 +1977,10 @@ void DistributedCodegen::EmitTensorCreate(const ir::CallPtr& call) {
   if (result_type->shape_.size() == 1) shape += ",";  // trailing comma for 1-tuple
   shape += ")";
 
-  std::string torch_dtype = DataTypeToPythonDType(result_type->dtype_);
-
   // share_memory_() is required for fork-based distributed runtime visibility.
-  emitter_.EmitLine("tensors[\"" + target + "\"] = torch.zeros(" + shape + ", dtype=torch." + torch_dtype +
-                    ").share_memory_()");
+  emitter_.EmitLine("tensors[\"" + target + "\"] = " + HostZerosExpr(shape, result_type->dtype_) +
+                    ".share_memory_()");
 
-  declared_vars_.insert(target);
   current_expr_value_ = "";
 }
 
@@ -1446,13 +2011,12 @@ void RejectNestedTensorCreate(const ir::StmtPtr& stmt, const std::string& contai
                                      << container
                                      << "). Pre-init hoisting requires static, unconditional allocation.";
   if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    RejectNestedTensorCreate(if_stmt->then_body_, "if-then");
-    if (if_stmt->else_body_.has_value()) {
-      RejectNestedTensorCreate(*if_stmt->else_body_,  // NOLINT(bugprone-unchecked-optional-access)
-                               "if-else");
+    RejectNestedTensorCreate(if_stmt->then_body_->stmts_, "if-then");
+    if (if_stmt->HasElse()) {
+      RejectNestedTensorCreate(if_stmt->else_body_->stmts_, "if-else");
     }
   } else if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    RejectNestedTensorCreate(for_stmt->body_, "for-loop");
+    RejectNestedTensorCreate(for_stmt->body_->stmts_, "for-loop");
   } else if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(stmt)) {
     for (const auto& s : seq->stmts_) RejectNestedTensorCreate(s, container);
   }
@@ -1475,13 +2039,13 @@ void CollectCommDomainScopes(const ir::StmtPtr& stmt, std::vector<ir::CommDomain
     return;
   }
   if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    CollectCommDomainScopes(for_stmt->body_, out);
+    CollectCommDomainScopes(for_stmt->body_->stmts_, out);
     return;
   }
   if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    CollectCommDomainScopes(if_stmt->then_body_, out);
-    if (if_stmt->else_body_.has_value()) {
-      CollectCommDomainScopes(*if_stmt->else_body_, out);  // NOLINT(bugprone-unchecked-optional-access)
+    CollectCommDomainScopes(if_stmt->then_body_->stmts_, out);
+    if (if_stmt->HasElse()) {
+      CollectCommDomainScopes(if_stmt->else_body_->stmts_, out);
     }
   }
 }
@@ -1576,7 +2140,7 @@ void DistributedCodegen::EmitAllocIntermediatesFunction(const ir::FunctionPtr& h
     // Falls through the normal AssignStmt → Call → EmitTensorCreate path.
     // host_orch_body_after_hoist_ is FALSE here so EmitTensorCreate runs
     // unchanged. The subsequent EmitFunction(host_orch) call resets visitor
-    // state (declared_vars_, current_func_, ...), so no save/restore needed.
+    // state (current_func_, ...), so no save/restore needed.
     current_func_ = host_orch;
     for (const auto& stmt : TopLevelStmts(UnwrapLeadingCommDomainScopes(host_orch->body_))) {
       auto assign = std::dynamic_pointer_cast<const ir::AssignStmt>(stmt);
@@ -1590,16 +2154,50 @@ void DistributedCodegen::EmitAllocIntermediatesFunction(const ir::FunctionPtr& h
 }
 
 std::string DistributedCodegen::DataTypeToPythonDType(const DataType& dtype) {
-  // Most dtype names match torch directly; only fp16/fp32/fp64 differ.
+  // The emitted host code is `torch.zeros(..., dtype=torch.<name>)`, so <name>
+  // must be torch's own spelling. Integer and bfloat16 names already match, but
+  // every float whose IR name is an abbreviation needs translating -- an
+  // untranslated name reaches the generated `host_orch.py` as a torch attribute
+  // that does not exist and raises AttributeError before the kernel ever runs.
   static const std::unordered_map<std::string, std::string> kRenames = {
       {"fp16", "float16"},
       {"fp32", "float32"},
       {"fp64", "float64"},
+      {"fp8e4m3fn", "float8_e4m3fn"},
+      {"fp8e5m2", "float8_e5m2"},
+      {"fp8e8m0", "float8_e8m0fnu"},
+      {"fp4e2m1x2", "float4_e2m1fn_x2"},
+      // Torch has no hifloat8 and no packed E1M2 dtype. Both are byte-sized
+      // carriers whose IR shape is already the physical byte extent, so a uint8
+      // host buffer holds exactly the same bytes -- the same substitution
+      // CodegenBase::GetRuntimeDataTypeString makes for the runtime enum.
+      {"fp4e1m2x2", "uint8"},
+      {"hf8", "uint8"},
   };
   std::string name = dtype.ToString();
   auto it = kRenames.find(name);
   CHECK(name != "unknown") << "Unsupported dtype for distributed tensor create: " << name;
   return it != kRenames.end() ? it->second : name;
+}
+
+std::string DistributedCodegen::HostZerosExpr(const std::string& shape, const DataType& dtype) {
+  const std::string name = DataTypeToPythonDType(dtype);
+  // Torch has no CPU ``fill_`` kernel for the packed FP4 E2M1 dtype, and
+  // ``Tensor::zero_`` only avoids ``fill_`` by taking a serial memset shortcut
+  // BELOW ATen's parallelisation grain (``at::internal::GRAIN_SIZE`` == 32768).
+  // So a buffer of 32768 bytes or more -- and only such a buffer -- dies with
+  //   NotImplementedError: "fill_cpu" not implemented for 'Float4_e2m1fn_x2'
+  // in the generated ``host_orch.py``, before the kernel runs. Allocate the
+  // bytes through uint8, which does have the kernel, and reinterpret: the IR
+  // shape of a packed carrier is already its physical byte extent (torch
+  // reports ``element_size() == 1`` for it), so the view is zero-copy, keeps
+  // the declared dtype the user wrote, and holds the same zeroed bytes.
+  // Reinterpreting before ``share_memory_()`` is deliberate -- that call moves
+  // the underlying storage, which the view aliases either way.
+  if (name == "float4_e2m1fn_x2") {
+    return "torch.zeros(" + shape + ", dtype=torch.uint8).view(torch." + name + ")";
+  }
+  return "torch.zeros(" + shape + ", dtype=torch." + name + ")";
 }
 
 std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {
@@ -1640,7 +2238,8 @@ std::string DistributedCodegen::ResolveRankExpr(const ir::CallPtr& call) const {
 }
 
 std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                                  const ir::Span& span) const {
+                                                  const ir::Span& span,
+                                                  std::vector<size_t>& external_args) const {
   ir::ExprPtr cur = arg;
   std::unordered_set<const ir::Var*> visited;
   while (auto var = ir::As<ir::Var>(cur)) {
@@ -1653,6 +2252,13 @@ std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const 
   auto get_ctx = ir::As<ir::Call>(cur);
   if (!get_ctx && ir::IsA<ir::CommCtxType>(cur->GetType())) {
     if (auto var = ir::As<ir::Var>(cur)) {
+      auto it = external_windows_.find(var.get());
+      if (it != external_windows_.end()) {
+        CHECK_SPAN(!rank_expr.empty(), span)
+            << "Dispatching an external communication context requires device=";
+        external_args.push_back(it->second);
+        return "__domain_" + std::to_string(it->second) + ".device_context(" + rank_expr + ")";
+      }
       return SanitizeName(var->name_hint_);
     }
   }
@@ -1670,6 +2276,11 @@ std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const 
   INTERNAL_CHECK_SPAN(window_buffer.has_value(), get_ctx->span_)
       << "pld.system.get_comm_ctx host lowering requires a window-bound DistributedTensor";
   const std::string handle_var = HandleVarForScope(ScopeForWindowBuffer(*window_buffer));
+  if ((*window_buffer)->memory_source_ == "host") {
+    // Use the engines provisioned on the domain; this accessor also tracks
+    // scalar-only context use for the Host mapping lifetime.
+    return handle_var + ".device_context(" + rank_expr + ")";
+  }
   return handle_var + "[" + rank_expr + "].device_ctx";
 }
 
@@ -1684,6 +2295,31 @@ std::string DistributedCodegen::FormatShapeTuple(const std::vector<ir::ExprPtr>&
   if (shape.size() == 1) oss << ",";
   oss << ")";
   return oss.str();
+}
+
+void DistributedCodegen::EmitWindowCapacityCheck(const ir::CallPtr& call) {
+  EmitWindowCapacityCheck(call->GetType(), call->span_);
+}
+
+void DistributedCodegen::EmitWindowCapacityCheck(const ir::TypePtr& type, const ir::Span& span) {
+  auto dist_type = ir::As<ir::DistributedTensorType>(type);
+  INTERNAL_CHECK_SPAN(dist_type, span)
+      << "Internal error: window capacity check requires a DistributedTensorType";
+  const auto window = dist_type->window_buffer_.value_or(nullptr);
+  // A discarded `pld.window(...)` expression statement is a no-op: the
+  // materialization pass records only live views, so there is nothing to guard.
+  if (!window) return;
+  const auto fit = ir::EvaluateWindowViewFit(*dist_type, *window);
+  INTERNAL_CHECK_SPAN(fit.fit != ir::WindowViewFit::kViolation, span)
+      << "DistributedCodegen: " << ir::DescribeWindowViewFit("", *window, fit);
+  if (fit.fit == ir::WindowViewFit::kFits) return;
+
+  // Validate once where the view is declared, before any consumer. The check
+  // depends only on shape/dtype and logical capacity, not a dispatch rank.
+  emitter_.EmitLine("check_window_capacity(name=\"" + SanitizeName(window->name_hint_) +
+                    "\", shapes=" + FormatShapeTuple(dist_type->shape_) +
+                    ", element_bytes=" + std::to_string(dist_type->dtype_.GetByte()) + ", slot_nbytes=(" +
+                    GetCommSlotSizeAsCode(window->size_) + "))");
 }
 
 // ========================================================================

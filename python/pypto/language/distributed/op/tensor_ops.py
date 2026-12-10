@@ -44,14 +44,14 @@ from collections.abc import Sequence
 from typing import overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
-from pypto.language.typing import IntLike, Ptr
-from pypto.language.typing.tensor import Tensor
+from pypto.language.typing import AsyncEvent, IntLike, Ptr
+from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AtomicType, Call, Expr, ReduceOp
+from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp
 
 from ..typing.distributed_tensor import DistributedTensor
-from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors
+from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
 
 _ALLREDUCE_SIGNAL_MISSING = object()
 
@@ -88,6 +88,17 @@ def _validate_pipeline(pipeline: bool, chunk_rows: int, chunk_cols: int, op_name
             f"{op_name} pipeline=True requires both chunk_rows>0 and chunk_cols>0 "
             f"(got chunk_rows={chunk_rows}, chunk_cols={chunk_cols})"
         )
+
+
+def _validate_core_num(core_num: object, op_name: str) -> int:
+    """Validate a HOST collective ``core_num`` (positive static int, not bool)."""
+    if isinstance(core_num, bool) or not isinstance(core_num, int):
+        raise TypeError(
+            f"{op_name} core_num must be a positive compile-time int, got {type(core_num).__name__}"
+        )
+    if core_num <= 0:
+        raise ValueError(f"{op_name} core_num must be positive, got {core_num}")
+    return core_num
 
 
 def _validate_window_buffer_shape(shape: list[int | Expr]) -> None:
@@ -173,15 +184,29 @@ def _compute_window_buffer_bytes(shape: list[int | Expr], dtype: DataType) -> in
 
 
 @overload
-def alloc_window_buffer(size: IntLike, *, name: str = "") -> Ptr: ...
+def alloc_window_buffer(
+    size: IntLike, *, name: str = "", memory_source: str = "device", init: str | None = None
+) -> Ptr: ...
 
 
 @overload
-def alloc_window_buffer(shape: Sequence[IntLike], *, dtype: DataType, name: str = "") -> Ptr: ...
+def alloc_window_buffer(
+    shape: Sequence[IntLike],
+    *,
+    dtype: DataType,
+    name: str = "",
+    memory_source: str = "device",
+    init: str | None = None,
+) -> Ptr: ...
 
 
 def alloc_window_buffer(  # type: ignore[no-redef]
-    size: IntLike | Sequence[IntLike], *, dtype: DataType | None = None, name: str = ""
+    size: IntLike | Sequence[IntLike],
+    *,
+    dtype: DataType | None = None,
+    name: str = "",
+    memory_source: str = "device",
+    init: str | None = None,
 ) -> Ptr:
     """Declare a per-rank HCCL window-buffer in a comm-domain scope slot.
 
@@ -205,11 +230,21 @@ def alloc_window_buffer(  # type: ignore[no-redef]
     ``window()`` views across loop iterations.
 
     Args:
-        size: (Canonical form) Per-rank allocation size in **bytes**.
-        shape: (Convenience form) Per-rank shape as a sequence of per-dimension
-            sizes — ``int``, DSL ``Scalar``, or raw :class:`ir.Expr`.
+        size: Per-rank allocation. In the **canonical byte form**, the
+            allocation size in bytes — an ``int`` literal, a DSL ``Scalar``,
+            or a raw :class:`ir.Expr`. In the **shape+dtype convenience
+            form**, a ``list`` or ``tuple`` of per-dimension sizes (other
+            sequence types, such as ``range``, are not recognized and fall
+            through to the canonical-form branch); the byte size is then
+            computed automatically as ``product(size) x dtype.get_byte()``
+            and the call normalizes to the canonical byte form.
         dtype: (Convenience form, required) Element data type. Must be
             ``None`` (default) in the canonical byte form.
+        memory_source: Physical backing, "device" (default) or "host". Host domains
+            require A5 TMR and automatically allocate URMA resources for peer access.
+        init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
+            contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
+            Sources are copied only when the domain is created, not on reuse.
         name: Unique buffer identifier. The parser injects this from the LHS
             of the surrounding assignment
             (``buf = pld.tensor.alloc_window_buffer(...)``); users **must not**
@@ -224,9 +259,8 @@ def alloc_window_buffer(  # type: ignore[no-redef]
 
     .. note::
 
-       This function is callable only inside HOST-level orchestration
-       (``level=pl.Level.HOST, role=pl.Role.Orchestrator``). Calling it
-       inside InCore (``type=pl.FunctionType.InCore``) raises a parser error.
+       The parser accepts this call in HOST and CLUSTER_0 orchestration,
+       outside nested InCore and SPMD scopes.
 
     .. seealso::
 
@@ -235,7 +269,7 @@ def alloc_window_buffer(  # type: ignore[no-redef]
 
     Raises:
         ValueError: If ``name`` is empty (the parser must have injected it).
-        ValueError: If ``shape`` is a sequence but ``dtype`` is not provided.
+        ValueError: If ``size`` is a sequence but ``dtype`` is not provided.
         ValueError: If ``size`` is scalar but ``dtype`` is provided.
     """
     if not name:
@@ -252,7 +286,9 @@ def alloc_window_buffer(  # type: ignore[no-redef]
             )
         shape_normalized: list[int | Expr] = _normalize_intlike(size)
         byte_size: int | Expr = _compute_window_buffer_bytes(shape_normalized, dtype)
-        call = _ir_tensor.alloc_window_buffer(_unwrap(byte_size), name=name)
+        call = _ir_tensor.alloc_window_buffer(
+            _unwrap(byte_size), name=name, memory_source=memory_source, init=init
+        )
         return Ptr(expr=call)
 
     if dtype is not None:
@@ -261,7 +297,7 @@ def alloc_window_buffer(  # type: ignore[no-redef]
             "(list / tuple), not a scalar byte size"
         )
 
-    call = _ir_tensor.alloc_window_buffer(_unwrap(size), name=name)
+    call = _ir_tensor.alloc_window_buffer(_unwrap(size), name=name, memory_source=memory_source, init=init)
     return Ptr(expr=call)
 
 
@@ -431,7 +467,7 @@ def put(
             ``Add`` requires an fp32/bf16/fp16/int32/int16/int8 destination —
             TPUT lands its chunks through the same store pipe as ``pl.store``,
             so the hardware atomic-add dtypes apply. A bf16 destination is
-            further Ascend910B (A2/A3) only; on Ascend950 use an fp32 window
+            further Ascend910 (A2/A3) only; on Ascend950 use an fp32 window
             and cast after the reduction.
         chunk_rows: Optional VEC staging-tile row extent (keyword-only,
             ``0`` = full). Sizes the staging tile to a sub-tile of the flattened
@@ -580,6 +616,148 @@ def get(
     )
 
 
+def put_async(
+    dst: DistributedTensor,
+    peer: IntLike,
+    src: Tensor | DistributedTensor,
+    dst_offsets: Sequence[IntLike] | None = None,
+    src_offsets: Sequence[IntLike] | None = None,
+    shape: Sequence[IntLike] | None = None,
+    *,
+    engine: CommEngine = CommEngine.URMA,
+) -> DistributedTensor:
+    """Asynchronously write the local ``src`` into the peer rank's ``dst`` slice.
+
+    ``dst`` must be a window-bound :class:`DistributedTensor`; ``src`` may be
+    a plain :class:`Tensor` or a distributed tensor from another domain.
+    The caller supplies memory accessible to URMA; no registration or staging is added.
+
+    Returns ``dst`` (the result aliases the destination). Returning does **not**
+    mean the transfer completed: completion is owned by the enclosing task and
+    rides the producer ``InOut`` -> consumer ``In`` dependency. The user must
+    pass ``dst`` as an ``InOut`` producer parameter and let a later task consume
+    it as ``In``.
+
+    ``engine`` is a compile-time kwarg; V1 accepts
+    :attr:`pld.CommEngine.URMA` only; other types are rejected before integer
+    conversion. A constant ``peer`` must be non-negative. Offsets and shape,
+    when supplied, must be provided together and describe a contiguous GM
+    range: skip leading singleton transfer dimensions, then require every
+    dimension after the first non-singleton to span its full extent.
+
+    .. warning::
+
+       This dependency gate does not yet enforce completion: task-completion
+       integration (the enclosing task releasing the consumer) is still
+       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
+       this way may run before the transfer lands. Do not rely on this
+       pattern for correctness until that integration ships.
+    """
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async", dst=dst)
+    src_expr = _unwrap(src)
+    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
+    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
+        raise ValueError("pld.tensor.put_async dst_offsets, src_offsets, and shape must be provided together")
+    if not has_region:
+        call = _ir_tensor.put_async(dst_expr, _unwrap(peer), src_expr, engine=engine)
+    else:
+        assert dst_offsets is not None
+        assert src_offsets is not None
+        assert shape is not None
+        call = _ir_tensor.put_async(
+            dst_expr,
+            _unwrap(peer),
+            src_expr,
+            _normalize_intlike(dst_offsets),
+            _normalize_intlike(src_offsets),
+            _normalize_intlike(shape),
+            engine=engine,
+        )
+    return DistributedTensor(expr=call)
+
+
+def get_async_event(
+    dst: TensorT, peer: IntLike, src: DistributedTensor, *, engine: CommEngine = CommEngine.URMA
+) -> tuple[TensorT, AsyncEvent]:
+    """Build a single-peer GET of dense GM views and expose its completion event.
+
+    Use ``pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`` to query
+    availability of the event-returning transfer.
+
+    Args:
+        dst: Local GM destination with the same shape and dtype as src.
+        peer: Rank supplying the data.
+        src: Window-bound source on the remote rank.
+        engine: Communication engine. Currently only URMA is supported.
+
+    Returns:
+        A pair containing an alias of dst and the pending AsyncEvent. Wait for the event before
+        reading dst in this kernel, or defer it to the task.
+    """
+    (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async_event", src=src)
+    call = _ir_tensor.get_async_event(_unwrap(dst), _unwrap(peer), src_expr, engine=engine)
+    return _wrap_async_transfer_result(dst, call)
+
+
+def get_async(
+    dst: TensorT,
+    peer: IntLike,
+    src: DistributedTensor,
+    dst_offsets: Sequence[IntLike] | None = None,
+    src_offsets: Sequence[IntLike] | None = None,
+    shape: Sequence[IntLike] | None = None,
+    *,
+    engine: CommEngine = CommEngine.URMA,
+) -> TensorT:
+    """Asynchronously read the peer rank's ``src`` slice into local ``dst``.
+
+    ``src`` must be a window-bound :class:`DistributedTensor`; ``dst`` may be
+    a plain :class:`Tensor` or a distributed tensor from another domain.
+    The caller supplies memory accessible to URMA; no registration or staging is added.
+
+    Returns ``dst`` (the result aliases the destination). Returning does **not**
+    mean the data has arrived: completion is owned by the enclosing task and
+    rides the producer ``InOut`` -> consumer ``In`` dependency. A local consumer
+    may read the fetched data only after that dependency is released.
+
+    ``engine`` is a compile-time kwarg; V1 accepts
+    :attr:`pld.CommEngine.URMA` only; other types are rejected before integer
+    conversion. A constant ``peer`` must be non-negative. Offsets and shape,
+    when supplied, must be provided together and describe a contiguous GM
+    range: skip leading singleton transfer dimensions, then require every
+    dimension after the first non-singleton to span its full extent.
+
+    .. warning::
+
+       This dependency gate does not yet enforce completion: task-completion
+       integration (the enclosing task releasing the consumer) is still
+       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
+       this way may run before the transfer lands. Do not rely on this
+       pattern for correctness until that integration ships.
+    """
+    (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async", src=src)
+    dst_expr = _unwrap(dst)
+    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
+    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
+        raise ValueError("pld.tensor.get_async dst_offsets, src_offsets, and shape must be provided together")
+    if not has_region:
+        call = _ir_tensor.get_async(dst_expr, _unwrap(peer), src_expr, engine=engine)
+    else:
+        assert dst_offsets is not None
+        assert src_offsets is not None
+        assert shape is not None
+        call = _ir_tensor.get_async(
+            dst_expr,
+            _unwrap(peer),
+            src_expr,
+            _normalize_intlike(dst_offsets),
+            _normalize_intlike(src_offsets),
+            _normalize_intlike(shape),
+            engine=engine,
+        )
+    return dst.__class__(expr=call)
+
+
 @overload
 def allreduce(
     target: DistributedTensor,
@@ -673,7 +851,7 @@ def allreduce(
     counts do not read or store past the end.
 
     See ``docs/en/dev/distributed_ops.md`` and
-    ``docs/en/dev/passes/13-lower_composite_ops.md`` for the mesh partial-valid /
+    ``docs/en/dev/passes/15-lower_composite_ops.md`` for the mesh partial-valid /
     symbolic-extent target constraints (unchanged by this PR).
 
     **Barrier protocol (self-clearing credit barrier):** every call's
@@ -730,8 +908,9 @@ def allreduce(
             (keyword-only). Must be a positive compile-time Python integer and
             may not exceed the configured backend's AIV core count. Defaults to
             1. Multicore is ``mode="mesh"`` only — ``mode="ring"`` requires
-            ``core_num=1``. InCore calls must keep this value at 1 and use an
-            enclosing :func:`pl.spmd` for multi-core execution.
+            ``core_num=1``. InCore calls must keep this value at 1: an InCore
+            collective is single-block, and one inside a multi-block
+            :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` view of ``target`` —
@@ -813,6 +992,7 @@ def broadcast(
     signal: DistributedTensor,
     *,
     root: int,
+    core_num: int = 1,
 ) -> DistributedTensor:
     """Broadcast root rank's data to all ranks.
 
@@ -820,8 +1000,10 @@ def broadcast(
     root's data.  Uses a window-bound INT32 ``signal`` tensor for the
     cross-rank barrier.
 
-    **Signal shape:** host builtins require rank-1 ``[world_size]``. InCore
-    composites take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
+    **Signal shape:** host builtins require rank-1 ``[world_size]`` (only
+    when ``core_num=1``) or rank-2 ``[world_size, signal_stride]`` with
+    ``signal_stride >= core_num`` (one lane per AIV block). InCore composites
+    take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
 
     .. code-block:: python
 
@@ -837,7 +1019,7 @@ def broadcast(
             are ignored on input.
         signal: Window-bound INT32 :class:`pld.DistributedTensor` for the
             cross-rank barrier — rank-1 ``[world_size]`` or rank-2
-            ``[world_size, 1]``.  Reusable across calls — see
+            ``[world_size, signal_stride]``.  Reusable across calls — see
             :func:`allreduce` for the shared barrier protocol.
         root: Root rank index (int, keyword-only).  Must be non-negative.
             On the HOST path with an explicit static device subset, ``root``
@@ -846,14 +1028,22 @@ def broadcast(
             known during ``LowerHostTensorCollectives``.  Not checked at
             compile time for the fully-dynamic "all device" domain, since no
             device count is known there.
+        core_num: Number of AIV blocks used by a HOST broadcast builtin
+            (keyword-only). Must be a positive compile-time Python integer and
+            may not exceed the configured backend's AIV core count. Defaults
+            to 1 (the HOST multi-core path, mirroring allreduce). InCore
+            calls must keep this value at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` view of ``target``.
     """
+    core_num = _validate_core_num(core_num, "pld.tensor.broadcast")
+
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.broadcast", target=target, signal=signal
     )
-    call = _ir_tensor.broadcast(target_expr, signal_expr, root)
+    call = _ir_tensor.broadcast(target_expr, signal_expr, root, core_num=core_num)
     return DistributedTensor(expr=call)
 
 
@@ -861,6 +1051,8 @@ def allgather(
     local_data: Tensor | DistributedTensor,
     target: DistributedTensor,
     signal: DistributedTensor,
+    *,
+    engine: CommEngine = CommEngine.Default,
 ) -> DistributedTensor:
     """All-gather: gather data from all ranks (push-based).
 
@@ -880,17 +1072,24 @@ def allgather(
     ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
     rank count may be dynamic.
 
+    Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
+    and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
+    All operands must be full contiguous windows in one domain; input is
+    ``[1, SIZE]``, target ``[NR, SIZE]``, and signal INT32 ``[NR, 1]``.
+
     Args:
+        engine: ``CommEngine.Default``, ``CommEngine.CCU_SCHED`` or ``CommEngine.CCU_MS``.
+            The CCU engines require CHIP orchestration.
         local_data: This rank's single chunk — ``[1, SIZE]`` :class:`pl.Tensor`
             (InCore) or ``[1, SIZE]`` :class:`pld.DistributedTensor` staging
             window (HOST).  Must differ from ``target``.
         target: :class:`pld.DistributedTensor` ``[NR, SIZE]`` result window.
             After the call, ``target[src, :]`` holds the chunk from rank
             ``src``.
-        signal: Window-bound INT32 :class:`pld.DistributedTensor` barrier
-            tensor — rank-1 ``[world_size]`` or rank-2 ``[world_size, 1]``.
-            Reusable across calls — see :func:`allreduce` for the
-            shared barrier protocol.
+        signal: Required window-bound INT32 :class:`pld.DistributedTensor`.
+            The default engine uses it for the barrier. CCU requires ``[NR, 1]``
+            in the selected mode's domain for task ordering. CCU channels
+            provide the cross-rank handshake.
 
     Returns:
         The ``target`` :class:`pld.DistributedTensor` (window-as-result).
@@ -899,7 +1098,7 @@ def allgather(
         "pld.tensor.allgather", target=target, signal=signal
     )
     input_expr = _unwrap(local_data)
-    call = _ir_tensor.allgather(input_expr, target_expr, signal_expr)
+    call = _ir_tensor.allgather(input_expr, target_expr, signal_expr, engine=engine)
     return DistributedTensor(expr=call)
 
 
@@ -908,6 +1107,7 @@ def reduce_scatter(
     signal: DistributedTensor,
     *,
     op: ReduceOp = ReduceOp.Sum,
+    core_num: int = 1,
 ) -> DistributedTensor:
     """Reduce-scatter: reduce chunks across ranks, one reduced chunk per rank.
 
@@ -919,29 +1119,39 @@ def reduce_scatter(
         data = pld.tensor.reduce_scatter(data, sig, op=pld.ReduceOp.Sum)
         # data[my_rank, 0:SIZE] now holds this rank's reduced chunk.
 
-    **Signal shape:** host builtins require rank-1 ``[world_size]``. InCore
-    composites take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
+    **Signal shape:** host builtins require rank-1 ``[world_size]`` (only
+    when ``core_num=1``) or rank-2 ``[world_size, signal_stride]`` with
+    ``signal_stride >= core_num`` (one lane per AIV block). InCore composites
+    take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
 
     Args:
         target: Window-bound :class:`pld.DistributedTensor` of shape
             [NR, SIZE].  Each rank stages all NR chunks, one per row.
         signal: Window-bound INT32 :class:`pld.DistributedTensor` for
             the cross-rank barrier — rank-1 ``[world_size]`` or rank-2
-            ``[world_size, 1]``.  Reusable across calls (2 credits per
-            call — ready + post-reduce) — see :func:`allreduce` for the
-            shared barrier protocol.
+            ``[world_size, signal_stride]``.  Reusable across calls (2
+            credits per call per lane — ready + post-reduce) — see
+            :func:`allreduce` for the shared barrier protocol.
         op: :class:`pld.ReduceOp` (keyword-only).  ``Sum``, ``Max``, ``Min``,
             or ``Prod`` on the InCore rail; the HOST builtin rail lowers
             ``Sum`` only.
+        core_num: Number of AIV blocks used by a HOST reduce_scatter builtin
+            (keyword-only). Must be a positive compile-time Python integer and
+            may not exceed the configured backend's AIV core count. Defaults
+            to 1 (the HOST multi-core path, mirroring allreduce). InCore
+            calls must keep this value at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` — rank r's row
         [r, 0:SIZE] holds the reduced chunk r.
     """
+    core_num = _validate_core_num(core_num, "pld.tensor.reduce_scatter")
+
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.reduce_scatter", target=target, signal=signal
     )
-    call = _ir_tensor.reduce_scatter(target_expr, signal_expr, op)
+    call = _ir_tensor.reduce_scatter(target_expr, signal_expr, op, core_num=core_num)
     return DistributedTensor(expr=call)
 
 
@@ -1055,21 +1265,30 @@ def all_to_all_v(
     AND finished consuming the previous invocation's receive window; Barrier B
     certifies every peer read this rank's counts and pushed its payload, so
     returning — and restaging counts for the next call — is safe. The InCore
-    composite rail instead publishes ``clamp(send_counts[dest], 0, MAX_RECV)``
-    into peer ``dest``'s ``recv_counts[my_rank, 0]`` via ``pld.system.notify``
-    (Set). Either way, after the call ``recv_counts[src, 0]`` tells this rank
+    composite rail atomically resets its own receive counts and announces
+    readiness to all peers. It then waits for each non-self destination before
+    publishing a positive ``clamp(send_counts[dest], 0, MAX_RECV)`` into that
+    destination's ``recv_counts[my_rank, 0]`` via ``pld.system.notify``
+    (AtomicAdd) and pushing payload; it need not wait for every destination
+    before starting a send. Zero-row destinations retain the receiver's reset
+    count without a publication or payload transfer. A final completion barrier
+    follows. Atomic updates prevent adjacent count cells from
+    clobbering each other through whole-cache-line write-back. Either way,
+    after the call ``recv_counts[src, 0]`` tells this rank
     how many rows ``src`` sent — which is also exactly how many were
     transferred — so use that count to know where to stop reading. This is the
     MPI_Alltoallv recvcounts side. A second call on the same windows must be
     ordered after the first call's local consumer: the receive window is
     overwritten in place.
 
-    The barrier ``signal`` is credit-based, not self-clearing: each call adds
+    The barrier ``signal`` uses self-clearing credits: each call adds
     +1 per round to every peer's slot (wait thresholds 1, then 2) and subtracts
     2 per local slot at the end — never a reset, and never "wait for 1 twice" —
     so back-to-back calls on the same buffer stay ordered. Zero-initialise it
-    once and do not reset it. Calls nested in ``for``/``while`` loops are still
-    rejected by the compiler.
+    once and do not reset it. InCore calls inside ``for``/``while`` loops are
+    supported when every rank executes the same collective sequence. HOST
+    orchestrators reject such loops because loop-carried comm-domain window
+    lifetime management is not modeled.
 
     Args:
         input: Flat 2D Tensor or DistributedTensor [NR*MAX_RECV, SIZE] with
@@ -1121,16 +1340,67 @@ def all_to_all_v(
     return DistributedTensor(expr=call)
 
 
+def indexed_all_to_all_v(
+    input: Tensor | DistributedTensor,
+    target: DistributedTensor,
+    signal: DistributedTensor,
+    send_counts: DistributedTensor,
+    recv_counts: Tensor | DistributedTensor,
+    index: Tensor | DistributedTensor,
+    *,
+    core_num: IntLike = 1,
+) -> DistributedTensor:
+    """Exchange indexed rows on A5 URMA using one AIV writer per destination.
+
+    Input is [Nmax,H], index is INT32 [P,C], target is [P*C,H]. Each
+    destination receives the selected input rows in index order, in its
+    source-rank partition. Counts must be in [0,C]; valid indices must be
+    in [0,Nmax). Duplicate indices are allowed; unused tails are untouched.
+    Only L2 orchestration is supported. L2 accepts local input
+    and index tensors, and a local recv_counts output. Payload is FP32 or
+    INT8; HOST and InCore are unsupported. Self uses MTE, remote peers use URMA.
+    Signal is INT32 [P,S], S >= core_num, zero-initialized once.
+    Signal, send_counts and recv_counts must use pairwise distinct buffers.
+    All ranks use the same positive core_num and collective order. All AIVs share local
+    copies between remote submission and completion waits; AIVs beyond P
+    do not submit URMA work. Reuse must follow
+    the previous receive-window consumer. Completion is a task dependency,
+    not a CPU synchronization or asynchronous issue-only handle.
+    Callers must order exchanges sharing URMA queues: reuse the same InOut
+    signal or establish an explicit task dependency when signals differ.
+    """
+    target_expr, signal_expr, counts_expr = _unwrap_distributed_tensors(
+        "pld.tensor.indexed_all_to_all_v",
+        target=target,
+        signal=signal,
+        send_counts=send_counts,
+    )
+    call = _ir_tensor.indexed_all_to_all_v(
+        _unwrap(input),
+        target_expr,
+        signal_expr,
+        counts_expr,
+        _unwrap(recv_counts),
+        _unwrap(index),
+        _unwrap(core_num),
+    )
+    return DistributedTensor(expr=call)
+
+
 __all__ = [
     "all_to_all",
     "all_to_all_v",
+    "indexed_all_to_all_v",
     "alloc_window_buffer",
     "allgather",
     "allreduce",
     "barrier",
     "broadcast",
     "get",
+    "get_async",
+    "get_async_event",
     "put",
+    "put_async",
     "remote_store",
     "reduce_scatter",
     "window",

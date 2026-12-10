@@ -13,9 +13,13 @@ import importlib
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -25,17 +29,24 @@ import pytest
 from pypto import CacheConfig, cache_stats, ir, passes
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._identity import ToolchainIdentity, digest_record
+from pypto.backend import BackendType
+from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.compiled_program import _COMPILED_META_SCHEMA, CompiledProgram
-from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram
+from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram, DistributedConfig
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+from pypto.jit._persistent import JITArtifactStore
+from pypto.jit._toolchain import identified_sdk_roots
 from pypto.jit.artifact_cache import ArtifactStore, BuildDisposition, LookupStatus
-from pypto.runtime import RunConfig, _prebuilt
+from pypto.runtime import ExecutionMode, RunConfig, _prebuilt, pto_isa
 from pypto.runtime._artifact_runtime import ArtifactRuntime, bind_artifact, restore_artifact
 from pypto.runtime._artifact_sources import (
     UnsupportedArtifactInput,
+    _package_external,
     package_generated_sources,
     read_kernel_config,
+    resolve_sdk_include_dir,
+    validate_generated_sources,
 )
 from pypto.runtime.distributed_runner import (
     _assemble_chip_callables,
@@ -88,14 +99,22 @@ def _chip(root: Path) -> None:
     )
 
 
-def _generated(root: Path, kind: BuildKind) -> None:
+def _generated(
+    root: Path,
+    kind: BuildKind,
+    platform: str = "a2a3sim",
+    *,
+    distributed_config: DistributedConfig | None = None,
+) -> None:
     meta: dict[str, Any] = dict(
         schema=_COMPILED_META_SCHEMA,
         supported_execution_modes=["program"],
         params=[],
+        lowered_params=[],
+        return_aliases=[],
         num_return_types=0,
-        platform="a2a3sim",
-        backend_type="Ascend910B",
+        platform=platform,
+        backend_type="Ascend910",
     )
     if kind is BuildKind.SINGLE_CHIP:
         _chip(root)
@@ -105,11 +124,9 @@ def _generated(root: Path, kind: BuildKind) -> None:
             _chip(root / "next_levels" / name)
         meta.update(
             schema=_META_SCHEMA,
-            distributed_config=dict(
-                device_ids=[0, 1],
-                num_sub_workers=0,
-                runtime="test_runtime",
-                aicpu_thread_num=2,
+            distributed_config=asdict(
+                distributed_config
+                or DistributedConfig(device_ids=[0, 1], runtime="test_runtime", aicpu_thread_num=2)
             ),
         )
         _write(root / "distributed_meta.json", json.dumps(meta))
@@ -140,6 +157,7 @@ def fake_runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "simpler", simpler)
     monkeypatch.setitem(sys.modules, "simpler.task_interface", task_interface)
     monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", task_interface)
+    monkeypatch.setitem(sys.modules, "_task_interface", task_interface)
     runner: Any = ModuleType("pypto.runtime.device_runner")
     runner.register_callable_identity = Mock()
     monkeypatch.setattr("pypto.runtime._callable_identity.register_callable_identity", Mock())
@@ -168,6 +186,12 @@ def _publish(tmp_path, kind):
     result = store.get_or_build(_key(), _spec(kind), lambda root: _generated(root, kind))
     assert result.disposition is BuildDisposition.PUBLISHED and result.handle is not None
     return store, result.handle
+
+
+def test_single_chip_restore_rejects_distributed_config(tmp_path):
+    store, handle = _publish(tmp_path, BuildKind.SINGLE_CHIP)
+    with pytest.raises(ValueError, match="distributed_config is only valid for distributed artifacts"):
+        restore_artifact(store, handle, tmp_path / "runs", distributed_config=DistributedConfig())
 
 
 @pytest.mark.parametrize("kind", list(BuildKind))
@@ -283,6 +307,24 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
     fake_runtime.interface.ChipCallable.build.assert_not_called()
 
 
+def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
+    """Schema 3 rejects binaries for the retired A5 scheduler even when their
+    manifest records the current runtime name, ``host_build_graph``.
+    """
+    _chip(tmp_path)
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
+    manifest = tmp_path / _prebuilt.BINARY_MANIFEST
+    data = json.loads(manifest.read_text())
+    data["schema"] = 2
+    data["runtime_name"] = "host_build_graph"
+    data["runtime_config"]["runtime"] = "host_build_graph"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="[Rr]ebuild"):
+        _prebuilt.load_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+
 def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
@@ -292,6 +334,29 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
     manifest.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="all chip"):
         _prebuilt.load_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+@pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
+def test_pre_entry_validation_prebuilt_rejected_before_callable(
+    tmp_path, fake_runtime, platform, legacy_manifest
+):
+    """A byte-authenticated legacy READY artifact has no entry-validation proof."""
+    kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
+    _generated(tmp_path, kind)
+    _prebuilt.prepare_prebuilt(tmp_path, platform, kind)
+    # Control: new manifests are loadable, including distributed children.
+    assert _prebuilt.read_prebuilt(tmp_path, platform, kind)
+    root = tmp_path / "next_levels/left" if legacy_manifest == "child" else tmp_path
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    data = json.loads(manifest.read_text())
+    data["schema"] = 1
+    manifest.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="[Rr]ebuild"):
+        _prebuilt.load_prebuilt(tmp_path, platform, kind)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
     fake_runtime.interface.ChipCallable.build.assert_not_called()
 
 
@@ -391,6 +456,502 @@ def test_extern_packaging_preserves_nested_includes_after_relocation(tmp_path, f
     _prebuilt.prepare_prebuilt(relocated, "a2a3sim", BuildKind.SINGLE_CHIP)
 
 
+@pytest.fixture
+def cann_root(tmp_path, monkeypatch):
+    root = tmp_path / "toolkits/cann-9.3.0"
+    arch = root / "aarch64-linux"
+    _write(arch / "ascend_toolkit_install.info", "innerversion=build1\n")
+    _write(arch / "asc/sdk.h", '#ifdef SOME_STUB\n#include "stub_def.h"\n#endif\n')
+    (root / "asc").symlink_to("aarch64-linux/asc")
+    (root.parent / "latest").symlink_to(root)
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(root))
+    return root
+
+
+def _configure_extern(directory, source, includes):
+    with (directory / "kernel_config.py").open("a") as stream:
+        stream.write(
+            f"\nKERNELS[0].update(external=True, source={str(source)!r}, "
+            f"extra_include_dirs={list(map(str, includes))!r})\n"
+        )
+
+
+@pytest.mark.parametrize("home", ["root", "arch", "alias"])
+def test_sdk_includes_survive_relocation_in_compiler_order(
+    tmp_path, fake_runtime, cann_root, monkeypatch, home
+):
+    homes = {"root": cann_root, "arch": cann_root / "aarch64-linux", "alias": cann_root.parent / "latest"}
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(homes[home]))
+    workspace = tmp_path / "workspace"
+    _write(workspace / "src/kernel.cpp", '#include <first.h>\n#include "sdk.h"\n#include <sdk.h>\n')
+    _write(workspace / "first/first.h", '#include "last.h"')
+    _write(workspace / "last/last.h", "// local header")
+    alias = tmp_path / "user-home"
+    alias.symlink_to(workspace)
+    root = tmp_path / "generated"
+    _chip(root)
+    includes = [alias / "first", cann_root / "asc", alias / "last"]
+    _configure_extern(root, alias / "src/kernel.cpp", includes)
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    assert {p.name for p in (root / "extern").rglob("*") if p.is_file()} == {
+        "kernel.cpp",
+        "first.h",
+        "last.h",
+    }
+    ref = {"sdk": "cann", "relpath": "aarch64-linux/asc"}
+    assert json.loads((root / "kernel_config.json").read_bytes())["kernels"][0]["extra_include_dirs"] == [
+        "extern/0/first",
+        ref,
+        "extern/0/last",
+    ]
+    relocated = root.rename(tmp_path / "relocated")
+    shutil.rmtree(workspace)
+    validate_generated_sources(relocated, BuildKind.SINGLE_CHIP)
+    roots = identified_sdk_roots()
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path / "unavailable"))
+    validate_generated_sources(relocated, BuildKind.SINGLE_CHIP, sdk_roots=roots)
+    config = read_kernel_config(relocated / "kernel_config.py", sdk_roots=roots)
+    assert config.KERNELS[0]["extra_include_dirs"] == [
+        str(relocated / "extern/0/first"),
+        str(cann_root / ref["relpath"]),
+        str(relocated / "extern/0/last"),
+    ]
+
+
+@pytest.mark.parametrize("include", ["#include <sdk.h>", '#include "sdk.h"'], ids=["angle", "quoted"])
+def test_sdk_header_shadows_later_local_header(tmp_path, cann_root, include):
+    source = tmp_path / "kernel.cpp"
+    local_shadow = tmp_path / "local_shadow"
+    artifact = tmp_path / "artifact"
+    _write(source, include)
+    # Traversing the shadowed local header would fail on its quoted include.
+    _write(local_shadow / "sdk.h", '#include "missing.h"')
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc"), str(local_shadow)]}
+
+    _package_external(artifact, kernel, 0)
+
+    assert not list(artifact.rglob("sdk.h"))
+
+
+def test_local_header_shadows_later_sdk_header(tmp_path, cann_root):
+    source = tmp_path / "kernel.cpp"
+    local_first = tmp_path / "local_first"
+    artifact = tmp_path / "artifact"
+    _write(source, "#include <sdk.h>")
+    _write(local_first / "sdk.h", "// local header")
+    kernel = {"source": str(source), "extra_include_dirs": [str(local_first), str(cann_root / "asc")]}
+
+    _package_external(artifact, kernel, 0)
+
+    assert (artifact / "extern/0/local_first/sdk.h").read_text() == "// local header"
+
+
+def test_escaping_sdk_header_prevents_local_fallback(tmp_path, cann_root):
+    source = tmp_path / "kernel.cpp"
+    local_fallback = tmp_path / "local_fallback"
+    outside_header = tmp_path / "outside.h"
+    _write(source, "#include <sdk.h>")
+    _write(local_fallback / "sdk.h", "// local header")
+    _write(outside_header, "// outside the SDK")
+    sdk_header = cann_root / "asc/sdk.h"
+    sdk_header.unlink()
+    sdk_header.symlink_to(outside_header)
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc"), str(local_fallback)]}
+
+    with pytest.raises(UnsupportedArtifactInput, match="Extern include escapes the SDK directory"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+
+
+@pytest.mark.parametrize(
+    "damage", ["outside", "missing_json", "wrong_position", "traversal", "version", "missing_sdk_versions"]
+)
+def test_sdk_validation_requires_matching_reference(tmp_path, fake_runtime, cann_root, damage):
+    root = tmp_path / "artifact"
+    _chip(root)
+    _configure_extern(root, root / "kernels/kernel.cpp", [tmp_path, cann_root / "asc"])
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    metadata = root / "kernel_config.json"
+    record = json.loads(metadata.read_bytes())
+    if damage == "missing_json":
+        metadata.unlink()
+    elif damage == "outside":
+        with (root / "kernel_config.py").open("a") as stream:
+            stream.write(f"\nKERNELS[0]['extra_include_dirs'][1] = {str(cann_root.parent)!r}\n")
+    elif damage == "wrong_position":
+        record["kernels"][0]["extra_include_dirs"].reverse()
+        metadata.write_text(json.dumps(record))
+    elif damage == "traversal":
+        record["kernels"][0]["extra_include_dirs"][1]["relpath"] = "aarch64-linux/../asc"
+        metadata.write_text(json.dumps(record))
+    elif damage == "missing_sdk_versions":
+        del record["sdk_versions"]
+        metadata.write_text(json.dumps(record))
+    else:
+        (cann_root / "aarch64-linux/ascend_toolkit_install.info").write_text("innerversion=build2\n")
+    with pytest.raises(
+        ValueError,
+        match="outside the artifact|Invalid SDK include reference|SDK version changed|sdk_versions",
+    ):
+        validate_generated_sources(root, BuildKind.SINGLE_CHIP)
+
+
+@pytest.mark.parametrize(
+    ("with_sdk_ref", "versions", "error"),
+    [
+        (True, {}, "sdk_versions.*missing.*cann"),
+        (True, {"pto_isa": "revision"}, "sdk_versions.*missing.*cann"),
+        (True, None, "sdk_versions.*strings"),
+        (True, [], "sdk_versions.*strings"),
+        (True, {"cann": 1}, "sdk_versions.*strings"),
+        (False, [], "sdk_versions.*strings"),
+    ],
+)
+def test_sdk_validation_rejects_invalid_versions(
+    tmp_path, fake_runtime, cann_root, with_sdk_ref, versions, error
+):
+    _chip(tmp_path)
+    if with_sdk_ref:
+        _configure_extern(tmp_path, tmp_path / "kernels/kernel.cpp", [cann_root / "asc"])
+    package_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    metadata = tmp_path / "kernel_config.json"
+    record = json.loads(metadata.read_bytes())
+    record["sdk_versions"] = versions
+    metadata.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match=error):
+        validate_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+
+
+@pytest.mark.parametrize("inside_sdk", [True, False], ids=["sibling-directory", "outside-sdk"])
+def test_sdk_header_symlink_is_bounded_by_installation_root(tmp_path, cann_root, inside_sdk):
+    include = cann_root / "asc/include/tiling/reglu"
+    include.mkdir(parents=True)
+    target = "../../adv_api/activation/reglu_tiling.h" if inside_sdk else str(tmp_path / "outside.h")
+    _write(include / target, '#include "stub_def.h"')
+    (include / "reglu_tiling.h").symlink_to(target)
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(source, '#include "reglu_tiling.h"')
+    kernel = {"source": str(source), "extra_include_dirs": [str(include)]}
+    artifact = tmp_path / "artifact"
+    if inside_sdk:
+        _package_external(artifact, kernel, 0)
+        assert [p.name for p in artifact.rglob("*") if p.is_file()] == ["kernel.cpp"]
+    else:
+        with pytest.raises(UnsupportedArtifactInput, match="escapes the SDK"):
+            _package_external(artifact, kernel, 0)
+
+
+def test_sdk_packaging_fails_closed_on_missing_or_escaping_headers(tmp_path, cann_root):
+    source = tmp_path / "workspace/src/kernel.cpp"
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc")]}
+    _write(source, '#include "missing_local.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Unresolved local extern include"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    _write(tmp_path / "outside.h", "// outside SDK")
+    source.write_text('#include "../../../../outside.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="escapes the SDK directory"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    (source.parent / "link.h").symlink_to(tmp_path / "outside.h")
+    source.write_text('#include "link.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Symbolic links"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    source.write_text('#include "sdk.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Symbolic links"):
+        _package_external(tmp_path / "artifact", kernel, 0, sdk_roots={})
+    _package_external(tmp_path / "artifact", kernel, 0)
+    assert kernel["extra_include_dirs"] == [{"sdk": "cann", "relpath": "aarch64-linux/asc"}]
+
+
+@pytest.mark.parametrize(
+    "relpath", ["/tmp", "a/../b", "", "a//b", "a/.", "./a", "a/", "a\\b", "a\x00b", None]
+)
+def test_sdk_include_relpath_must_be_canonical(cann_root, relpath):
+    with pytest.raises(ValueError, match="Invalid SDK include reference"):
+        resolve_sdk_include_dir("cann", relpath)
+
+
+def test_sdk_directory_must_exist_inside_identified_root(cann_root):
+    (cann_root / "escape").symlink_to(cann_root.parent)
+    for name in ("escape", "missing", "aarch64-linux/asc/sdk.h"):
+        with pytest.raises(ValueError, match="SDK include directory"):
+            resolve_sdk_include_dir("cann", name)
+    with pytest.raises(ValueError, match="Invalid SDK include reference"):
+        resolve_sdk_include_dir("unknown", ".")
+    assert resolve_sdk_include_dir("cann", ".") == str(cann_root)
+
+
+@pytest.mark.parametrize("layout", ["wheel", "source"])
+@pytest.mark.parametrize("with_target", [True, False], ids=["target-scoped", "standalone"])
+def test_implicit_simpler_runtime_quoted_includes_are_not_copied(tmp_path, monkeypatch, layout, with_target):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    if layout == "wheel":
+        setup_root = tmp_path / "site-packages/simpler_setup"
+        runtime_root = setup_root / "_assets"
+    else:
+        runtime_root = tmp_path / "runtime"
+        setup_root = runtime_root / "simpler_setup"
+
+    _write(setup_root / "__init__.py", "")
+    _write(setup_root / "incore/pipe_sync.h", '#include "internal_missing.h"\n')
+    rt_dir = runtime_root / "src/a2a3/runtime/tensormap_and_ringbuffer"
+    _write(rt_dir / "runtime/tensor.h", '#include "task_interface/tensor.h"\n#include "missing_impl.h"\n')
+    _write(rt_dir / "common/intrinsic.h", '#include "common/dma_workspace.h"\n')
+    monkeypatch.setitem(
+        sys.modules, "simpler_setup", SimpleNamespace(__file__=str(setup_root / "__init__.py"))
+    )
+
+    if with_target:
+        fake_compiler = SimpleNamespace(
+            project_root=runtime_root,
+            get_incore_include_dirs=lambda: [str(setup_root / "incore")],
+            get_kernel_include_dirs=lambda name: [str(rt_dir / "runtime"), str(rt_dir / "common")],
+        )
+        monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: fake_compiler)
+
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(
+        source,
+        '#include "tensor.h"\n#include "intrinsic.h"\n#include "pipe_sync.h"\n#include "local_helper.h"\n',
+    )
+    _write(tmp_path / "workspace/local_helper.h", "// local helper\n")
+    artifact = tmp_path / "artifact"
+    kernel = {"source": str(source), "extra_include_dirs": []}
+
+    if with_target:
+        _package_external(
+            artifact,
+            kernel,
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+    else:
+        _package_external(artifact, kernel, 0, sdk_roots={})
+
+    packaged = sorted(p.name for p in artifact.rglob("*") if p.is_file())
+    assert packaged == ["kernel.cpp", "local_helper.h"]
+    assert kernel["extra_include_dirs"] == []
+
+
+def test_implicit_runtime_include_precedence_and_containment(tmp_path, monkeypatch):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    runtime_root = tmp_path / "runtime"
+    setup_root = runtime_root / "simpler_setup"
+    _write(setup_root / "__init__.py", "")
+    rt_inc = runtime_root / "src/a2a3/runtime/tensormap_and_ringbuffer/runtime"
+    _write(rt_inc / "tensor.h", '#include "internal_only.h"\n')
+    monkeypatch.setitem(
+        sys.modules, "simpler_setup", SimpleNamespace(__file__=str(setup_root / "__init__.py"))
+    )
+    fake_compiler = SimpleNamespace(
+        project_root=runtime_root,
+        get_incore_include_dirs=lambda: [],
+        get_kernel_include_dirs=lambda name: [str(rt_inc)],
+    )
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: fake_compiler)
+
+    # 1. Implicit Simpler include shadows extra_include_dirs (matching KernelCompiler.compile_incore).
+    shadow_dir = tmp_path / "extra_shadow"
+    _write(shadow_dir / "tensor.h", '#include "must_not_visit.h"\n')
+    source = tmp_path / "work1/kernel.cpp"
+    _write(source, '#include "tensor.h"\n')
+    artifact1 = tmp_path / "artifact1"
+    _package_external(
+        artifact1,
+        {"source": str(source), "extra_include_dirs": [str(shadow_dir)]},
+        0,
+        sdk_roots={},
+        platform="a2a3",
+        runtime_name="tensormap_and_ringbuffer",
+    )
+    assert not list(artifact1.rglob("tensor.h"))
+
+    # 2. Local sibling next to source still wins over implicit Simpler include for quoted #include.
+    source2 = tmp_path / "work2/kernel.cpp"
+    _write(source2, '#include "tensor.h"\n')
+    _write(source2.parent / "tensor.h", "// local sibling\n")
+    artifact2 = tmp_path / "artifact2"
+    _package_external(
+        artifact2,
+        {"source": str(source2), "extra_include_dirs": []},
+        0,
+        sdk_roots={},
+        platform="a2a3",
+        runtime_name="tensormap_and_ringbuffer",
+    )
+    assert (artifact2 / "extern/0/tensor.h").read_text() == "// local sibling\n"
+
+    # 3. Escaping symlink inside implicit Simpler include dir fails closed.
+    outside = tmp_path / "outside.h"
+    _write(outside, "// outside runtime\n")
+    (rt_inc / "escaped.h").symlink_to(outside)
+    source3 = tmp_path / "work3/kernel.cpp"
+    _write(source3, '#include "escaped.h"\n')
+    with pytest.raises(UnsupportedArtifactInput, match="Extern include escapes the SDK directory"):
+        _package_external(
+            tmp_path / "artifact3",
+            {"source": str(source3), "extra_include_dirs": []},
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+
+    # 4. Truly missing quoted include still fails closed.
+    source4 = tmp_path / "work4/kernel.cpp"
+    _write(source4, '#include "does_not_exist.h"\n')
+    with pytest.raises(UnsupportedArtifactInput, match="Unresolved local extern include"):
+        _package_external(
+            tmp_path / "artifact4",
+            {"source": str(source4), "extra_include_dirs": []},
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+
+
+def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_path, monkeypatch):
+    from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    assert implicit_extern_include_dirs() == ()
+    assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
+
+    isa_root = tmp_path / "pto-isa"
+    (isa_root / "include/pto").mkdir(parents=True)
+    dirs = implicit_extern_include_dirs(sdk_roots={"pto_isa": SdkRoot(isa_root.resolve(), "rev1")})
+    assert dirs == (
+        ((isa_root / "include").resolve(), isa_root.resolve()),
+        ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+    )
+
+
+def test_sdk_discovery_prefers_selected_compiler_and_bounds_path_lookup(cann_root, monkeypatch):
+    ccec = cann_root / "tools/bisheng_compiler/bin/ccec"
+    _write(ccec, "")
+    compiler = SimpleNamespace(sdk=SimpleNamespace(ccec=SimpleNamespace(cxx_path=str(ccec))))
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(cann_root / "missing"))
+    assert identified_sdk_roots(compiler)["cann"].root == cann_root
+    monkeypatch.delenv("ASCEND_HOME_PATH")
+    which = Mock(return_value=str(ccec))
+    monkeypatch.setattr(shutil, "which", which)
+    assert "cann" not in identified_sdk_roots()
+    which.assert_not_called()
+    assert resolve_sdk_include_dir("cann", ".") == str(cann_root)
+    which.assert_called_once_with("ccec")
+
+
+def test_pinned_isa_discovery_only_resolves_an_explicit_artifact_ref(tmp_path, monkeypatch, fake_runtime):
+    root = tmp_path / "isa"
+    _write(root / "include/pto.h", '#include "unavailable.h"')
+    calls = Mock(return_value=str(root))
+    cached = lru_cache(maxsize=1)(calls)
+    monkeypatch.setattr(pto_isa, "_resolve_pinned_pto_isa_root", cached)
+    ensure = Mock(side_effect=cached)
+    monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", ensure)
+    module = SimpleNamespace(read_pto_isa_pin=lambda: "abcd" * 10)
+    monkeypatch.setitem(sys.modules, "simpler_setup.pto_isa", module)
+    assert "pto_isa" not in identified_sdk_roots()
+    calls.assert_not_called()
+    assert resolve_sdk_include_dir("pto_isa", "include") == str(root / "include")
+    ensure.assert_called_once_with()
+    ensure.reset_mock()
+    source = tmp_path / "src/kernel.cpp"
+    _write(source, '#include "pto.h"')
+    artifact = tmp_path / "generated"
+    _chip(artifact)
+    _configure_extern(artifact, source, [root / "include"])
+    package_generated_sources(artifact, BuildKind.SINGLE_CHIP)
+    ensure.assert_not_called()
+    record = json.loads((artifact / "kernel_config.json").read_bytes())
+    assert record["kernels"][0]["extra_include_dirs"] == [{"sdk": "pto_isa", "relpath": "include"}]
+    assert record["sdk_versions"] == {"pto_isa": "abcd" * 10}
+    validate_generated_sources(artifact, BuildKind.SINGLE_CHIP)
+    calls.assert_called_once_with()
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
+def test_sdk_aliases_share_ready_hits_and_version_changes_rebuild(
+    tmp_path, fake_runtime, cann_root, monkeypatch, platform
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setattr("pypto.jit._persistent.capture_toolchain", lambda *args: _key().environment)
+    builds = []
+    source = tmp_path / "kernel.cpp"
+    source.write_text('#include "sdk.h"\n#include <local.h>')
+    local = tmp_path / "include"
+    _write(local / "local.h", "// app header")
+    sdk_header = cann_root / "aarch64-linux/asc/sdk.h"
+    original_open = Path.open
+
+    def checked_open(path, *args, **kwargs):
+        assert path != sdk_header, "cache lookup or packaging read an SDK header"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    monkeypatch.setattr(
+        pto_isa, "ensure_pto_isa_root", Mock(side_effect=AssertionError("unexpected checkout"))
+    )
+
+    def make_entry(include):
+        @pl.jit.extern(source=source, include_dirs=[local, include])
+        def extern(): ...
+
+        @pl.jit
+        def kernel():
+            extern()
+
+        def compile_(*args, **kwargs):
+            directory = Path(kwargs["output_dir"])
+            _generated(directory, BuildKind.SINGLE_CHIP, platform)
+            builds.append(directory)
+            _configure_extern(directory, source, [local, include])
+            return CompiledProgram.from_dir(directory)
+
+        monkeypatch.setattr(kernel, "_compile", compile_)
+        return kernel
+
+    alias = make_entry(cann_root / "asc")
+    real = make_entry(sdk_header.parent)
+    initial_digest = alias._persistent_source_digest()
+    assert real._persistent_source_digest() == initial_digest
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.SIM if platform == "a2a3sim" else ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+    )
+    with passes.PassContext([]):
+        alias.warmup(config=config)
+        before = cache_stats()
+        assert real.warmup(config=config).program is None
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        assert len(builds) == 1
+        (cann_root / "aarch64-linux/ascend_toolkit_install.info").write_text("innerversion=build2\n")
+        assert real._persistent_source_digest() != initial_digest
+        real.compile(config=config)
+        assert len(builds) == 2
+        (local / "local.h").write_text("// updated app header")
+        real.compile(config=config)
+        assert len(builds) == 3
+
+
+def test_ordinary_jit_never_discovers_extern_sdks(tmp_path, automatic_jit_case, monkeypatch):
+    kernel, _ = automatic_jit_case
+    unexpected = Mock(side_effect=AssertionError("unexpected SDK discovery"))
+    monkeypatch.setattr("pypto.jit.decorator.identified_sdk_roots", unexpected)
+    monkeypatch.setattr("pypto.runtime._artifact_sources.identified_sdk_roots", unexpected)
+    config = RunConfig(cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"))
+    with passes.PassContext([]):
+        kernel.warmup(config=config)
+        kernel._artifact_objects.clear()
+        kernel.warmup(config=config)
+    unexpected.assert_not_called()
+
+
 @pytest.mark.parametrize("include", ["#include HEADER", '#include "/outside.h"', '#include "missing.h"'])
 def test_unsupported_extern_include_fails_closed(tmp_path, fake_runtime, include):
     _chip(tmp_path)
@@ -460,15 +1021,185 @@ def test_ready_diagnostic_labels_do_not_execute_config(tmp_path, fake_runtime, m
     assert not list((tmp_path / "ready").rglob("*.pyc"))
 
 
-def test_ready_spec_enumerates_all_child_binaries(tmp_path, fake_runtime):
+def test_prebuilt_preserves_editable_runtime_source_guard(tmp_path, fake_runtime, monkeypatch):
+    source = tmp_path / "runtime/python/simpler/__init__.py"
+    source.parent.mkdir(parents=True)
+    (tmp_path / "runtime/.git").write_text("gitdir: elsewhere")
+    monkeypatch.setattr(sys.modules["simpler"], "__file__", str(source), raising=False)
+    original = _prebuilt.importlib.import_module
+
+    def import_module(name):
+        if name == "simpler.task_interface":
+            raise ImportError("runtime source/binary revision mismatch")
+        return original(name)
+
+    monkeypatch.setattr(_prebuilt.importlib, "import_module", import_module)
+    with pytest.raises(ImportError, match="revision mismatch"):
+        _prebuilt._native_callable_interface()
+
+
+def test_ready_spec_uses_packaged_json_without_executing_python(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.SINGLE_CHIP)
+    package_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    expected = _prebuilt.ready_spec(tmp_path, _spec(BuildKind.SINGLE_CHIP))
+    monkeypatch.setattr(
+        "pypto.runtime._artifact_sources.read_kernel_config",
+        Mock(side_effect=AssertionError("READY must not execute kernel_config.py")),
+    )
+    assert _prebuilt.ready_spec(tmp_path, _spec(BuildKind.SINGLE_CHIP)) == expected
+
+
+@pytest.mark.parametrize("hint", [b"[" * 2000 + b"0" + b"]" * 2000, b"\xff"])
+def test_invalid_ready_hint_falls_back_to_generated_lookup(tmp_path, hint):
+    store = JITArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+    key, generated = _key(), _spec()
+    slot = store._slot(key, generated)
+    slot.mkdir(parents=True)
+    (slot / "kernel_config.py").write_text("KERNELS = []\n")
+    (slot / "kernel_config.json").write_bytes(hint)
+    assert store.lookup_ready(key, generated).status is LookupStatus.MISS
+
+
+@pytest.mark.parametrize("kind", list(BuildKind))
+@pytest.mark.parametrize("damage", ["removed", "invalid_json"])
+def test_readonly_ready_hit_survives_generated_slot_loss(tmp_path, fake_runtime, kind, damage):
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+
+    def packaged(root):
+        _generated(root, kind)
+        package_generated_sources(root, kind)
+
+    published = store.get_or_build(_key(), _spec(kind), packaged)
+    assert published.handle is not None
+    generated = published.handle
+    runtime = ArtifactRuntime(store, generated, "a2a3sim", tmp_path / "run")
+    runtime.load()
+    assert runtime.handle.spec.state is ArtifactState.BINARY_READY
+    if damage == "removed":
+        shutil.rmtree(generated.directory)
+    else:
+        chip = (
+            generated.directory if kind is BuildKind.SINGLE_CHIP else generated.directory / "next_levels/left"
+        )
+        (chip / "kernel_config.json").write_bytes(b"\xff")
+
+    readonly = JITArtifactStore(store.root, readonly=True)
+    fake_runtime.runner._compile_and_assemble.side_effect = AssertionError("unexpected compilation")
+    hit = readonly.lookup_ready(generated.key, generated.spec)
+    assert hit.status is LookupStatus.HIT and hit.handle is not None and hit.manifest is not None
+    assert hit.handle.directory == runtime.handle.directory
+    restored = restore_artifact(
+        readonly, hit.handle, tmp_path / "readonly-run", _validated_manifest=hit.manifest
+    )
+    assert restored.program is None
+    assert restored._artifact_runtime.load()
+    assert not (tmp_path / "readonly-run").exists()
+
+
+def test_orphan_ready_rejects_ambiguous_valid_stages(tmp_path, fake_runtime):
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+    kind = BuildKind.DISTRIBUTED
+
+    def packaged(root):
+        _generated(root, kind)
+        package_generated_sources(root, kind)
+
+    published = store.get_or_build(_key(), _spec(kind), packaged)
+    assert published.handle is not None
+    generated = published.handle
+    runtime = ArtifactRuntime(store, generated, "a2a3sim", tmp_path / "run")
+    runtime.load()
+    first_ready = runtime.handle.directory
+    alternative = tmp_path / "alternative"
+    shutil.copytree(first_ready, alternative)
+    (alternative / "artifact_manifest.json").unlink()
+    # Binary count no longer changes the READY contract. Different chip sets
+    # still produce distinct stages under one key and must remain ambiguous.
+    shutil.copytree(alternative / "next_levels/left", alternative / "next_levels/extra")
+    metadata = json.loads((alternative / "distributed_meta.json").read_text())
+    metadata["distributed_config"]["device_ids"].append(2)
+    (alternative / "distributed_meta.json").write_text(json.dumps(metadata))
+    binary = json.loads((alternative / "binary_manifest.json").read_text())
+    binary["chips"].append("extra")
+    (alternative / "binary_manifest.json").write_text(json.dumps(binary))
+    second_spec = _prebuilt.ready_spec(alternative, generated.spec, metadata_only=True)
+    assert second_spec != runtime.handle.spec
+    second_ready = store.get_or_build(
+        generated.key, second_spec, lambda root: shutil.copytree(alternative, root, dirs_exist_ok=True)
+    )
+    assert second_ready.handle is not None
+    assert store.lookup(generated.key, second_spec).status is LookupStatus.HIT
+    shutil.rmtree(generated.directory)
+    result = JITArtifactStore(store.root, readonly=True).lookup_ready(generated.key, generated.spec)
+    assert result.status is LookupStatus.INVALID and result.handle is None
+    assert result.reason is not None and "Ambiguous READY stages" in result.reason
+
+
+def test_orphan_ready_rejects_malformed_candidate(tmp_path, fake_runtime):
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+
+    def packaged(root):
+        _generated(root, BuildKind.SINGLE_CHIP)
+        package_generated_sources(root, BuildKind.SINGLE_CHIP)
+
+    published = store.get_or_build(_key(), _spec(), packaged)
+    assert published.handle is not None
+    generated = published.handle
+    runtime = ArtifactRuntime(store, generated, "a2a3sim", tmp_path / "run")
+    runtime.load()
+    shutil.rmtree(generated.directory)
+    (runtime.handle.directory / "kernel_config.json").write_bytes(b"\xff")
+    result = JITArtifactStore(store.root, readonly=True).lookup_ready(generated.key, generated.spec)
+    assert result.status is LookupStatus.MISS and result.handle is None
+
+
+@pytest.mark.parametrize("count", [32, 33])
+def test_orphan_ready_candidate_limit_stops_directory_iteration(tmp_path, monkeypatch, count):
+    store = JITArtifactStore(tmp_path / "cache", readonly=True)
+    key, generated = _key(), _spec()
+    parent = store._slot(key, generated).parent.parent
+    parent.mkdir(parents=True)
+    visited = []
+    closed = []
+
+    def entries():
+        for index in range(count):
+            visited.append(index)
+            yield SimpleNamespace(name=f"{index:064x}", is_dir=lambda **kwargs: True)
+        if count > 32:
+            raise AssertionError("scanned past the first excess candidate")
+
+    @contextmanager
+    def scandir(directory):
+        assert directory == parent
+        try:
+            yield entries()
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr("pypto.jit._persistent.os.scandir", scandir)
+    result = store.lookup_ready(key, generated)
+    assert len(visited) == count and closed == [True]
+    assert result.handle is None
+    if count == 32:
+        assert result.status is LookupStatus.MISS
+    else:
+        assert result.status is LookupStatus.INVALID
+        assert result.reason is not None and "Too many READY candidates" in result.reason
+
+
+def test_ready_spec_requires_child_manifests_and_inventories_binaries(tmp_path, fake_runtime):
     store, generated = _publish(tmp_path, BuildKind.DISTRIBUTED)
     runtime = ArtifactRuntime(store, generated, "a2a3sim", tmp_path / "run")
     runtime.load()
     required = set(runtime.handle.spec.required_files)
+    inventory = _artifact_manifest.read_manifest(runtime.directory, runtime.handle.key, runtime.handle.spec)
+    files = {entry["path"] for entry in inventory["files"]}
     assert "binary_manifest.json" in required
     for name in ("left", "right"):
-        for file in ("binary_manifest.json", "prebuilt/kernel_0.bin", "prebuilt/orchestration.bin"):
+        for file in ("binary_manifest.json", "prebuilt/orchestration.bin"):
             assert f"next_levels/{name}/{file}" in required
+        assert f"next_levels/{name}/prebuilt/kernel_0.bin" in files
 
 
 def test_altered_handle_fails_before_source_execution(tmp_path, fake_runtime):
@@ -533,6 +1264,53 @@ def test_packaged_extern_promotes_after_store_drops_empty_directories(tmp_path, 
     assert runtime.handle.spec.state is ArtifactState.BINARY_READY
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_text_only_packaging_and_binary_admission(tmp_path, fake_runtime, unknown):
+    root = tmp_path / "chip"
+    _generated(root, BuildKind.SINGLE_CHIP)
+    external = tmp_path / "bundle"
+    _write(external / "entry.cpp", '#include "call_adapter.hpp"')
+    _write(external / "call_adapter.hpp", '#include "native/device_callable.hpp"')
+    _write(external / "native/device_callable.hpp", '#include "asc_ext/local.h"')
+    headers = [
+        "c_api/asc_simd.h",
+        "c_api/scalar_compute/scalar_compute.h",
+        "tensormap_and_ringbuffer/tensor.h",
+        "host_build_graph/tensor.h",
+    ]
+    if unknown:
+        headers.append("c_api/unknown.h")
+    _write(external / "asc_ext/local.h", "\n".join(f'#include "{name}"' for name in headers))
+    with (root / "kernel_config.py").open("a") as stream:
+        stream.write(
+            f"\nKERNELS[0].update(external=True, binary_policy='a5-text-only', "
+            f"source={str(external / 'entry.cpp')!r}, extra_include_dirs=[{str(external)!r}])\n"
+        )
+    if unknown:
+        with pytest.raises(UnsupportedArtifactInput, match="unknown.h"):
+            package_generated_sources(root, BuildKind.SINGLE_CHIP)
+        return
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    for file in external.rglob("*"):
+        if file.is_file():
+            assert (root / "extern/0" / file.relative_to(external)).read_bytes() == file.read_bytes()
+    shutil.rmtree(external)
+    validate_generated_sources(root, BuildKind.SINGLE_CHIP)
+    _prebuilt.prepare_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    loaded = _prebuilt.read_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    assert loaded["."]["kernels"][0]["binary_policy"] == "a5-text-only"
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    record = json.loads(manifest.read_bytes())
+    for value in (None, "ordinary", "unknown"):
+        if value is None:
+            del record["kernels"][0]["binary_policy"]
+        else:
+            record["kernels"][0]["binary_policy"] = value
+        manifest.write_text(json.dumps(record))
+        with pytest.raises(ValueError, match="binary_policy"):
+            _prebuilt.read_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+
+
 @pytest.mark.parametrize("link_kind", ["header", "include_dir", "parent_traversal"])
 def test_extern_symlinks_fail_before_generated_publication(tmp_path, fake_runtime, link_kind):
     external = tmp_path / "extern-source"
@@ -570,9 +1348,10 @@ def test_ready_attachment_hashes_each_payload_once(tmp_path, fake_runtime, kind,
     handle = runtime.handle
     cls = CompiledProgram if kind is BuildKind.SINGLE_CHIP else DistributedCompiledProgram
     compiled = cls.from_dir(handle.directory) if attach == "bind" else None
+    metadata_cls = CompiledArtifact if kind is BuildKind.SINGLE_CHIP else DistributedCompiledProgram
     with (
         patch.object(_artifact_manifest, "_file_digest", wraps=_artifact_manifest._file_digest) as digest,
-        patch.object(cls, "from_dir", wraps=cls.from_dir) as from_dir,
+        patch.object(metadata_cls, "from_dir", wraps=metadata_cls.from_dir) as from_dir,
         patch.object(_prebuilt.hashlib, "sha256", wraps=_prebuilt.hashlib.sha256) as sha,
     ):
         if attach == "restore":
@@ -780,6 +1559,170 @@ def test_automatic_jit_publication_ready_restore_and_disabled_ir(tmp_path, fake_
 
 
 @pytest.fixture
+def distributed_jit_case(tmp_path, fake_runtime, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setattr("pypto.jit._persistent.capture_toolchain", lambda *args: _key().environment)
+
+    def compile_(*args, output_dir, distributed_config=None, **kwargs):
+        context = passes.PassContext.current()
+        assert context is not None
+        runtime = passes.runtime_kind_to_name(context.get_runtime())
+        dc = replace(distributed_config or DistributedConfig(), runtime=runtime)
+        root = Path(output_dir)
+        _generated(root, BuildKind.DISTRIBUTED, distributed_config=dc)
+        return DistributedCompiledProgram.from_dir(root)
+
+    build = Mock(side_effect=compile_)
+
+    def make_kernel():
+        @pl.jit.host
+        def kernel():
+            pass
+
+        monkeypatch.setattr(kernel, "_compile", build)
+        return kernel
+
+    return make_kernel, build
+
+
+@pytest.mark.parametrize("stage", (ArtifactState.GENERATED, ArtifactState.BINARY_READY))
+@pytest.mark.parametrize(
+    ("original_dc", "requested_dc"),
+    [
+        pytest.param(DistributedConfig([0, 1]), DistributedConfig([2, 3]), id="device-ids"),
+        pytest.param(None, DistributedConfig([0, 1, 2, 3]), id="default-to-four-devices"),
+        pytest.param(DistributedConfig([0]), DistributedConfig([0, 1, 2, 3]), id="one-to-four-devices"),
+        pytest.param(DistributedConfig(), DistributedConfig(num_sub_workers=2), id="sub-workers"),
+        pytest.param(DistributedConfig(), DistributedConfig(aicpu_thread_num=4), id="aicpu-threads"),
+        pytest.param(
+            DistributedConfig([0, 1], num_sub_workers=2, aicpu_thread_num=4), None, id="restore-defaults"
+        ),
+    ],
+)
+def test_distributed_runtime_config_reuses_persistent_artifacts(
+    tmp_path, distributed_jit_case, fake_runtime, stage, original_dc, requested_dc
+):
+    make_kernel, build = distributed_jit_case
+    kernel = make_kernel()
+    cache = CacheConfig(enabled=True, root=tmp_path / "cache")
+    original = RunConfig(execution_mode=ExecutionMode.SIM, cache_config=cache, distributed_config=original_dc)
+    if requested_dc is not None:
+        requested_dc = replace(requested_dc, device_ids=list(requested_dc.device_ids))
+    requested = replace(original, distributed_config=requested_dc)
+    use = kernel.compile if stage is ArtifactState.GENERATED else kernel.warmup
+    binary_build = fake_runtime.runner._compile_and_assemble
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        first = use(config=original)
+        handle = first._artifact_runtime.handle
+        assert handle.spec.state is stage
+        assert first._distributed_config == replace(
+            original_dc or DistributedConfig(), runtime="host_build_graph"
+        )
+        build.assert_called_once()
+        assert binary_build.call_count == (2 if stage is ArtifactState.BINARY_READY else 0)
+        build.reset_mock(side_effect=True)
+        build.side_effect = AssertionError("unexpected generation")
+        binary_build.reset_mock(side_effect=True)
+        binary_build.side_effect = AssertionError("unexpected binary compilation")
+
+        same_process = use(config=requested)
+        assert same_process is not first
+        assert set(kernel._artifact_objects.values()) == {first, same_process}
+        assert use(config=original) is first
+        assert use(config=requested) is same_process
+        kernel._artifact_objects.clear()
+        fresh_process = use(config=requested)
+
+    expected = replace(requested_dc or DistributedConfig(), runtime="host_build_graph")
+    assert fresh_process is not same_process
+    if requested_dc is not None:
+        expected = replace(expected, device_ids=list(expected.device_ids))
+        requested_dc.device_ids.append(9)
+    for restored in (same_process, fresh_process):
+        assert isinstance(restored, DistributedCompiledProgram)
+        assert restored._artifact_runtime is not None
+        assert restored._artifact_runtime.handle == handle
+        assert restored._distributed_config == expected
+    build.assert_not_called()
+    binary_build.assert_not_called()
+
+
+def test_distributed_persistent_key_tracks_pass_context_runtime(tmp_path, distributed_jit_case):
+    make_kernel, build = distributed_jit_case
+    kernel = make_kernel()
+    config = RunConfig(
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+        distributed_config=DistributedConfig(device_ids=[2, 3]),
+    )
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        tmr = kernel.compile(config=config)
+    kernel._artifact_objects.clear()
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        hbg = kernel.compile(config=config)
+    assert tmr._artifact_runtime.handle.key != hbg._artifact_runtime.handle.key
+    assert tmr._distributed_config.runtime == "tensormap_and_ringbuffer"
+    assert hbg._distributed_config.runtime == "host_build_graph"
+    assert build.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["readonly", "published", "unpackageable"])
+def test_distributed_build_flight_rebinds_shared_result(tmp_path, distributed_jit_case, monkeypatch, mode):
+    make_kernel, build = distributed_jit_case
+    leader_kernel, follower_kernel = make_kernel(), make_kernel()
+    root = tmp_path / "cache"
+    config = RunConfig(
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=root, readonly=mode == "readonly"),
+    )
+    leader_started, follower_waiting, release_build = Event(), Event(), Event()
+    compile_ = build.side_effect
+
+    def wait_then_build(*args, **kwargs):
+        leader_started.set()
+        assert release_build.wait(timeout=10)
+        return compile_(*args, **kwargs)
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            follower_waiting.set()
+            return super().result(timeout)
+
+    build.side_effect = wait_then_build
+    monkeypatch.setattr("pypto.jit.artifact_cache.Future", ObservedFuture)
+    if mode == "unpackageable":
+        monkeypatch.setattr(
+            "pypto.runtime._artifact_sources.package_generated_sources",
+            Mock(side_effect=UnsupportedArtifactInput("cannot package fixture")),
+        )
+
+    def compile_on(kernel, device_ids):
+        with passes.PassContext([]):
+            return kernel.compile(config=replace(config, distributed_config=DistributedConfig(device_ids)))
+
+    # Each JIT function has its own object-cache lock. Both resolve the same store key.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(compile_on, leader_kernel, [0, 1])
+        try:
+            assert leader_started.wait(timeout=10)
+            follower = pool.submit(compile_on, follower_kernel, [2, 3])
+            assert follower_waiting.wait(timeout=10)
+        finally:
+            release_build.set()
+        first, second = leader.result(timeout=10), follower.result(timeout=10)
+
+    build.assert_called_once()
+    assert first is not second
+    assert first._distributed_config.device_ids == [0, 1]
+    assert second._distributed_config.device_ids == [2, 3]
+    assert first.output_dir == second.output_dir
+    if mode == "readonly":
+        assert not root.exists()
+
+
+@pytest.fixture
 def automatic_jit_case(tmp_path, fake_runtime, monkeypatch):
     @pl.jit
     def kernel():
@@ -800,6 +1743,55 @@ def automatic_jit_case(tmp_path, fake_runtime, monkeypatch):
 
     monkeypatch.setattr(kernel, "_compile", compile_)
     return kernel, builds
+
+
+def test_orphan_ready_warmup_is_a_readonly_hit(tmp_path, automatic_jit_case, fake_runtime):
+    kernel, builds = automatic_jit_case
+    root = tmp_path / "cache"
+    writable = RunConfig(platform="a2a3sim", cache_config=CacheConfig(enabled=True, root=root))
+    readonly = RunConfig(platform="a2a3sim", cache_config=CacheConfig(enabled=True, readonly=True, root=root))
+    with passes.PassContext([]):
+        kernel.warmup(config=writable)
+        generated = list((root / "artifacts").rglob("generated"))
+        assert len(generated) == 1
+        shutil.rmtree(generated[0])
+        kernel._artifact_objects.clear()
+        fake_runtime.runner._compile_and_assemble.side_effect = AssertionError("unexpected compilation")
+        before = cache_stats()
+        restored = kernel.warmup(config=readonly)
+        after = cache_stats()
+    assert restored.program is None
+    assert len(builds) == 1
+    assert after.ready_hits - before.ready_hits == 1
+    for field in ("misses", "bypasses", "generation_builds", "binary_builds"):
+        assert getattr(after, field) - getattr(before, field) == 0
+
+
+def test_ready_hit_validates_once_and_does_not_execute_generated_configuration(
+    tmp_path, automatic_jit_case, monkeypatch
+):
+    from pypto.jit import artifact_cache  # noqa: PLC0415
+
+    kernel, builds = automatic_jit_case
+    config = RunConfig(platform="a2a3sim", cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"))
+    with passes.PassContext([]):
+        compiled = kernel.warmup(config=config)
+        kernel._artifact_objects.clear()
+        reads = Mock(wraps=artifact_cache.read_manifest)
+        monkeypatch.setattr(artifact_cache, "read_manifest", reads)
+        monkeypatch.setattr(
+            "pypto.runtime._artifact_runtime.read_manifest",
+            Mock(side_effect=AssertionError("must reuse the validated lookup manifest")),
+        )
+        monkeypatch.setattr(
+            "pypto.runtime._artifact_sources.read_kernel_config",
+            Mock(side_effect=AssertionError("must not execute generated Python")),
+        )
+        restored = kernel.warmup(config=config)
+    assert len(builds) == 1
+    assert restored is not compiled
+    assert reads.call_count == 1
+    assert reads.call_args.args[2].state is ArtifactState.BINARY_READY
 
 
 def test_published_artifact_is_restored_for_a_different_scalar_value(tmp_path, fake_runtime, monkeypatch):
@@ -1093,6 +2085,7 @@ def test_storage_statistics_use_typed_failure_despite_changed_message(
 
 @pytest.mark.parametrize("command", ["GROUP ( libdependency.a )", "INPUT ( -ldependency )"])
 def test_unresolved_linker_dependency_compiles_privately(tmp_path, automatic_jit_case, monkeypatch, command):
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "content")
     from types import SimpleNamespace  # noqa: PLC0415
 
     from pypto.jit import _persistent, _toolchain  # noqa: PLC0415
@@ -1182,9 +2175,313 @@ def test_generated_hit_checks_capabilities_of_ready_payload(tmp_path, fake_runti
         _artifact_manifest.encode_manifest(marker)
     )
     with patch("pypto.runtime._artifact_runtime.load_prebuilt") as load:
-        with pytest.raises(ValueError, match="requires 'program'"):
+        with pytest.raises(ValueError, match="capabilities do not match"):
             ArtifactRuntime(store, generated, "a2a3sim", tmp_path / "next-run").load()
     load.assert_not_called()
+
+
+def test_shared_binary_keeps_distinct_registrations(tmp_path, fake_runtime):
+    kernels = [
+        ({"func_id": 0, "name": "step", "signature": [Direction.IN]}, b"same code"),
+        ({"func_id": 1, "name": "step", "signature": [Direction.INOUT]}, b"same code"),
+    ]
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        "a2a3sim",
+        {"source": "main.cpp", "function_name": "entry"},
+        kernels,
+        b"orchestration",
+        "test_runtime",
+        {},
+    )
+    record = json.loads((tmp_path / _prebuilt.BINARY_MANIFEST).read_text())
+    assert record["kernels"][0]["binary"] == record["kernels"][1]["binary"]
+    assert len(list((tmp_path / "prebuilt").glob("kernel_*.bin"))) == 1
+    loaded = _prebuilt._read_chip(tmp_path, "a2a3sim", None)
+    assert [k["func_id"] for k in loaded["kernels"]] == [0, 1]
+    assert loaded["kernels"][0]["binary"] is loaded["kernels"][1]["binary"]
+    assert loaded["kernels"][0]["signature"] != loaded["kernels"][1]["signature"]
+    # Sharing cannot hide inconsistent integrity claims in a later reference.
+    record["kernels"][1]["binary"]["sha256"] = "0" * 64
+    (tmp_path / _prebuilt.BINARY_MANIFEST).write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _prebuilt._read_chip(tmp_path, "a2a3sim", None)
+
+
+@pytest.mark.parametrize("kind", list(BuildKind))
+@pytest.mark.parametrize("packaged", [False, True])
+def test_shared_binary_promotes_and_restores_with_distinct_signatures(
+    tmp_path, fake_runtime, monkeypatch, kind, packaged
+):
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+    digest = "a" * 24
+
+    def generated(root):
+        _generated(root, kind)
+        for chip in _prebuilt.chip_directories(root, kind).values():
+            config_path = chip / "kernel_config.py"
+            config_path.write_text(
+                config_path.read_text()
+                + "\nKERNELS[0]['code_name'] = 'kernel'\n"
+                + "KERNELS.append(dict(KERNELS[0], func_id=8, signature=[D.INOUT, D.OUT]))\n"
+            )
+            # Stale hashed outputs can also be inherited from GENERATED.
+            _write(chip / f"kernels/kernel_{'b' * 24}.o", "inherited raw output")
+        if packaged:
+            package_generated_sources(root, kind)
+
+    built = store.get_or_build(_key(), _spec(kind), generated)
+    assert built.handle is not None
+    compile_ = fake_runtime.runner._compile_and_assemble.side_effect
+
+    def with_hashed_outputs(root, platform, **kwargs):
+        compile_(root, platform, **kwargs)
+        for extension in ("o", "so"):
+            _write(root / f"kernels/kernel_{digest}.{extension}", "raw compiler output")
+        _write(root / "extern/input.o", "external input")
+
+    fake_runtime.runner._compile_and_assemble.side_effect = with_hashed_outputs
+    runtime = ArtifactRuntime(store, built.handle, "a2a3sim", tmp_path / "run")
+    chips = runtime.load()
+    assert runtime.handle.spec.state is ArtifactState.BINARY_READY
+    assert store.lookup(runtime.handle.key, runtime.handle.spec).status is LookupStatus.HIT
+    for chip in _prebuilt.chip_directories(runtime.directory, kind).values():
+        assert len(list((chip / "prebuilt").glob("kernel_*.bin"))) == 1
+        assert not list((chip / "kernels").glob("kernel_*.o"))
+        assert not list((chip / "kernels").glob("kernel_*.so"))
+        assert (chip / "extern/input.o").read_text() == "external input"
+    for callable_, _, _ in chips.values():
+        children = callable_["children"]
+        assert [child[0] for child in children] == [7, 8]
+        assert children[0][1]["binary"] is children[1][1]["binary"]
+        assert children[0][1]["signature"] != children[1][1]["signature"]
+
+    fake_runtime.runner._compile_and_assemble.side_effect = AssertionError("unexpected compilation")
+    monkeypatch.setattr(
+        "pypto.runtime._artifact_sources.read_kernel_config", Mock(side_effect=AssertionError)
+    )
+    readonly = ArtifactStore(store.root, readonly=True)
+    restored = restore_artifact(readonly, runtime.handle, tmp_path / "readonly")
+    assert restored._artifact_runtime.load() == chips
+    # Shared files remain protected by the READY inventory even though the
+    # pre-compilation spec cannot predict their count or filenames.
+    next(runtime.directory.rglob("kernel_0.bin")).unlink()
+    assert readonly.lookup(runtime.handle.key, runtime.handle.spec).status is LookupStatus.INVALID
+
+
+def test_hashed_sidecar_pruning_preserves_configured_and_unrelated_inputs(tmp_path):
+    source = tmp_path / "kernel[0].cpp"
+    output = tmp_path / f"kernel[0]_{'a' * 24}.o"
+    configured = tmp_path / f"kernel[0]_{'b' * 24}.so"
+    unrelated = tmp_path / "kernel[0]_notes.o"
+    external = tmp_path / "external.cpp"
+    external_binary = tmp_path / f"external_{'c' * 24}.o"
+    for path in (source, output, configured, unrelated, external, external_binary):
+        path.write_bytes(b"input or compiler output")
+    config: Any = ModuleType("_pruning_config")
+    config.KERNELS = [
+        dict(source=str(source), code_name="kernel"),
+        dict(source=str(configured), external=True),
+        dict(source=str(external), code_name="external", external=True),
+    ]
+    config.ORCHESTRATION = dict(source=str(tmp_path / "main.cpp"))
+    outputs = _prebuilt._build_outputs(config)
+    assert output in outputs
+    assert not {source, configured, unrelated, external, external_binary}.intersection(outputs)
+
+
+def test_kernel_artifact_uses_existing_cache_promotion_and_loading(tmp_path, fake_runtime):
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    from dataclasses import replace  # noqa: PLC0415
+
+    from pypto.ir.compiled_artifact import CompiledArtifact  # noqa: PLC0415
+
+    capabilities = ExecutionCapabilities((ArtifactExecutionMode.KERNEL,))
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+    key = replace(_key(), contract=ArtifactExecutionMode.KERNEL)
+    spec = replace(_spec(), execution_capabilities=capabilities)
+
+    def build(root):
+        _generated(root, BuildKind.SINGLE_CHIP)
+        path = root / "compiled_meta.json"
+        record = json.loads(path.read_text())
+        record["supported_execution_modes"] = ["kernel"]
+        path.write_text(json.dumps(record))
+
+    handle = store.get_or_build(key, spec, build).handle
+    assert handle is not None
+    with pytest.raises(ValueError, match="requires 'program'"):
+        restore_artifact(store, handle, tmp_path / "invalid-consumer")
+    artifact = restore_artifact(store, handle, tmp_path / "run", consumer=ArtifactExecutionMode.KERNEL)
+    assert isinstance(artifact, CompiledArtifact)
+    assert artifact._chip_callable is None
+    source_path = artifact.output_dir
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        callables = list(pool.map(lambda _: artifact.chip_callable, range(8)))
+    assert all(cc is callables[0] for cc in callables)
+    assert artifact.output_dir == source_path
+    assert artifact._artifact_runtime is not None
+    assert artifact._artifact_runtime.handle.spec.state is ArtifactState.BINARY_READY
+    ready = artifact._artifact_runtime.handle
+    restored = restore_artifact(store, ready, tmp_path / "second-run", consumer=ArtifactExecutionMode.KERNEL)
+    assert isinstance(restored, CompiledArtifact)
+    restored.load()
+    assert restored._chip_callable is not None
+    assert restored.execution_capabilities == capabilities
+
+
+def test_vpto_sources_survive_artifact_relocation(tmp_path, fake_runtime):
+    root = tmp_path / "generated"
+    _generated(root, BuildKind.SINGLE_CHIP)
+    helper = tmp_path / "helper.pto"
+    helper.write_text("module {}")
+    with (root / "kernel_config.py").open("a") as stream:
+        stream.write(f"\nKERNELS[0]['vpto_sources'] = [{str(helper)!r}]\n")
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    relocated = tmp_path / "relocated"
+    shutil.copytree(root, relocated)
+    shutil.rmtree(root)
+    helper.unlink()
+    validate_generated_sources(relocated, BuildKind.SINGLE_CHIP)
+    config = read_kernel_config(relocated / "kernel_config.py")
+    sources = config.KERNELS[0]["vpto_sources"]
+    assert len(sources) == 1
+    assert Path(sources[0]).read_text() == "module {}"
+    assert Path(sources[0]).is_relative_to(relocated)
+    assert json.loads((relocated / "kernel_config.json").read_text())["kernels"][0]["vpto_sources"] == [
+        "vpto/0/0/helper.pto"
+    ]
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_private_output_base_does_not_change_persistent_artifacts(
+    tmp_path, automatic_jit_case, fake_runtime, monkeypatch, relative
+):
+    kernel, builds = automatic_jit_case
+    root = tmp_path / "cache"
+    run_base = Path("private") if relative else tmp_path / "private"
+    monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(run_base))
+    resolutions = []
+    resolve = Path.resolve
+
+    def track_resolution(path, *args, **kwargs):
+        if path in (run_base, tmp_path / "private", tmp_path / "other"):
+            resolutions.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", track_resolution)
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=root),
+    )
+    with passes.PassContext([]):
+        fresh = kernel.warmup(config=config)
+        assert fresh._artifact_runtime.run_directory.parent == tmp_path / "private"
+        assert fresh.output_dir.is_relative_to(root)
+        assert len(builds) == 1
+        monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path / "other"))
+        assert kernel.warmup(config=config) is fresh
+        assert fresh._artifact_runtime.run_directory.parent == tmp_path / "private"
+        files_before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        kernel._artifact_objects.clear()
+        fake_runtime.runner._compile_and_assemble.side_effect = AssertionError("unexpected rebuild")
+        before = cache_stats()
+        restored = kernel.warmup(config=config)
+        after = cache_stats()
+    assert restored._artifact_runtime.run_directory.parent == tmp_path / "other"
+    # A fresh object retains its GENERATED source directory after promotion;
+    # restoration binds READY directly. Both must consume the same binary tree.
+    assert restored._artifact_runtime.handle.directory == fresh._artifact_runtime.handle.directory
+    assert len(builds) == 1
+    assert after.ready_hits - before.ready_hits == 1
+    assert after.forced_rebuilds == before.forced_rebuilds
+    assert after.generation_builds == before.generation_builds
+    assert after.binary_builds == before.binary_builds
+    assert files_before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert not list((tmp_path / "other").rglob("*.so"))
+    # One traversal per new object, with none on an in-memory hit.
+    assert len(resolutions) == 2
+
+
+@pytest.mark.parametrize("placement", ["direct", "parent", "cache_symlink", "output_symlink"])
+def test_private_output_base_inside_cache_keeps_runtime_outside(
+    tmp_path, automatic_jit_case, fake_runtime, monkeypatch, placement
+):
+    kernel, builds = automatic_jit_case
+    root = tmp_path / "cache"
+    root.mkdir()
+    cache_location = root
+    selected = root / "runs"
+    if placement == "parent":
+        selected = root / "nested" / ".." / "runs"
+    elif placement == "cache_symlink":
+        cache_location = tmp_path / "cache-alias"
+        cache_location.symlink_to(root, target_is_directory=True)
+        selected = cache_location / "runs"
+    elif placement == "output_symlink":
+        selected = tmp_path / "run-alias"
+        selected.symlink_to(root / "runs", target_is_directory=True)
+    monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(selected))
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=cache_location),
+    )
+    readonly = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, readonly=True, root=cache_location),
+    )
+    with passes.PassContext([]):
+        compiled = kernel.warmup(config=config)
+        assert kernel.warmup(config=config) is compiled
+        files_before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        kernel._artifact_objects.clear()
+        fake_runtime.runner._compile_and_assemble.side_effect = AssertionError("unexpected rebuild")
+        before = cache_stats()
+        restored = kernel.warmup(config=readonly)
+        after = cache_stats()
+    assert not compiled._artifact_runtime.run_directory.is_relative_to(root)
+    assert not restored._artifact_runtime.run_directory.is_relative_to(root)
+    assert restored._artifact_runtime.handle.directory == compiled._artifact_runtime.handle.directory
+    assert after.ready_hits - before.ready_hits == 1
+    assert len(builds) == 1
+    assert files_before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert not (root / "runs").exists()
+
+
+def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
+    _chip(tmp_path)
+    modules = [{"ccu_id": i, "source": f"ccu/module_{i}.cpp"} for i in range(2)]
+    for module in modules:
+        _write(tmp_path / module["source"], "// native module")
+    with (tmp_path / "kernel_config.py").open("a") as stream:
+        stream.write(f"\nCCU_MODULES = {modules!r}\n")
+        stream.write("CCU_DOMAIN_ABI_VERSION = 2\nCCU_RUNTIME_SUPPORTED = False\n")
+        stream.write("CCU_BUILD_IDENTITY = {'pypto_ccu_module_abi': 1}\n")
+    package_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    validate_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    config = read_kernel_config(tmp_path / "kernel_config.py")
+    assert config.CCU_MODULES == modules
+    assert config.CCU_DOMAIN_ABI_VERSION == 2
+    assert config.CCU_RUNTIME_SUPPORTED is False
+    assert config.CCU_BUILD_IDENTITY == {"pypto_ccu_module_abi": 1}
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        "a5",
+        config.ORCHESTRATION,
+        [(kernel, b"aiv") for kernel in config.KERNELS],
+        b"orchestration",
+        "test_runtime",
+        config.RUNTIME_CONFIG,
+        ccu_modules=[b"first native ELF", b"second native ELF"],
+    )
+    loaded = _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
+    assert loaded["."][0]["ccu_modules"] == [b"first native ELF", b"second native ELF"]
+    (tmp_path / "prebuilt/ccu_0.so").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="size mismatch"):
+        _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
 
 
 if __name__ == "__main__":

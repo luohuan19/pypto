@@ -1,5 +1,9 @@
 # Narrowing Down a Precision Gap
 
+> **Legacy Python API examples:** `platform=` calls on this page are retained for
+> compatibility. They emit `DeprecationWarning`; new code should use
+> `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
+
 The result does not match the golden. This page is the order in which to suspect things —
 not an API reference.
 
@@ -30,7 +34,7 @@ at 4.
 | 4 | IR semantics | `pypto.debug.torch_codegen` |
 | 4 | Per-pass check | `CompiledProgram.validate_ir` |
 | 4 | IR structure | `ir.compile(dump_passes=PassDumpLevel.EXPLICIT)` |
-| 5 | Runtime data | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args=1\|2)` |
+| 5 | Runtime data | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args="partial")` |
 
 ## Step 1: is the golden right?
 
@@ -74,7 +78,7 @@ The middle case is the one worth remembering: FP16 "overflow" starts at `65520`,
 
 A chain introduces a real difference only when an intermediate type cannot exactly represent
 source values that *are* in the destination's range. Check
-[LegalizeTileCast](../../dev/passes/17-legalize_tile_cast.md) for the class your chain falls
+[LegalizeTileCast](../../dev/passes/19-legalize_tile_cast.md) for the class your chain falls
 into rather than assuming the hop is the culprit.
 
 The claim is checkable, so this page checks it. The block below casts `INT32 → FP16`
@@ -110,7 +114,8 @@ values[0, 8:12] = torch.tensor([1 << 20, 1 << 24, (1 << 24) + 1, 1 << 25])   # p
 values[0, 12:16] = torch.tensor([-65504, -65519, -65520, -70000])            # the same boundary, negative
 
 out = torch.zeros(ROWS, COLS, dtype=torch.float16)
-to_fp16(values, out, config=CFG)
+compiled = to_fp16.compile(values, out, config=CFG)
+compiled(values, out, config=CFG)
 
 # Bit-for-bit against torch's conversion of the same integers.
 expected = values.to(torch.float16)
@@ -190,10 +195,10 @@ pl.dump_tag(t)       # mark the tensors you care about
 cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 ```
 
-Level `1` dumps only tagged tensors; level `2` dumps every task's inputs and outputs. Read
-them with `python -m simpler_setup.tools.dump_viewer`.
+Level `1` dumps only tagged tensors. Level `2` adds metadata for every task argument.
+Level `3` dumps every task's inputs and outputs. Read them with `python -m simpler_setup.tools.dump_viewer`.
 
-> **Fatal pitfall:** a full dump (`enable_dump_args=2`) on a large workload can saturate the
+> **Fatal pitfall:** a full dump (`enable_dump_args=3`) on a large workload can saturate the
 > host-side collector (~42 MB/s drain) and get the AICPU killed by a STARS op-execute
 > timeout. Prefer level `1` plus `pl.dump_tag` on the specific tensors you are chasing.
 
@@ -273,5 +278,5 @@ output is wrong" into "this step is wrong" in one run.
 ## See Also
 
 - [Worked cases](01-cases.md) — this order applied end to end.
-- [LegalizeTileCast](../../dev/passes/17-legalize_tile_cast.md) — when a cast chain is exact.
+- [LegalizeTileCast](../../dev/passes/19-legalize_tile_cast.md) — when a cast chain is exact.
 - [Reduction and softmax](../tutorials/01-reduction-softmax.md) — padding and reductions.

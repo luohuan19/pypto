@@ -19,7 +19,7 @@ Covers both surface forms that emit an atomic-add store:
   * ``pl.assemble(tensor, tile, offsets, atomic=pl.AtomicType.Add)``
       Tensor-level atomic accumulation. Used canonically by Split-K
       matmul, where each parallel core atomic-adds its partial product
-      into a shared output (see ``examples/advanced/01_split_k.py``).
+      into a shared output (see ``examples/kernels/07_split_k.py``).
 
 Codegen-level coverage already exists in
 ``tests/ut/codegen/test_pto_codegen_ops.py`` and ``tests/ut/jit/test_split_k.py``;
@@ -60,7 +60,7 @@ def atomic_add_store_bf16(x: pl.Tensor, out: pl.Out[pl.Tensor]):
 
     A plain loaded Vec tile is atomic-added into a bf16 GM tensor. On A2/A3 this
     lowers to set_atomic_bf16() on the MTE3 store pipe. bf16 atomic-add is not
-    supported on A5, so this kernel targets the Ascend910B profile.
+    supported on A5, so this kernel targets the Ascend910 profile.
     """
     with pl.at(level=pl.Level.CORE_GROUP):
         x_tile = pl.load(x, [0, 0], [16, 16])

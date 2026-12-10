@@ -15,12 +15,11 @@ self-contained programs, so the default strict-identity mode (with DefField
 auto-mapping at def sites) is sufficient.
 """
 
-import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir, passes
-from pypto.language.parser.diagnostics import SSAViolationError
+from pypto.language.parser.diagnostics import ParserSyntaxError, SSAViolationError
 
 # =============================================================================
 # Category 1: Straight-line Code with Structural Equality
@@ -36,18 +35,22 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.add(x, 1.0)
                 result = pl.add(result, 2.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = pl.add(x, 1.0)
                 result_1 = pl.add(result_0, 2.0)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -58,20 +61,24 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.add(x, 1.0)
                 result = pl.add(result, 2.0)
                 result = pl.add(result, 3.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = pl.add(x, 1.0)
                 result_1 = pl.add(result_0, 2.0)
                 result_2 = pl.add(result_1, 3.0)
-                return result_2
+                return pl.assemble(destination, result_2, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -82,18 +89,22 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.mul(x, 2.0)
                 result = pl.add(result, x)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = pl.mul(x, 2.0)
                 result_1 = pl.add(result_0, x)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -104,24 +115,28 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a = pl.add(x, 1.0)
                 b = pl.mul(x, 2.0)
                 a = pl.add(a, 3.0)
                 b = pl.mul(b, 4.0)
                 result = pl.add(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = pl.add(x, 1.0)
                 b_0 = pl.mul(x, 2.0)
                 a_1 = pl.add(a_0, 3.0)
                 b_1 = pl.mul(b_0, 4.0)
                 result_0 = pl.add(a_1, b_1)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -132,18 +147,22 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a = pl.add(x, 1.0)
                 b = pl.mul(a, 2.0)
-                return b
+                return pl.assemble(destination, b, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = pl.add(x, 1.0)
                 b_0 = pl.mul(a_0, 2.0)
-                return b_0
+                return pl.assemble(destination, b_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -154,16 +173,20 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.add(x, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = pl.add(x, 1.0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -174,10 +197,12 @@ class TestStraightLineCode:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, 2.0)
-                return b
+                return pl.assemble(destination, b, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Before)
@@ -192,11 +217,10 @@ class TestStraightLineCode:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[8, 64], pl.FP32]:
+            ):
                 valid_len = pl.min(n, 64)
                 source = pl.tensor.slice(x, [8, 64], [0, 0], valid_shape=[8, valid_len])
-                alias = source
-                return alias
+                _alias = source
 
         @pl.program
         class Expected:
@@ -205,11 +229,10 @@ class TestStraightLineCode:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[8, 64], pl.FP32]:
+            ):
                 valid_len_0 = pl.min(n, 64)
                 source_0 = pl.tensor.slice(x, [8, 64], [0, 0], valid_shape=[8, valid_len_0])
-                alias_0 = source_0
-                return alias_0
+                _alias_0 = source_0
 
         after = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -229,22 +252,26 @@ class TestForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(10, init_values=(init,)):
                     new_acc = pl.add(acc, x)
                     result = pl.yield_(new_acc)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_0,) in pl.range(10, init_values=(init_0,)):
                     new_acc_0 = pl.add(acc_0, x)
                     result_0 = pl.yield_(new_acc_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -255,7 +282,9 @@ class TestForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init1: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 init2: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc1, acc2) in pl.range(5, init_values=(init1, init2)):
@@ -263,12 +292,14 @@ class TestForLoops:
                     new2: pl.Tensor[[64], pl.FP32] = pl.mul(acc2, 2.0)
                     out1, out2 = pl.yield_(new1, new2)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(out1, out2)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init1_0 = pl.create_tensor([64], dtype=pl.FP32)
                 init2_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc1_0, acc2_0) in pl.range(5, init_values=(init1_0, init2_0)):
@@ -276,7 +307,7 @@ class TestForLoops:
                     new2_0 = pl.mul(acc2_0, 2.0)
                     out1_0, out2_0 = pl.yield_(new1_0, new2_0)
                 result_0 = pl.add(out1_0, out2_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -287,22 +318,26 @@ class TestForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(0, 10, 2, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
                     result = pl.yield_(new_acc)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_0,) in pl.range(0, 10, 2, init_values=(init_0,)):
                     new_acc_0 = pl.add(acc_0, x)
                     result_0 = pl.yield_(new_acc_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -313,26 +348,30 @@ class TestForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (outer,) in pl.range(3, init_values=(init,)):
                     for j, (inner,) in pl.range(2, init_values=(outer,)):
                         new_inner: pl.Tensor[[64], pl.FP32] = pl.add(inner, 1.0)
                         inner_out = pl.yield_(new_inner)
                     outer_out = pl.yield_(inner_out)
-                return outer_out
+                return pl.assemble(destination, outer_out, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (outer_0,) in pl.range(3, init_values=(init_0,)):
                     for j_0, (inner_0,) in pl.range(2, init_values=(outer_0,)):
                         new_inner_0 = pl.add(inner_0, 1.0)
                         inner_out_0 = pl.yield_(new_inner_0)
                     outer_out_0 = pl.yield_(inner_out_0)
-                return outer_out_0
+                return pl.assemble(destination, outer_out_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -343,7 +382,9 @@ class TestForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
@@ -351,12 +392,14 @@ class TestForLoops:
                 for j, (acc2,) in pl.range(3, init_values=(result1,)):
                     new_acc2: pl.Tensor[[64], pl.FP32] = pl.mul(acc2, 2.0)
                     result2 = pl.yield_(new_acc2)
-                return result2
+                return pl.assemble(destination, result2, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_0,) in pl.range(5, init_values=(init_0,)):
                     new_acc_0 = pl.add(acc_0, 1.0)
@@ -364,7 +407,7 @@ class TestForLoops:
                 for j_0, (acc2_0,) in pl.range(3, init_values=(result1_0,)):
                     new_acc2_0 = pl.mul(acc2_0, 2.0)
                     result2_0 = pl.yield_(new_acc2_0)
-                return result2_0
+                return pl.assemble(destination, result2_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -384,22 +427,22 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
-                return x
+                return pl.write(destination, [0], x)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n_0: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
                     x_3 = x_iter_1 + 1
                     x_2 = pl.yield_(x_3)
-                return x_2
+                return pl.write(destination, [0], x_2)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -410,18 +453,18 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 y: pl.Scalar[pl.INT64] = 1
                 while x < n:
                     x = x + 1
                     y = y * 2
-                return y
+                return pl.write(destination, [0], y)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n_0: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 y_0: pl.Scalar[pl.INT64] = 1
                 for x_iter_1, y_iter_1 in pl.while_(init_values=(x_0, y_0)):
@@ -429,7 +472,7 @@ class TestWhileLoops:
                     x_3 = x_iter_1 + 1
                     y_3 = y_iter_1 * 2
                     x_2, y_2 = pl.yield_(x_3, y_3)
-                return y_2
+                return pl.write(destination, [0], y_2)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -440,19 +483,19 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     y: pl.Scalar[pl.INT64] = 0
                     while y < 3:
                         y = y + 1
                     x = x + 1
-                return x
+                return pl.write(destination, [0], x)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n_0: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
@@ -463,7 +506,7 @@ class TestWhileLoops:
                         y_2 = pl.yield_(y_3)  # noqa: F841
                     x_3 = x_iter_1 + 1
                     x_2 = pl.yield_(x_3)
-                return x_2
+                return pl.write(destination, [0], x_2)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -474,7 +517,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 init_sum: pl.Scalar[pl.INT64] = 0
                 for i, (sum_val,) in pl.range(5, init_values=(init_sum,)):
                     x: pl.Scalar[pl.INT64] = 0
@@ -482,12 +525,12 @@ class TestWhileLoops:
                         x = x + 1
                     new_sum: pl.Scalar[pl.INT64] = sum_val + x
                     sum_out = pl.yield_(new_sum)
-                return sum_out
+                return pl.write(destination, [0], sum_out)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n_0: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 init_sum_0: pl.Scalar[pl.INT64] = 0
                 for i_0, (sum_val,) in pl.range(0, 5, 1, init_values=(init_sum_0,)):
                     x_0: pl.Scalar[pl.INT64] = 0
@@ -497,7 +540,7 @@ class TestWhileLoops:
                         x_2 = pl.yield_(x_3)
                     new_sum_0 = sum_val + x_2
                     sum_val_out = pl.yield_(new_sum_0)
-                return sum_val_out
+                return pl.write(destination, [0], sum_val_out)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -508,7 +551,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     init_acc: pl.Scalar[pl.INT64] = x
@@ -516,12 +559,12 @@ class TestWhileLoops:
                         new_acc: pl.Scalar[pl.INT64] = acc + 1
                         acc_out = pl.yield_(new_acc)
                     x = acc_out
-                return x
+                return pl.write(destination, [0], x)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n_0: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
@@ -531,7 +574,7 @@ class TestWhileLoops:
                         acc_out = pl.yield_(new_acc_0)
                     x_3 = acc_out
                     x_2 = pl.yield_(x_3)
-                return x_2
+                return pl.write(destination, [0], x_2)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -542,19 +585,19 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
                 y: pl.Scalar[pl.INT64] = x
                 while y < 10:
                     y = y + 2
-                return y
+                return pl.write(destination, [0], y)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_1 < n)
@@ -565,7 +608,7 @@ class TestWhileLoops:
                     pl.cond(y_1 < 10)
                     y_2 = y_1 + 2
                     y_3 = pl.yield_(y_2)
-                return y_3
+                return pl.write(destination, [0], y_3)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -576,18 +619,28 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                n: pl.Scalar[pl.INT64],
+                x: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INT64] = 0
                 acc: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 while i < n:
                     i = i + 1
                     acc = pl.add(acc, x)
-                return acc
+                return pl.assemble(destination, acc, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                n: pl.Scalar[pl.INT64],
+                x: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i_0: pl.Scalar[pl.INT64] = 0
                 acc_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for acc_1, i_1 in pl.while_(init_values=(acc_0, i_0)):
@@ -595,7 +648,7 @@ class TestWhileLoops:
                     i_2 = i_1 + 1
                     acc_2 = pl.add(acc_1, x)
                     acc_3, i_3 = pl.yield_(acc_2, i_2)
-                return acc_3
+                return pl.assemble(destination, acc_3, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -615,7 +668,9 @@ class TestIfStatements:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
@@ -625,12 +680,14 @@ class TestIfStatements:
                         val2 = pl.add(acc, x)
                         out = pl.yield_(val2)
                     result = pl.yield_(out)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_0,) in pl.range(5, init_values=(init_0,)):
                     if i_0 == 0:
@@ -640,7 +697,7 @@ class TestIfStatements:
                         val2_0 = pl.add(acc_0, x)
                         out_0 = pl.yield_(val2_0)
                     result_0 = pl.yield_(out_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -651,7 +708,9 @@ class TestIfStatements:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(3, init_values=(init,)):
                     if i == 0:
@@ -660,12 +719,14 @@ class TestIfStatements:
                     else:
                         val = pl.yield_(acc)
                     result = pl.yield_(val)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_0,) in pl.range(3, init_values=(init_0,)):
                     if i_0 == 0:
@@ -674,7 +735,7 @@ class TestIfStatements:
                     else:
                         val_0 = pl.yield_(acc_0)
                     result_0 = pl.yield_(val_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -685,7 +746,9 @@ class TestIfStatements:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init1: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 init2: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (a, b) in pl.range(5, init_values=(init1, init2)):
@@ -697,12 +760,14 @@ class TestIfStatements:
                         out_a, out_b = pl.yield_(a, b)
                     res_a, res_b = pl.yield_(out_a, out_b)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(res_a, res_b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init1_0 = pl.create_tensor([64], dtype=pl.FP32)
                 init2_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (a_0, b_0) in pl.range(5, init_values=(init1_0, init2_0)):
@@ -714,7 +779,7 @@ class TestIfStatements:
                         out_a_0, out_b_0 = pl.yield_(a_0, b_0)
                     res_a_0, res_b_0 = pl.yield_(out_a_0, out_b_0)
                 result_0 = pl.add(res_a_0, res_b_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -735,9 +800,11 @@ class TestStrictSSAMode:
         @pl.program(strict_ssa=True)
         class ValidSSA:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         assert ValidSSA is not None
 
@@ -749,10 +816,12 @@ class TestStrictSSAMode:
             @pl.program(strict_ssa=True)
             class InvalidSSA:
                 @pl.function
-                def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+                ) -> pl.Tensor[[64], pl.FP32]:
                     result = pl.add(x, 1.0)
                     result = pl.add(result, 2.0)
-                    return result
+                    return pl.assemble(destination, result, [0])
 
     def test_non_strict_ssa_allows_reassignment(self):
         """Multiple assignments should succeed with strict_ssa=False (default)."""
@@ -760,10 +829,12 @@ class TestStrictSSAMode:
         @pl.program
         class NonSSAFunc:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.add(x, 1.0)
                 result = pl.add(result, 2.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         assert NonSSAFunc is not None
 
@@ -795,20 +866,24 @@ class TestEdgeCases:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 tmp_0: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 tmp_1: pl.Tensor[[64], pl.FP32] = pl.add(tmp_0, x)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(tmp_1, tmp_0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 tmp_0_0 = pl.create_tensor([64], dtype=pl.FP32)
                 tmp_1_0 = pl.add(tmp_0_0, x)
                 result_0 = pl.add(tmp_1_0, tmp_0_0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -824,10 +899,11 @@ class TestEdgeCases:
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
                 z: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result = pl.add(x, y)
                 result = pl.add(result, z)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
@@ -837,10 +913,11 @@ class TestEdgeCases:
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
                 z: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = pl.add(x, y)
                 result_1 = pl.add(result_0, z)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -855,12 +932,13 @@ class TestEdgeCases:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
                 valid_len: pl.Scalar[pl.INDEX] = pl.min(n, 64)
                 chunk: pl.Tensor[[8, 64], pl.FP32] = pl.tensor.slice(
                     x, [8, 64], [0, 0], valid_shape=[8, valid_len]
                 )
-                return chunk
+                return pl.assemble(destination, chunk, [0, 0])
 
         @pl.program
         class Expected:
@@ -869,10 +947,11 @@ class TestEdgeCases:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
                 valid_len_0 = pl.min(n, 64)
                 chunk_0 = pl.tensor.slice(x, [8, 64], [0, 0], valid_shape=[8, valid_len_0])
-                return chunk_0
+                return pl.assemble(destination, chunk_0, [0, 0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -893,12 +972,11 @@ class TestEdgeCases:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[8, 64], pl.FP32]:
+            ):
                 valid_len: pl.Scalar[pl.INDEX] = pl.min(n, 64)
                 t = pl.load(x, [0, 0], [16, 64])
                 s = pl.tile.slice(t, [8, 64], [0, 0], valid_shape=[8, valid_len])
-                out = pl.store(s, [0, 0], x)
-                return out
+                _out = pl.store(s, [0, 0], x)
 
         @pl.program
         class Expected:
@@ -907,12 +985,11 @@ class TestEdgeCases:
                 self,
                 x: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[8, 64], pl.FP32]:
+            ):
                 valid_len_0: pl.Scalar[pl.INDEX] = pl.min(n, 64)
                 t_0 = pl.load(x, [0, 0], [16, 64])
                 s_0 = pl.tile.slice(t_0, [8, 64], [0, 0], valid_shape=[8, valid_len_0])
-                out_0 = pl.store(s_0, [0, 0], x)
-                return out_0
+                _out_0 = pl.store(s_0, [0, 0], x)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -980,18 +1057,16 @@ class TestEdgeCases:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 _unused: pl.Tensor[[64], pl.FP32] = pl.mul(x, 3.0)
-                result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 _unused_0 = pl.mul(x, 3.0)
-                result_0 = pl.add(x, 1.0)
-                return result_0
+                _result_0 = pl.add(x, 1.0)
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1011,21 +1086,25 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 acc: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i in pl.range(10):
                     acc = pl.add(acc, 1.0)
-                return acc
+                return pl.assemble(destination, acc, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 acc_0 = pl.create_tensor([64], dtype=pl.FP32)
                 for i_0, (acc_iter_1,) in pl.range(0, 10, 1, init_values=(acc_0,)):
                     acc_2 = pl.add(acc_iter_1, 1.0)
                     acc_1 = pl.yield_(acc_2)
-                return acc_1
+                return pl.assemble(destination, acc_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1036,21 +1115,25 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(5):
                     result = pl.add(result, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 5, 1, init_values=(result_0,)):
                     result_2 = pl.add(result_iter_1, 1.0)
                     result_1 = pl.yield_(result_2)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1061,19 +1144,23 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = x
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 for i in pl.range(3):
                     a = pl.add(a, 1.0)
                     b = pl.mul(b, 1.5)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = x_0
                 b_0 = pl.mul(x_0, 2.0)
                 for i_0, (a_iter_1, b_iter_2) in pl.range(0, 3, 1, init_values=(a_0, b_0)):
@@ -1081,7 +1168,7 @@ class TestPlainSyntax:
                     b_4 = pl.mul(b_iter_2, 1.5)
                     a_1, b_2 = pl.yield_(a_3, b_4)
                 result_0 = pl.add(a_1, b_2)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1092,20 +1179,24 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(5):
                     temp: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                     pl.add(temp, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i_0 in pl.range(0, 5, 1):
                     temp_0 = pl.mul(x_0, 2.0)
                     pl.add(temp_0, 1.0)
-                return x_0
+                return pl.assemble(destination, x_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1116,24 +1207,28 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(3):
                     for j in pl.range(2):
                         result = pl.add(result, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 3, 1, init_values=(result_0,)):
                     for j_0, (result_iter_2,) in pl.range(0, 2, 1, init_values=(result_iter_1,)):
                         result_3 = pl.add(result_iter_2, 1.0)
                         result_2 = pl.yield_(result_3)
                     result_1 = pl.yield_(result_2)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1144,19 +1239,23 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 outer: pl.Tensor[[64], pl.FP32] = x
                 inner: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 for i in pl.range(2):
                     for j in pl.range(3):
                         inner = pl.add(inner, 1.0)
                     outer = pl.add(outer, inner)
-                return outer
+                return pl.assemble(destination, outer, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 outer_0 = x_0
                 inner_0 = pl.mul(x_0, 2.0)
                 for i_0, (inner_iter_1, outer_iter_1) in pl.range(0, 2, 1, init_values=(inner_0, outer_0)):
@@ -1165,7 +1264,7 @@ class TestPlainSyntax:
                         inner_4 = pl.yield_(inner_5)
                     outer_3 = pl.add(outer_iter_1, inner_4)
                     inner_2, outer_2 = pl.yield_(inner_4, outer_3)
-                return outer_2
+                return pl.assemble(destination, outer_2, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1176,19 +1275,23 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(5):
                     if i == 0:
                         result = pl.mul(result, 2.0)
                     else:
                         result = pl.add(result, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 5, 1, init_values=(result_0,)):
                     if i_0 == 0:
@@ -1198,7 +1301,7 @@ class TestPlainSyntax:
                         result_4 = pl.add(result_iter_1, 1.0)
                         result_5 = pl.yield_(result_4)
                     result_2 = pl.yield_(result_5)
-                return result_2
+                return pl.assemble(destination, result_2, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1209,7 +1312,9 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(3):
                     for j in pl.range(2):
@@ -1217,12 +1322,14 @@ class TestPlainSyntax:
                             result = pl.add(result, 1.0)
                         else:
                             result = pl.mul(result, 1.5)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 3, 1, init_values=(result_0,)):
                     for j_0, (result_iter_3,) in pl.range(0, 2, 1, init_values=(result_iter_1,)):
@@ -1234,7 +1341,7 @@ class TestPlainSyntax:
                             result_7 = pl.yield_(result_6)
                         result_4 = pl.yield_(result_7)
                     result_2 = pl.yield_(result_4)
-                return result_2
+                return pl.assemble(destination, result_2, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1245,7 +1352,9 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = x
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 for i in pl.range(2):
@@ -1255,12 +1364,14 @@ class TestPlainSyntax:
                     else:
                         b = pl.mul(b, 2.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = x_0
                 b_0 = pl.mul(x_0, 2.0)
                 for i_0, (a_iter_1, b_iter_1) in pl.range(0, 2, 1, init_values=(a_0, b_0)):
@@ -1274,7 +1385,7 @@ class TestPlainSyntax:
                         a_6, b_4 = pl.yield_(a_iter_1, b_3)
                     a_2, b_2 = pl.yield_(a_6, b_4)
                 result_0 = pl.add(a_2, b_2)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1285,18 +1396,22 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(2):
                     result = pl.add(result, 1.0)
                 for j in pl.range(3):
                     result = pl.mul(result, 1.5)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 2, 1, init_values=(result_0,)):
                     result_2 = pl.add(result_iter_1, 1.0)
@@ -1304,7 +1419,7 @@ class TestPlainSyntax:
                 for j_0, (result_iter_3,) in pl.range(0, 3, 1, init_values=(result_1,)):
                     result_4 = pl.mul(result_iter_3, 1.5)
                     result_3 = pl.yield_(result_4)
-                return result_3
+                return pl.assemble(destination, result_3, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1315,7 +1430,9 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = x
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 for i in pl.range(1):
@@ -1324,12 +1441,14 @@ class TestPlainSyntax:
                     else:
                         b = pl.add(b, 1.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = x_0
                 b_0 = pl.mul(x_0, 2.0)
                 for i_0, (a_iter_1, b_iter_1) in pl.range(0, 1, 1, init_values=(a_0, b_0)):
@@ -1341,7 +1460,7 @@ class TestPlainSyntax:
                         a_4, b_4 = pl.yield_(a_iter_1, b_3)
                     a_2, b_2 = pl.yield_(a_4, b_4)
                 result_0 = pl.add(a_2, b_2)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1352,23 +1471,27 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(3):
                     result = pl.add(result, 1.0)
                 final: pl.Tensor[[64], pl.FP32] = pl.mul(result, 2.0)
-                return final
+                return pl.assemble(destination, final, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 3, 1, init_values=(result_0,)):
                     result_2 = pl.add(result_iter_1, 1.0)
                     result_1 = pl.yield_(result_2)
                 final_0 = pl.mul(result_1, 2.0)
-                return final_0
+                return pl.assemble(destination, final_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1383,19 +1506,23 @@ class TestPlainSyntax:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(10):
                     if i > 5:
                         pass
                     else:
                         result = pl.add(result, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 10, 1, init_values=(result_0,)):
                     if i_0 > 5:
@@ -1404,7 +1531,7 @@ class TestPlainSyntax:
                         result_3 = pl.add(result_iter_1, 1.0)
                         result_4 = pl.yield_(result_3)
                     result_2 = pl.yield_(result_4)
-                return result_2
+                return pl.assemble(destination, result_2, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1441,7 +1568,7 @@ class TestEscapingVariables:
         body = ir.AssignStmt(out, add_call, span)
 
         # ForStmt with NO iter_args/return_vars (pre-SSA form)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([body], [], span), [], span)
 
         # return out — references variable defined inside loop
         ret = ir.ReturnStmt([out], span)
@@ -1492,23 +1619,27 @@ class TestEscapingVariables:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(4):
                     tmp: pl.Tensor[[64], pl.FP32] = pl.add(result, 1.0)
                     result = pl.add(tmp, 1.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result_0 = x_0
                 for i_0, (result_iter_1,) in pl.range(0, 4, 1, init_values=(result_0,)):
                     tmp_0 = pl.add(result_iter_1, 1.0)
                     result_2 = pl.add(tmp_0, 1.0)
                     result_1 = pl.yield_(result_2)
-                return result_1
+                return pl.assemble(destination, result_1, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1563,7 +1694,9 @@ class TestEscapingVariables:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = x
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 for i in pl.range(4):
@@ -1573,12 +1706,14 @@ class TestEscapingVariables:
                     tmp: pl.Tensor[[64], pl.FP32] = pl.add(x, 2.0)
                     b = pl.add(b, tmp)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a_0 = x_0
                 b_0 = pl.mul(x_0, 2.0)
                 for i_0, (a_iter_1,) in pl.range(0, 4, 1, init_values=(a_0,)):
@@ -1590,7 +1725,7 @@ class TestEscapingVariables:
                     b_2 = pl.add(b_iter_1, tmp_1)
                     b_1 = pl.yield_(b_2)
                 result_0 = pl.add(a_1, b_1)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1633,8 +1768,10 @@ class TestEscapingVariables:
         # then branch: pass (empty — from continue lowering)
         then_body = ir.SeqStmts([], span)
 
-        if_stmt = ir.IfStmt(cond, then_body, else_body, [], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody([else_body], [], span), [], span
+        )
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
         ret = ir.ReturnStmt([out], span)
         func_body = ir.SeqStmts([for_stmt, ret], span)
 
@@ -1684,7 +1821,9 @@ class TestEscapingVariables:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 acc: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(4):
                     k0 = i * 8
@@ -1693,14 +1832,16 @@ class TestEscapingVariables:
                     chunk: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(k0, pl.INT32))
                     acc = pl.add(acc, chunk)
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(acc, 2.0)
-                return result
+                return pl.assemble(destination, result, [0])
 
         # ``k0`` and ``chunk`` are recomputed each iteration and stay plain
         # assignments — only ``acc`` is loop-carried (init_values + yield_).
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 acc_0 = x_0
                 for i_0, (acc_iter_1,) in pl.range(0, 4, 1, init_values=(acc_0,)):
                     k0_0 = i_0 * 8
@@ -1708,7 +1849,7 @@ class TestEscapingVariables:
                     acc_2 = pl.add(acc_iter_1, chunk_0)
                     acc_1 = pl.yield_(acc_2)
                 result_0 = pl.mul(acc_1, 2.0)
-                return result_0
+                return pl.assemble(destination, result_0, [0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1723,7 +1864,9 @@ class TestEscapingVariables:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP32], destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]]
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
                 result = pl.create_tensor([16, 1], dtype=pl.FP32)
                 result = pl.mul(result, 0.0)
                 for b0 in pl.range(0, 16, 4):
@@ -1739,7 +1882,7 @@ class TestEscapingVariables:
                         local_var = pl.add(local_var, 1.0)
                     _tmp = pl.mul(local_var, 3.0)
 
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         # Only the first ``b0`` loop and the inner ``kb`` loop carry a variable.
         # The second ``b0`` loop has no init_values: ``local_var`` is freshly
@@ -1747,7 +1890,9 @@ class TestEscapingVariables:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[16, 128], pl.FP32], destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]]
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
                 result_0 = pl.create_tensor([16, 1], dtype=pl.FP32)
                 result_1 = pl.mul(result_0, 0.0)
                 for b0_0, (result_iter_2,) in pl.range(0, 16, 4, init_values=(result_1,)):
@@ -1761,7 +1906,7 @@ class TestEscapingVariables:
                         local_var_4 = pl.add(local_var_iter_2, 1.0)
                         local_var_3 = pl.yield_(local_var_4)
                     _tmp_0 = pl.mul(local_var_3, 3.0)
-                return out_0
+                return pl.assemble(destination, out_0, [0, 0])
 
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1784,8 +1929,10 @@ class TestSubmitSSA:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
             def consumer(
@@ -1805,7 +1952,8 @@ class TestSubmitSSA:
                 # must reference that latest version in args_, not the param.
                 x = pl.add(x, 1.0)
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.producer, x)
+                    producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.producer, x, producer_out)
                     # deps=[a_tid] lives on Submit::deps_ and must be versioned too.
                     b, b_tid = pl.submit(self.consumer, a, out, deps=[a_tid])
                 return out
@@ -1813,8 +1961,10 @@ class TestSubmitSSA:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
             def consumer(
@@ -1832,7 +1982,8 @@ class TestSubmitSSA:
             ) -> pl.Tensor[[64], pl.FP32]:
                 x_1 = pl.add(x, 1.0)
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.producer, x_1)
+                    producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.producer, x_1, producer_out)
                     b, b_tid = pl.submit(self.consumer, a, out, deps=[a_tid])
                 return out
 
@@ -1841,81 +1992,28 @@ class TestSubmitSSA:
 
 
 class TestMidBodyYieldGuard:
-    """ConvertToSSA rejects a body whose SeqStmts contains a YieldStmt before
-    the trailing position via INTERNAL_CHECK in ExtractYield/ReplaceOrAppendYield.
-
-    Structural pre-verification (NoRedundantBlocks) normally intercepts this
-    shape before ConvertToSSA runs, so the test wraps the call in a
-    VerificationLevel.NONE PassContext to exercise the in-pass assertion.
-    """
-
     def test_for_body_with_mid_body_yield_rejected(self):
-        """ForStmt body shaped as [YieldStmt, AssignStmt] trips
-        AssertNoMidBodyYield. Constructed directly because the DSL parser
-        cannot produce this shape; iter_args ensure the loop-handler path
-        that calls the helpers is exercised.
-        """
-        span = ir.Span.unknown()
+        with pytest.raises(ParserSyntaxError, match="statements after pl.yield_"):
 
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
-        iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
-
-        mid_yield = ir.YieldStmt([iter_arg], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), loop_var, span)
-        body = ir.SeqStmts([mid_yield, trailing_assign], span)
-
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-        for_stmt = ir.ForStmt(
-            loop_var,
-            ir.ConstInt(0, DataType.INDEX, span),
-            ir.ConstInt(10, DataType.INDEX, span),
-            ir.ConstInt(1, DataType.INDEX, span),
-            [iter_arg],
-            body,
-            [rv],
-            span,
-        )
-
-        func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("main", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        ctx = passes.PassContext([], passes.VerificationLevel.NONE)
-        with ctx, pytest.raises(pypto.InternalError, match="YieldStmt at position"):
-            passes.convert_to_ssa()(program)
+            @pl.function
+            def invalid(n: pl.Scalar[pl.INDEX]):
+                for i in pl.range(n):
+                    pl.yield_()
+                    tmp = n + i  # noqa: F841
 
     def test_function_body_with_mid_body_yield_rejected(self):
-        """Function-body SeqStmts with a mid-body YieldStmt trips
-        AssertNoMidBodyYield via ConvertSeq — the path that bypasses the
-        loop/if scope handlers.
-        """
-        span = ir.Span.unknown()
+        with pytest.raises(ParserSyntaxError, match="enclosing if, for or while"):
 
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        dummy_var = ir.Var("dummy", ir.ScalarType(DataType.INT64), span)
-        assign = ir.AssignStmt(dummy_var, a, span)
-        mid_yield = ir.YieldStmt([a], span)
-        ret = ir.ReturnStmt([a], span)
-        func_body = ir.SeqStmts([assign, mid_yield, ret], span)
-        func = ir.Function("main", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        ctx = passes.PassContext([], passes.VerificationLevel.NONE)
-        with ctx, pytest.raises(pypto.InternalError, match="YieldStmt at position"):
-            passes.convert_to_ssa()(program)
+            @pl.function
+            def invalid(n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                pl.yield_()
+                return n
 
 
 class TestCallAttrSubstitution:
     """SSA renaming must reach into Call attrs that hold IR expressions.
 
-    Regression: ``Call.attrs["device"]`` (an ``ExprPtr`` written by the N3
+    Regression: ``Call.attrs["worker"]`` (an ``ExprPtr`` written by the N3
     parser on host_orch → chip_orch dispatches) used to be left untouched by
     ConvertToSSA, leaving a dead reference to the pre-SSA loop induction var.
     MaterializeCommDomainScopes then failed identity-matching the dead Var against any
@@ -1940,18 +2038,18 @@ class TestCallAttrSubstitution:
             nonlocal for_stmt, call
             if isinstance(stmt, ir.ForStmt):
                 for_stmt = stmt
-                walk_stmt(stmt.body)
+                walk_stmt(stmt.body.stmts)
                 return
             if isinstance(stmt, ir.SeqStmts):
                 for s in stmt.stmts:
                     walk_stmt(s)
                 return
             if isinstance(stmt, ir.EvalStmt):
-                if isinstance(stmt.expr, ir.Call) and "device" in dict(stmt.expr.attrs):
+                if isinstance(stmt.expr, ir.Call) and "worker" in dict(stmt.expr.attrs):
                     call = stmt.expr
                 return
             if isinstance(stmt, ir.AssignStmt):
-                if isinstance(stmt.value, ir.Call) and "device" in dict(stmt.value.attrs):
+                if isinstance(stmt.value, ir.Call) and "worker" in dict(stmt.value.attrs):
                     call = stmt.value
                 return
 
@@ -1963,7 +2061,7 @@ class TestCallAttrSubstitution:
     def test_device_var_attr_versioned_with_loop_var(self):
         """``device=r`` must rebind to the versioned induction Var, not the dead
         pre-SSA Var. Verified by object-identity between the ForStmt's
-        ``loop_var`` and the Call's ``attrs['device']`` after SSA."""
+        ``loop_var`` and the Call's ``attrs['worker']`` after SSA."""
         SIZE = 8
 
         @pl.program
@@ -1983,7 +2081,7 @@ class TestCallAttrSubstitution:
 
         After = passes.convert_to_ssa()(Before)
         for_stmt, call = self._find_host_orch_dispatch(After)
-        device_expr = dict(call.attrs)["device"]
+        device_expr = dict(call.attrs)["worker"]
         assert isinstance(device_expr, ir.Var), (
             f"device= attr should remain an ir.Var after SSA, got {type(device_expr).__name__}"
         )
@@ -2066,14 +2164,14 @@ class TestCallAttrSubstitution:
                     walk(s)
             elif isinstance(stmt, ir.EvalStmt):
                 v = stmt.expr
-                if isinstance(v, ir.Call) and "device" in dict(v.attrs):
-                    dev = dict(v.attrs)["device"]
+                if isinstance(v, ir.Call) and "worker" in dict(v.attrs):
+                    dev = dict(v.attrs)["worker"]
                     assert isinstance(dev, ir.ConstInt)
                     seen.append(dev.value)
             elif isinstance(stmt, ir.AssignStmt):
                 v = stmt.value
-                if isinstance(v, ir.Call) and "device" in dict(v.attrs):
-                    dev = dict(v.attrs)["device"]
+                if isinstance(v, ir.Call) and "worker" in dict(v.attrs):
+                    dev = dict(v.attrs)["worker"]
                     assert isinstance(dev, ir.ConstInt)
                     seen.append(dev.value)
 
@@ -2100,13 +2198,13 @@ class TestSpmdCoreNumSubstitution:
             for s in stmt.stmts:
                 out.extend(TestSpmdCoreNumSubstitution._walk(s))
         elif isinstance(stmt, ir.ForStmt):
-            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body))
+            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body.stmts))
         elif isinstance(stmt, ir.ScopeStmt):
             out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body))
         elif isinstance(stmt, ir.IfStmt):
-            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.then_body))
-            if stmt.else_body is not None:
-                out.extend(TestSpmdCoreNumSubstitution._walk(stmt.else_body))
+            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.then_body.stmts))
+            if stmt.has_else():
+                out.extend(TestSpmdCoreNumSubstitution._walk(stmt.else_body.stmts))
         return out
 
     @staticmethod
@@ -2185,9 +2283,7 @@ class TestSpmdCoreNumSubstitution:
 
 
 class TestScopeTransparentToSSA:
-    """RuntimeScopeStmt is transparent to SSA: a for/if body wrapped in a
-    ``with pl.scope()`` keeps its carry-yield *inside* the scope, and
-    ConvertToSSA / SSAVerify must look through the scope to associate it."""
+    """SSA conversion and verification look through runtime scopes in control-flow bodies."""
 
     @staticmethod
     def _verify_ssa(program):
@@ -2195,12 +2291,81 @@ class TestScopeTransparentToSSA:
         ps.insert(passes.IRProperty.SSAForm)
         passes.run_verifier(ps)(program)  # raises on violation
 
+    def test_branch_yield_keeps_loop_result_live_through_runtime_scope(self):
+        """A yield on the branch body keeps the trailing scope's inner loop result live."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                if n > 0:
+                    with pl.scope():
+                        prefix = n + 1
+                        for j in pl.range(n):
+                            last = prefix + j
+                        result = pl.yield_(last)
+                else:
+                    result = pl.yield_(n)
+                return pl.write(destination, [0], result)
+
+        after = passes.convert_to_ssa()(Before)
+        function = after.get_function("main")
+        assert function is not None and isinstance(function.body, ir.SeqStmts)
+        branch, _ = function.body.stmts
+        assert isinstance(branch, ir.IfStmt)
+        (scope,) = branch.then_body.stmts.stmts
+        assert isinstance(scope, ir.RuntimeScopeStmt)
+        assert isinstance(scope.body, ir.SeqStmts)
+        prefix, loop = scope.body.stmts
+        assert isinstance(prefix, ir.AssignStmt)
+        assert isinstance(loop, ir.ForStmt)
+        assert len(loop.iter_args) == 1
+        (loop_result,) = loop.return_vars
+        (branch_value,) = branch.then_body.yield_values
+        assert branch_value.same_as(loop_result)
+        self._verify_ssa(after)
+
+    def test_use_after_if_keeps_arm_loop_results_live_for_phi(self):
+        """Both arms must produce loop results when a later use needs an implicit phi."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                if n > 0:
+                    for j in pl.range(n):
+                        last = n + j
+                else:
+                    for k in pl.range(1):
+                        last = n - k
+                return pl.write(destination, [0], last)
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                if n > 0:
+                    for j, (incoming,) in pl.range(n, init_values=(n,)):
+                        updated = n + j
+                        then_result = pl.yield_(updated)
+                    result = pl.yield_(then_result)
+                else:
+                    for k, (incoming,) in pl.range(1, init_values=(n,)):
+                        updated = n - k
+                        else_result = pl.yield_(updated)
+                    result = pl.yield_(else_result)
+                return pl.write(destination, [0], result)
+
+        after = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(after, Expected)
+        self._verify_ssa(after)
+
     def test_loop_carried_yield_inside_scope_converts_and_verifies(self):
         from pypto import backend  # noqa: PLC0415
         from pypto.backend import BackendType  # noqa: PLC0415
 
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
         try:
 
             @pl.program
@@ -2230,6 +2395,75 @@ class TestScopeTransparentToSSA:
             backend.reset_for_testing()
 
 
+@pytest.mark.parametrize("scope", ["pl.spmd(1)", "pl.at(level=pl.Level.CORE_GROUP)"])
+@pytest.mark.parametrize("branches", ["call_scope", "scope_call", "scope_scope", "explicit_binding"])
+def test_dispatch_capture_merges_branch_dependency(scope, branches):
+    call = "ready = self.stage(x, scratch)"
+    store = "pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], scratch)"
+    dispatch = f"with {scope} as ready:\n                {store}"
+    then = call if branches in ("call_scope", "explicit_binding") else dispatch
+    otherwise = call if branches == "scope_call" else dispatch
+    if branches == "explicit_binding":
+        otherwise = otherwise.replace("as ready", "as done") + "\n            ready = done"
+    before = pl.parse_program(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Inline)
+    def stage(self, x: pl.Tensor[[64], pl.FP32], scratch: pl.Tensor[[64], pl.FP32]) -> pl.Scalar[pl.TASK_ID]:
+        with pl.spmd(1) as done:
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], scratch)
+        return done
+
+    @pl.function
+    def main(self, x: pl.Tensor[[64], pl.FP32], scratch: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INDEX]):
+        if flag > 0:
+            {then}
+        else:
+            {otherwise}
+        with pl.spmd(1, deps=[ready]):
+            pl.store(pl.load(scratch, [0], [64]), [pl.tile.get_block_idx()], x)
+""")
+    after = passes.convert_to_ssa()(passes.inline_functions()(before))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SSAForm)
+    assert passes.PropertyVerifierRegistry.verify(props, after) == []
+    main = after.get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    branch, consumer = main.body.stmts
+    assert isinstance(branch, ir.IfStmt) and isinstance(consumer, ir.SpmdScopeStmt)
+    (merged,) = branch.return_vars
+    (edge,) = consumer.attrs["manual_dep_edges"]
+    assert edge.same_as(merged)
+
+
+def test_spmd_capture_loop_uses_incoming_and_yields_completed_task():
+    before = pl.parse_program("""@pl.program
+class Program:
+    @pl.function
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.spmd(1) as ready:
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+        for i in pl.range(n):
+            with pl.spmd(1, deps=[ready]) as ready:
+                pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+        with pl.spmd(1, deps=[ready]):
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+""")
+    main = passes.convert_to_ssa()(before).get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    seed, loop, consumer = main.body.stmts[-3:]
+    assert isinstance(seed, ir.SpmdScopeStmt) and isinstance(consumer, ir.SpmdScopeStmt)
+    assert isinstance(loop, ir.ForStmt) and isinstance(loop.body, ir.ControlFlowBody)
+    (incoming,) = loop.iter_args
+    assert incoming.initValue.same_as(seed.attrs["task_id_var"])
+    _, producer, writeback = loop.body.stmts.stmts
+    assert isinstance(producer, ir.SpmdScopeStmt) and isinstance(writeback, ir.AssignStmt)
+    (backedge,) = loop.body.yield_values
+    assert producer.attrs["manual_dep_edges"][0].same_as(incoming)
+    assert writeback.value.same_as(producer.attrs["task_id_var"])
+    assert backedge.same_as(writeback.var)
+    assert consumer.attrs["manual_dep_edges"][0].same_as(loop.return_vars[0])
+
+
 class TestScopeOutlineBoundary:
     """For non-``RuntimeScopeStmt`` scopes, ``ConvertScope`` blocks
     inner-loop escaping-var promotion for variables first-defined inside
@@ -2245,6 +2479,8 @@ class TestScopeOutlineBoundary:
         def walk(s):
             if s is None:
                 return
+            if isinstance(s, ir.ControlFlowBody):
+                walk(s.stmts)
             if isinstance(s, ir.ForStmt):
                 out.append(s)
             for attr in ("body", "then_body", "else_body"):
@@ -2257,6 +2493,90 @@ class TestScopeOutlineBoundary:
 
         walk(stmt)
         return out
+
+    def test_scope_dependency_keeps_loop_result_live(self):
+        """A dependency on a scope attr alone must keep the loop's TaskId live."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+                with pl.manual_scope():
+                    with pl.at(level=pl.Level.CORE_GROUP) as seed:
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                    for i in pl.range(1):
+                        ready = seed
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                return c
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration, strict_ssa=True)
+            def main(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+                with pl.manual_scope():
+                    with pl.at(level=pl.Level.CORE_GROUP) as seed:
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                    for i, (incoming,) in pl.range(1, init_values=(seed,)):
+                        ready: pl.Scalar[pl.TASK_ID] = seed
+                        result: pl.Scalar[pl.TASK_ID] = pl.yield_(ready)
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[result]):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                return c
+
+        After = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(After, Expected)
+
+    @pytest.mark.parametrize("overwrite_iters", [0, 4])
+    def test_scope_dependency_keeps_incoming_value_across_second_loop(self, overwrite_iters):
+        """The second loop must start with the first loop's result."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                source: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+            ) -> tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+                with pl.manual_scope():
+                    with pl.at(level=pl.Level.CORE_GROUP) as latest:
+                        pl.store(pl.load(source, [0, 0], [128, 128]), [0, 0], source)
+                    for i in pl.range(1):
+                        ready = latest
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[latest]) as seed:
+                        pl.store(pl.load(source, [0, 0], [128, 128]), [0, 0], source)
+                    for j in pl.range(overwrite_iters):
+                        ready = seed
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                return source, c
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration, strict_ssa=True)
+            def main(
+                self,
+                source: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+            ) -> tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+                with pl.manual_scope():
+                    with pl.at(level=pl.Level.CORE_GROUP) as latest:
+                        pl.store(pl.load(source, [0, 0], [128, 128]), [0, 0], source)
+                    for i, (initial,) in pl.range(1, init_values=(latest,)):
+                        first: pl.Scalar[pl.TASK_ID] = latest
+                        before_overwrite: pl.Scalar[pl.TASK_ID] = pl.yield_(first)
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[latest]) as seed:
+                        pl.store(pl.load(source, [0, 0], [128, 128]), [0, 0], source)
+                    for j, (incoming,) in pl.range(overwrite_iters, init_values=(before_overwrite,)):
+                        second: pl.Scalar[pl.TASK_ID] = seed
+                        result: pl.Scalar[pl.TASK_ID] = pl.yield_(second)
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[result]):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+                return source, c
+
+        After = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(After, Expected)
 
     def test_scope_blocks_escaping_var_promotion_in_inner_loop(self):
         """Issue #1351. A var first-defined inside ``pl.at`` body must NOT
@@ -2533,6 +2853,67 @@ class TestArbitraryAttrKeyRemap:
         collector.visit_function(main)
         for var in collector.attr_vars:
             assert id(var) in bound, f"Call attr references unbound Var {var.name_hint}"
+
+
+class TestRegisterScopes:
+    """A VF boundary preserves Tile versions and ordinary loop SSA carries."""
+
+    @staticmethod
+    def program(loop_stop=None, chain=False):
+        span = ir.Span.unknown()
+        tile_type = ir.TileType([128], DataType.FP32, memory_space=ir.MemorySpace.Vec)
+        src, dst = ir.Var("src", tile_type, span), ir.Var("dst", tile_type, span)
+        x = ir.Var("x", ir.RegType(64, DataType.FP32, ir.RegKind.VecReg), span)
+        load = ir.AssignStmt(
+            x,
+            ir.create_op_call("reg.load", [src, ir.ConstInt(0, DataType.INDEX, span)], {"lanes": 64}, span),
+            span,
+        )
+        store = ir.AssignStmt(
+            dst,
+            ir.create_op_call("reg.store", [dst, ir.ConstInt(0, DataType.INDEX, span), x], span=span),
+            span,
+        )
+        if chain:
+            # The verifier intentionally accepts only store-return Tile inputs
+            # from outside the region in this fixture; exercise chained stores
+            # through the same destination to test SSA ordering independently.
+            first = ir.Var("first", tile_type, span)
+            store = ir.AssignStmt(
+                first,
+                ir.create_op_call("reg.store", [dst, ir.ConstInt(0, DataType.INDEX, span), x], span=span),
+                span,
+            )
+        if loop_stop is not None:
+            store = ir.ForStmt(
+                ir.Var("i", ir.ScalarType(DataType.INDEX), span),
+                ir.ConstInt(0, DataType.INDEX, span),
+                ir.ConstInt(loop_stop, DataType.INDEX, span),
+                ir.ConstInt(1, DataType.INDEX, span),
+                [],
+                ir.ControlFlowBody([store], [], span),
+                [],
+                span,
+            )
+        scope = ir.RegScopeStmt("", ir.SeqStmts([load, store], span), span)
+        body = ir.SeqStmts([scope, ir.ReturnStmt([dst], span)], span)
+        function = ir.Function("kernel", [src, dst], [tile_type], body, span, type=ir.FunctionType.AIV)
+        return ir.Program([function], "RegisterSSA", span)
+
+    def test_same_name_store_version_is_visible_after_scope(self):
+        after = passes.convert_to_ssa()(self.program())
+        function = next(iter(after.functions.values()))
+        assert isinstance(function.body, ir.SeqStmts)
+        scope, returned = function.body.stmts
+        assert isinstance(scope, ir.RegScopeStmt)
+        assert isinstance(scope.body, ir.SeqStmts)
+        assert isinstance(returned, ir.ReturnStmt)
+        store = scope.body.stmts[1]
+        assert isinstance(store, ir.AssignStmt)
+        assert isinstance(store.value, ir.Call)
+        assert returned.value[0] is store.var
+        assert store.var is not function.params[1]
+        assert store.value.args[0] is function.params[1]
 
 
 if __name__ == "__main__":

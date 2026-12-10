@@ -77,6 +77,382 @@ def test_explicit_allocation_defines_a_buffer():
     assert _verify(_program(ir.AssignStmt(destination, allocation, SPAN))) == []
 
 
+def _receive_setup(
+    reserve,
+    *,
+    pipe=1,
+    slots=2,
+    local_slots: int | None = 2,
+    slot_size=2048,
+    cube=False,
+    mask=None,
+    copy_address=False,
+) -> list[ir.Stmt]:
+    address = _var(f"address_{pipe}", ir.ScalarType(DataType.INT32))
+    addr = _call("buffer.peer_reserve_addr", [reserve], address.type)
+    zero = ir.ConstInt(0, DataType.INT32, SPAN)
+    assignments: list[ir.Stmt] = [ir.AssignStmt(address, addr, SPAN)]
+    if copy_address:
+        alias = _var("alias", address.type)
+        assignments.append(ir.AssignStmt(alias, address, SPAN))
+        address = alias
+    init = _call(
+        "system.aic_initialize_pipe" if cube else "system.aiv_initialize_pipe",
+        [zero, address] if cube else [address, zero],
+        kwargs={
+            "dir_mask": (2 if cube else 1) if mask is None else mask,
+            "slot_size": slot_size,
+            "slot_num": slots,
+            **({"local_slot_num": local_slots} if local_slots is not None else {}),
+            "id": pipe,
+        },
+    )
+    return [*assignments, ir.EvalStmt(init, SPAN)]
+
+
+@pytest.mark.parametrize(
+    "case,diagnostic",
+    [
+        ("balanced", None),
+        ("alias_before_release", None),
+        ("alias_after_release", "used after release"),
+        ("direct_after_release", "used after release"),
+        ("release_view", "oldest outstanding pop"),
+        ("wrong_pipe", "oldest outstanding pop"),
+        ("reverse_release", "oldest outstanding pop"),
+        ("double_release", "used after release"),
+        ("missing_release", "missing its release"),
+        ("foreign_reserve", "declared reserve"),
+        ("use_reserve_as_payload", "only supply an initializer address"),
+    ],
+)
+def test_peer_fifo_borrow_lifetime(case, diagnostic):
+    reserve_type = ir.BufferType([4096], DataType.UINT8, ir.MemorySpace.Vec, fractal=1)
+    reserve = _var("reserve", reserve_type)
+    first, second, view = _var("first"), _var("second"), _var("view")
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+
+    def use(value):
+        return ir.EvalStmt(_call("buffer.peer_push", [value, extents], kwargs={"id": 2}), SPAN)
+
+    declaration = _call("buffer.peer_reserve", [], reserve_type, {"size": 4096, "base": 0, "name": "rx"})
+    statements: list[ir.Stmt] = (
+        [ir.AssignStmt(reserve, declaration, SPAN)] if case != "foreign_reserve" else []
+    )
+    if case != "foreign_reserve":
+        statements.extend(_receive_setup(reserve))
+    statements.append(_peer_pop(first, reserve))
+    if case in {"alias_before_release", "alias_after_release", "release_view"}:
+        statements.append(ir.AssignStmt(view, _call("buffer.reshape", [first], view.type), SPAN))
+    if case == "use_reserve_as_payload":
+        statements.append(ir.EvalStmt(_call("buffer.copy", [reserve, reserve]), SPAN))
+    if case in {"balanced", "reverse_release"}:
+        statements.append(_peer_pop(second, reserve))
+    if case == "alias_before_release":
+        statements.append(use(view))
+    if case == "reverse_release":
+        statements.append(_peer_free(second))
+    if case != "missing_release":
+        statements.append(
+            _peer_free(view if case == "release_view" else first, 0 if case == "wrong_pipe" else 1)
+        )
+    if case == "balanced":
+        statements.append(_peer_free(second))
+    if case == "alias_after_release":
+        statements.append(use(view))
+    if case == "direct_after_release":
+        statements.append(use(first))
+    if case == "double_release":
+        statements.append(_peer_free(first))
+    program = _program(ir.SeqStmts(statements, SPAN), [reserve] if case == "foreign_reserve" else [])
+    if diagnostic:
+        _assert_error(program, diagnostic)
+    else:
+        assert _verify(program) == []
+
+
+def _peer_reserve(name="rx", size=4096, base=0, space=ir.MemorySpace.Vec):
+    desc = ir.BufferType([size], DataType.UINT8, space, fractal=1)
+    var = _var(name, desc)
+    call = _call("buffer.peer_reserve", [], desc, {"name": name, "size": size, "base": base})
+    return var, ir.AssignStmt(var, call, SPAN)
+
+
+def _peer_pop(var, reserve, pipe=1):
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    call = _call("buffer.peer_pop", [reserve, extents], var.type, {"id": pipe})
+    return ir.AssignStmt(var, call, SPAN)
+
+
+def _peer_free(var, pipe=1):
+    return ir.EvalStmt(_call("buffer.peer_free", [var], kwargs={"id": pipe, "split": 0}), SPAN)
+
+
+@pytest.mark.parametrize("depth,free_first,valid", [(1, False, False), (1, True, True), (2, False, True)])
+def test_peer_fifo_live_slots(depth, free_first, valid):
+    reserve, declaration = _peer_reserve(size=2048 * depth)
+    first, second = _var("first"), _var("second")
+    stmts: list[ir.Stmt] = [
+        declaration,
+        *_receive_setup(reserve, local_slots=depth),
+        _peer_pop(first, reserve),
+    ]
+    if free_first:
+        stmts.extend([_peer_free(first), _peer_pop(second, reserve)])
+    else:
+        stmts.extend([_peer_pop(second, reserve), _peer_free(first)])
+    stmts.append(_peer_free(second))
+    program = _program(ir.SeqStmts(stmts, SPAN))
+    if valid:
+        assert _verify(program) == []
+    else:
+        _assert_error(program, "overwrite an outstanding borrow")
+
+
+@pytest.mark.parametrize(
+    "size,slot_bytes,diagnostic",
+    [
+        (2048, 2048, "enough local reserve storage"),
+        (4096, 1024, "initialized slot size"),
+    ],
+)
+def test_peer_fifo_geometry_must_fit(size, slot_bytes, diagnostic):
+    reserve, declaration = _peer_reserve(size=size)
+    payload = _var("payload")
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve, slot_size=slot_bytes),
+            _peer_pop(payload, reserve),
+            _peer_free(payload),
+        ],
+        SPAN,
+    )
+    _assert_error(_program(stmts), diagnostic)
+
+
+@pytest.mark.parametrize("setup_kind", ["missing", "conditional", "wrong_reserve"])
+def test_peer_fifo_pop_requires_dominating_reserve_binding(setup_kind):
+    reserve, declaration = _peer_reserve()
+    other, declare_other = _peer_reserve("other", base=4096)
+    payload = _var("payload")
+    stmts: list[ir.Stmt] = [declaration, declare_other]
+    if setup_kind == "conditional":
+        stmts.append(
+            ir.IfStmt(
+                ir.ConstBool(True, SPAN),
+                ir.ControlFlowBody(_receive_setup(reserve), [], SPAN),
+                ir.ControlFlowBody(SPAN),
+                [],
+                SPAN,
+            )
+        )
+    elif setup_kind == "wrong_reserve":
+        stmts.extend(_receive_setup(other))
+    stmts.extend([_peer_pop(payload, reserve), _peer_free(payload)])
+    _assert_error(_program(ir.SeqStmts(stmts, SPAN)), "dominating receive initializer")
+
+
+@pytest.mark.parametrize(
+    "first_base,base,disjoint", [(0, 1024, False), (0, 4096, True), (-1, -1, True), (-1, 4096, False)]
+)
+def test_peer_fifo_concurrent_pipe_storage(first_base, base, disjoint):
+    reserve, declaration = _peer_reserve(base=first_base)
+    other, declare_other = _peer_reserve("other", base=base)
+    first, second = _var("first"), _var("second")
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            declare_other,
+            *_receive_setup(reserve),
+            *_receive_setup(other, pipe=2),
+            _peer_pop(first, reserve),
+            _peer_pop(second, other, 2),
+            _peer_free(second, 2),
+            _peer_free(first),
+        ],
+        SPAN,
+    )
+    if disjoint:
+        assert _verify(_program(stmts)) == []
+    else:
+        _assert_error(_program(stmts), "overlaps another pipe")
+
+
+@pytest.mark.parametrize("mask,valid", [(1, True), (3, True), (5, False), (2, False)])
+def test_peer_fifo_receive_mask_and_address_copy(mask, valid):
+    reserve, declaration = _peer_reserve()
+    payload = _var("payload")
+    stmts = [
+        declaration,
+        *_receive_setup(reserve, mask=mask, copy_address=True),
+        _peer_pop(payload, reserve),
+        _peer_free(payload),
+    ]
+    program = _program(ir.SeqStmts(stmts, SPAN), func_type=ir.FunctionType.AIV)
+    if valid:
+        assert _verify(program) == []
+    else:
+        _assert_error(program, "dominating receive initializer")
+
+
+@pytest.mark.parametrize("cube,mask", [(False, 1), (False, 3), (True, 2), (True, 3)])
+@pytest.mark.parametrize("both_operands", [False, True])
+def test_peer_fifo_local_reserve_cannot_occupy_peer_operand(cube, mask, both_operands):
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat if cube else ir.MemorySpace.Vec)
+    address = _var("address", ir.ScalarType(DataType.INT32))
+    bind = ir.AssignStmt(address, _call("buffer.peer_reserve_addr", [reserve], address.type), SPAN)
+    receive = address if both_operands else ir.ConstInt(0, DataType.INT32, SPAN)
+    init = _call(
+        "system.aic_initialize_pipe" if cube else "system.aiv_initialize_pipe",
+        [address, receive] if cube else [receive, address],
+        kwargs={"dir_mask": mask, "slot_size": 2048, "slot_num": 2},
+    )
+    body = ir.SeqStmts([declaration, bind, ir.EvalStmt(init, SPAN)], SPAN)
+    program = _program(body, func_type=ir.FunctionType.AIC if cube else ir.FunctionType.AIV)
+    _assert_error(program, "local reserve address cannot be used in the peer operand")
+
+
+@pytest.mark.parametrize("cube,func_type", [(True, ir.FunctionType.AIV), (False, ir.FunctionType.AIC)])
+def test_peer_fifo_initializer_core_side(cube, func_type):
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat if cube else ir.MemorySpace.Vec)
+    body = ir.SeqStmts([declaration, *_receive_setup(reserve, cube=cube)], SPAN)
+    _assert_error(_program(body, func_type=func_type), "enclosing core side")
+
+
+@pytest.mark.parametrize("same_slot", [False, True])
+def test_peer_fifo_copy_between_live_borrows(same_slot):
+    reserve, declaration = _peer_reserve()
+    first, second, view = _var("first"), _var("second"), _var("view")
+    stmts = [
+        declaration,
+        *_receive_setup(reserve),
+        _peer_pop(first, reserve),
+        _peer_pop(second, reserve),
+        ir.AssignStmt(view, _call("buffer.reshape", [first], view.type), SPAN),
+        ir.EvalStmt(_call("buffer.copy", [view, first if same_slot else second]), SPAN),
+        _peer_free(first),
+        _peer_free(second),
+    ]
+    program = _program(ir.SeqStmts(stmts, SPAN))
+    if same_slot:
+        _assert_error(program, "rejects partially overlapping")
+    else:
+        assert _verify(program) == []
+
+
+def test_peer_fifo_cube_receive_uses_second_operand_and_implicit_local_depth():
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat)
+    desc = ir.BufferType([16, 32], DataType.FP32, ir.MemorySpace.Mat)
+    first, second = _var("first", desc), _var("second", desc)
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve, local_slots=None, cube=True),
+            _peer_pop(first, reserve),
+            _peer_pop(second, reserve),
+            _peer_free(first),
+            _peer_free(second),
+        ],
+        SPAN,
+    )
+    assert _verify(_program(stmts, func_type=ir.FunctionType.AIC)) == []
+
+
+def test_peer_fifo_borrow_spans_nested_statement_sequence():
+    reserve, declaration = _peer_reserve()
+    payload = _var("payload")
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    use = ir.EvalStmt(_call("buffer.peer_push", [payload, extents], kwargs={"id": 2}), SPAN)
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve),
+            _peer_pop(payload, reserve),
+            ir.SeqStmts([use], SPAN),
+            _peer_free(payload),
+        ],
+        SPAN,
+    )
+    assert _verify(_program(stmts)) == []
+
+
+def test_peer_fifo_effects_identify_the_borrowed_storage():
+    result = ir.get_op_buffer_result_spec("buffer.peer_pop")
+    assert result.behavior == ir.BufferResultBehavior.Borrow
+    assert result.alias_arg == 0
+    for name, data_access in (
+        ("buffer.peer_push", ir.BufferAccess.Read),
+        ("buffer.peer_pop", ir.BufferAccess.Write),
+        ("buffer.peer_free", ir.BufferAccess.None_),
+    ):
+        effect = ir.get_op_buffer_arg_effect(name, 0)
+        assert effect.data == data_access
+        assert effect.metadata == ir.BufferAccess.Read
+
+
+def test_peer_fifo_branches_cannot_release_each_others_borrows():
+    reserve_type = ir.BufferType([4096], DataType.UINT8, ir.MemorySpace.Vec, fractal=1)
+    reserve = _var("reserve", reserve_type)
+    payload = _var("payload")
+    declaration = _call("buffer.peer_reserve", [], reserve_type, {"size": 4096, "name": "rx"})
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    receive = ir.AssignStmt(payload, _call("buffer.peer_pop", [reserve, extents], payload.type), SPAN)
+    release = ir.EvalStmt(_call("buffer.peer_free", [payload], kwargs={"split": 0}), SPAN)
+    branch = ir.IfStmt(
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([receive], [], SPAN),
+        ir.ControlFlowBody([release], [], SPAN),
+        [],
+        SPAN,
+    )
+    _assert_error(
+        _program(
+            ir.SeqStmts(
+                [ir.AssignStmt(reserve, declaration, SPAN), *_receive_setup(reserve, pipe=0), branch], SPAN
+            )
+        ),
+        "borrow escapes the then body",
+    )
+
+
+def test_peer_fifo_reserve_binding_preserves_declared_capacity():
+    full = ir.BufferType([4096], DataType.UINT8, ir.MemorySpace.Vec, fractal=1)
+    small = ir.BufferType([64], DataType.UINT8, ir.MemorySpace.Vec, fractal=1)
+    reserve = _var("reserve", full)
+    declaration = _call("buffer.peer_reserve", [], small, {"size": 64, "name": "rx"})
+    _assert_error(_program(ir.AssignStmt(reserve, declaration, SPAN)), "retain its byte descriptor")
+
+
+@pytest.mark.parametrize(
+    "selector, destination_address, overlaps",
+    [(0, 128, False), (1, 128, True), (None, 256, True), (None, 384, False)],
+)
+def test_slot_windows_cover_every_possible_placed_address(selector, destination_address, overlaps):
+    element = ir.BufferType([1, 32], DataType.FP32, ir.MemorySpace.Vec)
+    group = _var("group", ir.MultiBufferType(element, 3))
+    source = _var("source", element)
+    destination = _var("destination", element)
+    index = _var("index", ir.ScalarType(DataType.INDEX)) if selector is None else _int(selector)
+    valid = ir.MakeTuple([], SPAN)
+    body = ir.SeqStmts(
+        [
+            ir.AssignStmt(group, _call("buffer.alloc_multi", [valid, _int(0)], group.type), SPAN),
+            ir.AssignStmt(source, _call("buffer.slot", [group, index], element), SPAN),
+            ir.AssignStmt(
+                destination, _call("buffer.alloc", [valid, _int(destination_address)], element), SPAN
+            ),
+            ir.EvalStmt(_call("buffer.recip", [source, destination]), SPAN),
+        ],
+        SPAN,
+    )
+    program = _program(body, [index] if selector is None else [])
+    if overlaps:
+        _assert_error(program, "requires disjoint")
+    else:
+        assert _verify(program) == []
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_incoming_buffer_parameter_cannot_be_redefined(nested):
     incoming = _var("incoming", ir.TupleType([_buffer_type()]) if nested else _buffer_type())
@@ -263,7 +639,11 @@ def test_shared_window_size_is_rechecked_in_each_lexical_scope(use, escape):
     use_stmt = ir.EvalStmt(operand, SPAN)
     then_body = ir.SeqStmts([ir.AssignStmt(size, _int(2048), SPAN), use_stmt], SPAN)
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), then_body, use_stmt if escape == "sibling_branch" else None, [], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody(then_body, [], SPAN),
+        ir.ControlFlowBody([use_stmt] if escape == "sibling_branch" else [], [], SPAN),
+        [],
+        SPAN,
     )
     body = ir.SeqStmts([branch, use_stmt], SPAN) if escape == "after_branch" else branch
     diagnostics = _verify(_program(body))
@@ -408,26 +788,16 @@ def test_function_attributes_cannot_hide_buffer_references(form):
 @pytest.mark.parametrize("scope_type", [ir.InCoreScopeStmt, ir.RuntimeScopeStmt, ir.ClusterScopeStmt])
 def test_scope_attributes_cannot_hide_buffer_references(scope_type, form):
     source = _var("source")
-    carrier = ir.ForStmt(
-        _var("i", ir.ScalarType(DataType.INDEX)),
-        _int(0),
-        _int(2),
-        _int(1),
-        [],
-        ir.ReturnStmt(SPAN),
-        [],
-        SPAN,
-        attrs={"hidden_buffer": _hidden_buffer_attr(source, form)},
-    )
-    # Scope attrs have no public mutation API. ForStmt supplies the same span,
-    # body and attrs wire fields; scope readers ignore its extra loop fields.
-    # Replace only the MessagePack node-kind string, without an optional Python
-    # MessagePack dependency or manually encoding buffer/attribute descriptors.
-    payload = bytes(ir.serialize(carrier))
-    marker = b"\xa4type\xa7ForStmt"
-    kind = scope_type.__name__.encode()
-    assert len(kind) < 32 and payload.count(marker) == 1
-    restored = ir.deserialize(payload.replace(marker, b"\xa4type" + bytes([0xA0 + len(kind)]) + kind))
+    kind = ir.ScopeKind[scope_type.__name__.removesuffix("ScopeStmt")]
+    builder = ir.IRBuilder()
+    with builder.function("test"):
+        with builder.scope(
+            kind,
+            manual=False if kind == ir.ScopeKind.Runtime else None,
+            attrs=[("hidden_buffer", _hidden_buffer_attr(source, form))],
+        ) as scope:
+            builder.emit(ir.ReturnStmt(SPAN))
+    restored = scope.get_result()
     assert isinstance(restored, scope_type)
     _assert_error(_program(restored), "Scope attribute 'hidden_buffer'")
 
@@ -440,7 +810,7 @@ def test_for_attributes_cannot_hide_buffer_references():
         _int(2),
         _int(1),
         [],
-        ir.YieldStmt(SPAN),
+        ir.ControlFlowBody(SPAN),
         [],
         SPAN,
         attrs={"hidden_buffer": [source]},
@@ -498,40 +868,50 @@ def test_control_flow_buffer_slots_are_rejected(kind, nested):
     source, result = _var("source", type_), _var("result", type_)
     condition = ir.ConstBool(True, SPAN)
     if kind == "if":
-        body = ir.IfStmt(
-            condition, ir.YieldStmt([source], SPAN), ir.YieldStmt([source], SPAN), [result], SPAN
+        stmt = ir.IfStmt(
+            condition,
+            ir.ControlFlowBody([], [source], SPAN, SPAN),
+            ir.ControlFlowBody([], [source], SPAN, SPAN),
+            [result],
+            SPAN,
         )
     else:
         carry = ir.IterArg("carry", type_, source, SPAN)
-        yield_stmt = ir.YieldStmt([carry], SPAN)
+        body = ir.ControlFlowBody([], [carry], SPAN, SPAN)
         if kind == "for":
-            body = ir.ForStmt(
+            stmt = ir.ForStmt(
                 _var("i", ir.ScalarType(DataType.INDEX)),
                 _int(0),
                 _int(2),
                 _int(1),
                 [carry],
-                yield_stmt,
+                body,
                 [result],
                 SPAN,
             )
         else:
-            body = ir.WhileStmt(condition, [carry], yield_stmt, [result], SPAN)
-    _assert_error(_program(body, [source]), "return_vars")
+            stmt = ir.WhileStmt(condition, [carry], body, [result], SPAN)
+    _assert_error(_program(stmt, [source]), "return_vars")
 
 
 def test_buffer_yield_is_rejected_without_return_vars():
     source = _var("source")
-    branch = ir.IfStmt(ir.ConstBool(True, SPAN), ir.YieldStmt([source], SPAN), None, [], SPAN)
-    _assert_error(_program(branch, [source]), "Yield values")
+    with pytest.raises(ValueError, match="yield"):
+        ir.IfStmt(
+            ir.ConstBool(True, SPAN),
+            ir.ControlFlowBody([], [source], SPAN),
+            ir.ControlFlowBody(SPAN),
+            [],
+            SPAN,
+        )
 
 
 def test_scalar_control_flow_can_write_outer_buffers():
     source, destination = _var("source"), _var("destination")
     carry = ir.IterArg("carry", ir.ScalarType(DataType.INDEX), _int(0), SPAN)
     result = _var("result", carry.type)
-    body = ir.SeqStmts(
-        [ir.EvalStmt(_call("buffer.copy", [source, destination]), SPAN), ir.YieldStmt([carry], SPAN)], SPAN
+    body = ir.ControlFlowBody(
+        [ir.EvalStmt(_call("buffer.copy", [source, destination]), SPAN)], [carry], SPAN, SPAN
     )
     loop = ir.ForStmt(_var("i", carry.type), _int(0), _int(2), _int(1), [carry], body, [result], SPAN)
     assert _verify(_program(loop, [source, destination])) == []
@@ -570,7 +950,11 @@ def test_use_before_definition_is_checked_by_existing_verifier():
 def test_branch_local_allocation_cannot_escape_a_region_without_results():
     destination, local = _var("destination"), _var("local")
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), ir.AssignStmt(local, _allocation(local.type), SPAN), None, [], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([ir.AssignStmt(local, _allocation(local.type), SPAN)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
     )
     use = ir.EvalStmt(_call("buffer.copy", [local, destination]), SPAN)
     _assert_error(_program(ir.SeqStmts([branch, use], SPAN), [destination]), "local", rule="UseAfterDefCheck")

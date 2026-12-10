@@ -25,6 +25,10 @@ Two modes show the same shift from the two sides of the RMA:
     ``y[r] = x[(r-1) % N]``
 
 Run + walkthrough: see docs/en/user/distributed/10-remote_load_store.md
+
+Legacy Python API example: platform= calls below are retained for compatibility
+and emit DeprecationWarning. New Python code should use backend_type and
+execution_mode; see docs/en/dev/08-entry-points.md#legacy-platform-examples.
 """
 
 import argparse
@@ -42,9 +46,9 @@ SIZE = 64
 @pl.jit.incore
 def shift_by_load(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: stage your slice, barrier, then remote_load the next rank's."""
     ctx = pld.get_comm_ctx(data)
@@ -65,9 +69,9 @@ def shift_by_load(
 @pl.jit.incore
 def shift_by_store(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: remote_store your slice into the next rank, then read your own."""
     ctx = pld.get_comm_ctx(data)
@@ -89,21 +93,21 @@ def shift_by_store(
 @pl.jit
 def per_rank_load(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
-    return shift_by_load(x, y, data, signal)
+    return shift_by_load(x, data, signal, y)
 
 
 @pl.jit
 def per_rank_store(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
-    return shift_by_store(x, y, data, signal)
+    return shift_by_store(x, data, signal, y)
 
 
 @pl.jit.host
@@ -116,7 +120,7 @@ def ring_shift_load(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        per_rank_load(x[r], y[r], data, signal, device=r)
+        per_rank_load(x[r], data, signal, y[r], device=r)
 
 
 @pl.jit.host
@@ -129,7 +133,7 @@ def ring_shift_store(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        per_rank_store(x[r], y[r], data, signal, device=r)
+        per_rank_store(x[r], data, signal, y[r], device=r)
 
 
 def expected_shift(inputs: torch.Tensor, store_mode: bool) -> torch.Tensor:

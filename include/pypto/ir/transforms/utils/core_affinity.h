@@ -38,13 +38,25 @@ std::optional<MemorySpace> GetFirstTileArgMemory(const CallPtr& call);
 
 CVDirection ClassifyMoveDirection(const CallPtr& call);
 
-/// True when the call's execution lane is STATED rather than inferred. Two ways
-/// to state one:
+/// A manually authored get_buf/rls_buf operates on exactly one core's pipeline.
+bool IsBufferToken(const CallPtr& call);
+
+/// True when `call` is one of the zero-operand pipe barriers (`system.bar_*`).
+///
+/// They share two properties no other op has: each drains ONE hardware pipeline
+/// (so a mixed kernel may pin one to a lane with `core_type`, rule 2b-bis), and
+/// each carries no operand, so nothing in the def-use graph orders it against
+/// the transfer it was written to follow. The second property is why pipeline
+/// scheduling rejects them, exactly as it rejects explicit flags.
+bool IsPipeBarrier(const CallPtr& call);
+
+/// True when the call's execution lane is stated by its operator or attributes:
 ///
 ///   * the registry declares it (`set_core_affinity`) — `pld.tile.put` / `get`,
 ///     the cross-core transfer ops, the SPMD index ops, `tile.create`;
 ///   * the author writes it as a `core_type` kwarg on a barrier or cross-core
-///     event, which `ClassifyCallAffinity` dispatches on (rules 2a / 2b).
+///     event, which `ClassifyCallAffinity` dispatches on (rules 2a / 2b);
+///   * a manual buffer token names a pipe that runs on only one core type.
 ///
 /// A stated lane outranks an inferred one, so both the `pl.split_aiv` region
 /// placement override below and the AivSplitValid verifier's check (e) leave
@@ -77,7 +89,7 @@ struct CVBoundaryMove {
   // see split_axis::ShardSplitCode / GatherSplitCode.
   int split = 0;
   // Partition stride the halving used, from the originating op's optional
-  // `lane_stride` attr (see split_axis::ResolveLaneStride). 0 = the default box
+  // `lane_stride` attr (explicit partition stride). 0 = the default box
   // partition, where the stride is the tile's own physical half.
   int lane_stride = 0;
 };

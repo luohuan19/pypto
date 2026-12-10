@@ -18,8 +18,11 @@ Covers:
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
+from pypto.ir.builder import IRBuilder
+from pypto.pypto_core import ir as _ir_core
 
 dep_analysis = passes.stmt_dependency_analysis
 
@@ -49,9 +52,11 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return result
+                return pl.assemble(destination, result, [0])
 
         # Drill down to a non-SeqStmts child: the first AssignStmt.
         first_stmt = _seq_body(P, "main").stmts[0]
@@ -66,11 +71,13 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.add(a, a)
                 c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
-                return c
+                return pl.assemble(destination, c, [0])
 
         body = _seq_body(P, "main")
         stmts = body.stmts
@@ -89,11 +96,13 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
                 c: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return c
+                return pl.assemble(destination, c, [0])
 
         body = _seq_body(P, "main")
         stmts = body.stmts
@@ -110,13 +119,18 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], cond: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 if cond:
                     b: pl.Tensor[[64], pl.FP32] = pl.add(a, a)
                 else:
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                return b
+                return pl.assemble(destination, b, [0])
 
         body = _seq_body(P, "main")
         stmts = body.stmts
@@ -131,12 +145,14 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 for i, (acc,) in pl.range(0, 4, 1, init_values=(a,)):
                     acc = pl.yield_(pl.add(acc, a))
                 b: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                return b
+                return pl.assemble(destination, b, [0])
 
         body = _seq_body(P, "main")
         stmts = body.stmts
@@ -153,10 +169,12 @@ class TestStmtDependencyGraph:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)  # noqa: F841
-                return y
+                return pl.assemble(destination, y, [0])
 
         body = _seq_body(P, "main")
         stmts = body.stmts
@@ -164,6 +182,65 @@ class TestStmtDependencyGraph:
         # Neither assign has a predecessor in the region — both only read external x.
         assert graph.get_predecessors(stmts[0]) == []
         assert graph.get_predecessors(stmts[1]) == []
+
+    def test_nested_wait_bounds_independent_accesses(self):
+        @pl.program
+        class P:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                dst: pl.Tensor[[16], pl.FP32],
+                src: pld.DistributedTensor[[16], pl.FP32],
+                cond: pl.Scalar[pl.BOOL],
+            ):
+                out, event = pld.tensor.get_async_event(dst, 1, src)
+                _first = pl.tile.load(src, [0], [16])
+                _second = pl.tile.load(src, [0], [16])
+                if cond:
+                    pld.system.wait_event(event)
+                _third = pl.tile.load(out, [0], [16])
+                _fourth = pl.tile.load(out, [0], [16])
+
+        body = _seq_body(P, "kernel")
+        first, second, wait, third, fourth = body.stmts[-5:]
+        assert isinstance(wait, ir.IfStmt)
+        graph = dep_analysis.build_stmt_dependency_graph(body)
+        assert first not in graph.get_predecessors(second)
+        assert {first, second} <= set(graph.get_predecessors(wait))
+        assert wait in graph.get_predecessors(third)
+        assert wait in graph.get_predecessors(fourth)
+        assert third not in graph.get_predecessors(fourth)
+
+    @pytest.mark.parametrize("block_stride", [None, 2])
+    def test_reg_stores_keep_program_order_when_value_ssa_is_independent(self, block_stride):
+        """Two stores of the old Tile version still form a WAW effect edge."""
+        span = ir.Span.unknown()
+        builder = IRBuilder()
+        with builder.function("vf", span=span, type=ir.FunctionType.AIV) as function:
+            tile = function.param(
+                "tile", ir.TileType([128], ir.DataType.FP32, memory_space=ir.MemorySpace.Vec)
+            )
+            with builder.reg_scope(span):
+                value = builder.emit_reg(
+                    "value", "reg.load", [tile, ir.ConstInt(0, ir.DataType.INDEX, span)], {"lanes": 64}
+                )
+                first = builder.emit_reg_store("first", tile, value, 0, block_stride=block_stride)
+                builder.emit_reg_store("second", tile, value, 0, block_stride=block_stride)
+            builder.return_stmt(first)
+        program = ir.Program([function.get_result()], "RegEffects", span)
+        body = _seq_body(program, "vf")
+        scope = next(stmt for stmt in body.stmts if isinstance(stmt, ir.RegScopeStmt))
+        assert isinstance(scope.body, ir.SeqStmts)
+        graph = dep_analysis.build_stmt_dependency_graph(scope.body)
+        stores = [
+            stmt
+            for stmt in scope.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == _ir_core.get_op("reg.store").name
+        ]
+        assert len(stores) == 2
+        assert stores[0] in graph.get_predecessors(stores[1])
 
 
 # =============================================================================
@@ -230,10 +307,12 @@ class TestInOutUseDiscipline:
                 return r
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 T_new: pl.Tensor[[64], pl.FP32] = self.produce(x)  # noqa: F841
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)  # VIOLATION: Out is like InOut
-                return y
+                return pl.assemble(destination, y, [0])
 
         _assert_violation(_seq_body(P, "main"), P, "x")
 
@@ -299,13 +378,14 @@ class TestInOutUseDiscipline:
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
                 cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if cond:
                     a: pl.Tensor[[64], pl.FP32] = self.mutate(x)  # noqa: F841
                 else:
                     # x was never passed InOut on this CFG path; safe to read.
                     b: pl.Tensor[[64], pl.FP32] = pl.add(x, x)  # noqa: F841
-                return y
+                return pl.assemble(destination, y, [0])
 
         assert dep_analysis.check_inout_use_discipline(_seq_body(P, "main"), P) is None
 
@@ -324,11 +404,13 @@ class TestInOutUseDiscipline:
                 return r
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # x passed twice: once as read-only, once as InOut. Arg-side read
                 # happens before the call effect, so this is allowed.
                 T_new: pl.Tensor[[64], pl.FP32] = self.mutate(x, x)
-                return T_new
+                return pl.assemble(destination, T_new, [0])
 
         assert dep_analysis.check_inout_use_discipline(_seq_body(P, "main"), P) is None
 
@@ -338,11 +420,13 @@ class TestInOutUseDiscipline:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
                 c: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return c
+                return pl.assemble(destination, c, [0])
 
         assert dep_analysis.check_inout_use_discipline(_seq_body(P, "main"), P) is None
 
@@ -358,13 +442,15 @@ class TestInOutUseDiscipline:
                 return r
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # On iter 2, the read of x happens AFTER iter 1's mutate(x).
                 # The back-edge reachability must flag this.
                 for i in pl.range(0, 4, 1):  # noqa: F841
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)  # VIOLATION via back-edge  # noqa: F841
                     z: pl.Tensor[[64], pl.FP32] = self.mutate(x)  # noqa: F841
-                return x
+                return pl.assemble(destination, x, [0])
 
         _assert_violation(_seq_body(P, "main"), P, "x")
 
@@ -386,14 +472,16 @@ class TestInOutUseDiscipline:
                 return r
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 T_new: pl.Tensor[[64], pl.FP32] = self.mutate(x)
                 # Loop header `i` and iter_arg `acc` are definitions — must not
                 # be flagged as reads even though the body runs after an InOut
                 # call has marked `x` dead.
                 for i, (acc,) in pl.range(0, 4, 1, init_values=(T_new,)):  # noqa: F841
                     acc = pl.yield_(pl.add(acc, T_new))
-                return acc
+                return pl.assemble(destination, acc, [0])
 
         assert dep_analysis.check_inout_use_discipline(_seq_body(P, "main"), P) is None
 

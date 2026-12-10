@@ -9,9 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,13 +22,16 @@
 
 #include "pypto/core/any_cast.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -38,6 +43,34 @@ namespace {
 
 TypePtr DeduceUnknownType(const std::vector<ExprPtr>& args,
                           const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  return GetUnknownType();
+}
+
+// Lane is a scalar SSA operand, not a compile-time pipe attribute. The pop's
+// entry type may still be supplied by an annotation; codegen validates it once
+// memory inference has resolved the final Vec Tile entry.
+TypePtr DeduceAivTransferType(const std::vector<ExprPtr>& args,
+                              const std::vector<std::pair<std::string, std::any>>& kwargs, bool push) {
+  const size_t base_args = push ? 1 : 0;
+  CHECK(args.size() == base_args || args.size() == base_args + 1)
+      << "AIV transfer expects " << base_args << " operands plus optional aiv_subblockid";
+  if (args.size() == base_args) return GetUnknownType();
+  const auto& lane = args.back();
+  auto scalar = As<ScalarType>(lane->GetType());
+  CHECK_SPAN(scalar && scalar->dtype_ == DataType::INT64, lane->span_)
+      << "aiv_subblockid requires an INT64 scalar; explicitly cast other scalar dtypes";
+  if (auto value = As<ConstInt>(lane)) {
+    CHECK_SPAN(value->value_ == 0 || value->value_ == 1, lane->span_)
+        << "aiv_subblockid must be 0 or 1, got " << value->value_;
+  }
+  const int split = GetKwargOr<int>(kwargs, "split", 0);
+  CHECK_SPAN(split >= 1 && split <= 4, lane->span_) << "aiv_subblockid requires split=1, 2, 3, or 4";
+  if (push) {
+    auto tile = As<TileType>(args.front()->GetType());
+    CHECK_SPAN(tile && (!tile->memory_space_ || tile->GetMemorySpace() == MemorySpace::Vec),
+               args.front()->span_)
+        << "aiv_subblockid requires an AIV-side Vec Tile entry; GlobalTensor is unsupported";
+  }
   return GetUnknownType();
 }
 
@@ -180,7 +213,7 @@ SplitReshaped ReshapeSplitAxis(std::vector<ExprPtr> shape, std::vector<ExprPtr> 
 //
 // That leaves exactly one carrier for a narrowed COLUMN extent: transport the
 // full box and rebuild the logical extents afterwards with pto.treshape
-// (MakeTpopCodegenPTO in src/backend/common/pto_ops_crosscore.cpp). treshape
+// (MakeTpopCodegenPTO in src/backend/ascend/pto_ops_crosscore.cpp). treshape
 // takes no operands, so it can only restore COMPILE-TIME STATIC extents, and it
 // rebuilds BOTH axes from one target type. Hence, per axis of the popped tile:
 //
@@ -208,7 +241,7 @@ SplitReshaped ReshapeSplitAxis(std::vector<ExprPtr> shape, std::vector<ExprPtr> 
 // compiler's own localized clamp and is left alone.
 //
 // Docs: docs/en/dev/codegen/00-pto_codegen.md,
-//       docs/en/dev/passes/22-lower_auto_vector_split.md
+//       docs/en/dev/passes/24-lower_auto_vector_split.md
 bool IsFullExtent(const ExprPtr& valid_dim, const ExprPtr& dim) {
   return ProveValidExtentEqual(valid_dim, dim) == ProofResult::kTrue;
 }
@@ -239,19 +272,25 @@ TypePtr DeduceSplitReshape(const std::vector<ExprPtr>& args,
                    << args[0]->GetType()->TypeName();
 
   const int split = ReadSplitAttr(kwargs, op_name, args[0]->span_);
+  // MX scales carry a semantic 32-byte box layout through the V2C boundary.
+  // Ordinary tiles still get a fresh view: inheriting an Acc layout on a
+  // shard would disagree with its Vec consumers and print/parse deduction.
+  TileView tile_view;
+  if (!halve && tile_view_semantics::IsMxScaleView(*tile_type)) {
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
+    tile_view.blayout = source_view.blayout;
+    tile_view.slayout = source_view.slayout;
+    tile_view.fractal = source_view.fractal;
+  }
   if (split == 0) {
-    // No split axis: preserve shape and valid_shape exactly. The type is still
-    // rebuilt (rather than returned as-is) so the boundary result keeps the same
-    // "fresh tile, no inherited layout / memref" shape the halving path produces
-    // — the memory space comes from set_output_memory, and the layout is
-    // re-attached downstream.
-    TileView no_split_view;
-    no_split_view.valid_shape = GetValidShape(tile_type);
+    // No split axis: preserve shape and valid_shape, but never alias the
+    // producer's memref. set_output_memory supplies the destination space.
+    tile_view.valid_shape = GetValidShape(tile_type);
     // No split axis, but the column field is still pinned by the FIFO transport.
-    CheckSplitBoundaryCarriesValid(op_name, tile_type->shape_, no_split_view.valid_shape,
+    CheckSplitBoundaryCarriesValid(op_name, tile_type->shape_, tile_view.valid_shape,
                                    /*split_axis=*/-1, halve, args[0]->span_);
     return std::make_shared<TileType>(tile_type->shape_, tile_type->dtype_, std::nullopt,
-                                      std::move(no_split_view));
+                                      std::move(tile_view));
   }
 
   CHECK_SPAN(tile_type->shape_.size() == 2, args[0]->span_)
@@ -264,15 +303,7 @@ TypePtr DeduceSplitReshape(const std::vector<ExprPtr>& args,
   auto reshaped =
       ReshapeSplitAxis(tile_type->shape_, GetValidShape(tile_type), axis, halve, op_name, args[0]->span_);
 
-  // The result is a fresh per-lane (shard) / re-joined (gather) tile along the
-  // split axis. Only the halved/doubled valid_shape is carried; the source's
-  // explicit blayout/slayout is intentionally NOT inherited. Inheriting a
-  // non-implicit layout (e.g. an Acc operand's col_major) makes the result type
-  // diverge from the deduction fixpoint that downstream elementwise consumers
-  // (which re-derive layout from their inputs) and a print->parse round-trip
-  // reconstruct — the boundary's true memory layout is re-attached by the
-  // lowering pass (ReshapeTypeWithMemory) and normalized downstream.
-  TileView tile_view;
+  // Shape changes do not change an MX scale's boxing or orientation.
   tile_view.valid_shape = std::move(reshaped.valid);
   return std::make_shared<TileType>(std::move(reshaped.shape), tile_type->dtype_, std::nullopt,
                                     std::move(tile_view));
@@ -329,16 +360,19 @@ TypePtr DeduceSplitReshapeTensor(const std::vector<ExprPtr>& args,
   auto reshaped =
       ReshapeSplitAxis(tensor_type->shape_, std::move(valid), axis, halve, op_name, args[0]->span_);
 
-  // Fresh per-lane (shard) / re-joined (gather) tensor along the split axis; only
-  // the halved/doubled valid_shape is carried (no layout inheritance — same
-  // rationale as the tile deducer). Memory space is a tile-level concept and is
-  // re-attached when ConvertTensorToTileOps lowers this to tile.aiv_shard.
+  // Fresh tensor storage with reshaped valid extents. MX gather layout is
+  // semantic (scale orientation), so retain it just as the tile deducer does;
+  // ordinary tensors keep the existing ND boundary contract.
   //
   // A redundant view needs no guard here: TensorType's constructor canonicalizes
   // it away, clearing a valid_shape equal to the shape and then resetting the
   // otherwise-default view to nullopt (CanonicalizeTensorViewInPlace). Same as
   // the tile deducer above, which hands TileType an unconditional TileView.
-  TensorView tensor_view({}, TensorLayout::ND, std::move(reshaped.valid));
+  TensorLayout layout = TensorLayout::ND;
+  if (!halve && tensor_type->tensor_view_ && IsMxTensorLayout(tensor_type->tensor_view_->layout)) {
+    layout = tensor_type->tensor_view_->layout;
+  }
+  TensorView tensor_view({}, layout, std::move(reshaped.valid));
   return std::make_shared<TensorType>(std::move(reshaped.shape), tensor_type->dtype_, std::nullopt,
                                       std::make_optional(std::move(tensor_view)));
 }
@@ -435,6 +469,296 @@ void CheckSplitBoundaryCarriesValid(const std::string& op_name, const std::vecto
 // Cross-Core Tile Transfer Operations (tpush / tpop)
 // ============================================================================
 
+// Direct FIXPIPE uses the caller's explicitly addressed remote UB storage,
+// not the TPipe slot/credit protocol. The public tpush_to_aiv wrapper selects
+// this operation when the author supplies dst. Split-M addresses one local
+// half per lane. A single-lane epilogue writes one selected peer.
+namespace {
+
+bool IsZeroOffset(const MakeTuplePtr& offset) {
+  return std::all_of(offset->elements_.begin(), offset->elements_.end(), [](const ExprPtr& expr) {
+    const auto value = As<ConstInt>(expr);
+    return value && value->value_ == 0;
+  });
+}
+
+void CheckPeerOffset(const MakeTuplePtr& offset, size_t axis, int64_t available, int64_t width,
+                     int64_t alignment) {
+  const auto& expr = offset->elements_[axis];
+  const auto index = As<ScalarType>(expr->GetType());
+  CHECK_SPAN(index && (index->dtype_ == DataType::INDEX || index->dtype_ == DataType::INT64 ||
+                       index->dtype_ == DataType::INT32),
+             expr->span_)
+      << "Direct tpush_to_aiv offsets must be integer scalars";
+  CHECK_SPAN(width <= available, expr->span_) << "Direct tpush_to_aiv window exceeds tile capacity";
+  const auto max_start = available - width;
+  constexpr int64_t kMaxWindowOffset = std::numeric_limits<uint16_t>::max();
+  if (const auto immediate = As<ConstInt>(expr)) {
+    CHECK_SPAN(immediate->value_ >= 0 && immediate->value_ <= max_start, expr->span_)
+        << "Direct tpush_to_aiv offset exceeds tile capacity";
+    CHECK_SPAN(immediate->value_ <= kMaxWindowOffset, expr->span_)
+        << "Direct tpush_to_aiv window offset must fit in uint16";
+    CHECK_SPAN(immediate->value_ % alignment == 0, expr->span_)
+        << "Direct tpush_to_aiv column offset must be a multiple of " << alignment;
+  } else if (max_start > kMaxWindowOffset) {
+    // The caller supplies an in-bounds, aligned position. If the tile permits
+    // positions beyond the ISA's uint16 coordinate, the expression itself
+    // must bound the offset before TINSERT/TEXTRACT narrows it.
+    const arith::ConstIntBoundAnalyzer bounds;
+    CHECK_SPAN(bounds(expr).max_value <= kMaxWindowOffset, expr->span_)
+        << "Direct tpush_to_aiv dynamic window offset must be provably within uint16";
+  }
+}
+
+// FIXPIPE gets its pitch from the destination Tile template. Both peers must
+// describe the same contiguous bytes; NZ has no affine element stride.
+void CheckPeerMailboxLayout(const TileType& tile, const TileView& view) {
+  const bool dn = view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box;
+  const bool nz = view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major;
+  CHECK(dn || nz || (view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box))
+      << "Peer mailbox requires an ND, DN or NZ Vec layout";
+  CHECK(view.compact != CompactMode::row_plus_one) << "Peer FIXPIPE does not address padded NZ panel pitches";
+  if (nz || dn) {
+    CHECK(tile.shape_.size() == 2 && view.valid_shape.size() == 2 &&
+          AreExprsEqual(tile.shape_[0], view.valid_shape[0]) &&
+          AreExprsEqual(tile.shape_[1], view.valid_shape[1]))
+        << "DN and NZ peer mailboxes require a fully valid physical tile";
+  }
+  if (nz) {
+    const auto box = tile_view_semantics::GetBoxedTileAlignment(view, tile.dtype_);
+    const auto rows = As<ConstInt>(tile.shape_[0]);
+    const auto cols = As<ConstInt>(tile.shape_[1]);
+    CHECK((view.fractal == 512 || (view.fractal == 1024 && tile.dtype_.GetBit() == 32)) && box && rows &&
+          cols && rows->value_ > 0 && cols->value_ > 0 && rows->value_ % box->rows == 0 &&
+          cols->value_ % box->cols == 0 && view.stride.empty())
+        << "NZ peer mailbox needs a contiguous grid of whole FIXPIPE panels";
+  } else if (!view.stride.empty()) {
+    CHECK(view.stride.size() == tile.shape_.size()) << "Invalid peer mailbox stride rank";
+    const size_t inner = dn ? 0 : tile.shape_.size() - 1;
+    const auto pitch = As<ConstInt>(view.stride[inner]);
+    CHECK(pitch && pitch->value_ == 1) << "Peer mailbox requires contiguous elements";
+    if (tile.shape_.size() == 2) {
+      const auto outer = As<ConstInt>(tile.shape_[1 - inner]);
+      CHECK((outer && outer->value_ == 1) || AreExprsEqual(view.stride[1 - inner], tile.shape_[inner]))
+          << "Peer FIXPIPE requires the contiguous destination parent, not a strided subview";
+    }
+  }
+}
+
+TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
+                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  CHECK(args.size() >= 3 && args.size() <= 5) << "Direct tpush_to_aiv requires tile, dst and offset";
+  const auto acc = As<TileType>(args[0]->GetType());
+  const auto dst = As<TileType>(args[1]->GetType());
+  const auto offset = As<MakeTuple>(args[2]);
+  const auto src_offset = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
+  const auto scale = args.size() > 3 ? As<TileType>(args.back()->GetType()) : nullptr;
+  const auto scalar_control = args.size() > 3 ? As<ScalarType>(args.back()->GetType()) : nullptr;
+  CHECK(args.size() ==
+        3 + static_cast<size_t>(src_offset != nullptr) + static_cast<size_t>(scale || scalar_control))
+      << "Direct tpush_to_aiv expects an optional source origin followed by an optional FIXPIPE control";
+  CHECK(!scalar_control || scalar_control->dtype_ == DataType::FP32 ||
+        scalar_control->dtype_ == DataType::INT64 || scalar_control->dtype_ == DataType::UINT64)
+      << "Direct tpush_to_aiv requires an FP32 coefficient or an INT64/UINT64 packed scalar control";
+  CHECK(dst && acc && dst->shape_.size() == 2 && acc->shape_.size() == 2)
+      << "Direct tpush_to_aiv requires a 2D Acc source and a 2D Vec destination";
+  CHECK(dst->memory_space_ == MemorySpace::Vec && acc->memory_space_ == MemorySpace::Acc)
+      << "Direct tpush_to_aiv requires explicit Vec destination and Acc source";
+  const auto dst_view = tile_view_semantics::GetEffectiveTileView(*dst);
+  CheckPeerMailboxLayout(*dst, dst_view);
+  const bool dn = dst_view.blayout == TileLayout::col_major && dst_view.slayout == TileLayout::none_box;
+  const bool nz = dst_view.slayout == TileLayout::row_major;
+  // The A5 channel-split converter produces 512-byte NZ from FP32. INT32
+  // keeps the 16-column L0C packing even when a 512-byte view is declared.
+  CHECK(!nz || dst->dtype_ != DataType::INT32 || dst_view.fractal == tile_view_semantics::kAccFractal)
+      << "INT32 peer writeback requires 1024-byte NZ panels or an unboxed mailbox";
+  CHECK(offset && offset->elements_.size() == 2 && (!src_offset || src_offset->elements_.size() == 2))
+      << "Direct tpush_to_aiv requires two index offsets";
+  const int split = GetKwargOr<int>(kwargs, "split", 0);
+  const int phase = GetKwargOr<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
+  CHECK(split >= 0 && split <= 2) << "Direct tpush_to_aiv requires split=0, 1 or 2";
+  CHECK(IsValidSTPhase(phase)) << "Direct tpush_to_aiv has invalid st_phase";
+  const bool phased = phase != static_cast<int>(STPhase::kUnspecified);
+  const bool single_lane = split == 0;
+  const bool constant = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  const bool scalar = constant || scalar_control;
+  const bool relu = GetKwargOr<bool>(kwargs, "pre_relu", false);
+  const bool epilogue = scale || scalar || relu;
+  CHECK(!constant || (!scale && !scalar_control)) << "Direct tpush_to_aiv accepts one pre_quant scale";
+  if (single_lane) {
+    const int lane = GetKwargOr<int>(kwargs, "aiv_subblockid", -1);
+    CHECK(lane == 0 || lane == 1) << "Direct tpush_to_aiv split=0 requires aiv_subblockid 0 or 1";
+    if (scale || scalar) {
+      CHECK(SupportsA5FixpipeScale(acc->dtype_, dst->dtype_, /*to_gm=*/false))
+          << "Unsupported direct FIXPIPE scale from " << acc->dtype_.ToString() << " to "
+          << dst->dtype_.ToString() << (src_offset ? " for a source window" : "");
+    }
+  } else {
+    CHECK(std::none_of(kwargs.begin(), kwargs.end(), [](const auto& kwarg) {
+      return kwarg.first == "aiv_subblockid";
+    })) << "Direct tpush_to_aiv aiv_subblockid requires split=0";
+    CHECK(!scale && !scalar) << "Direct tpush_to_aiv quantization controls require split=0";
+    // The A5 dual-destination FIXPIPE faults with NormalRelu. With 32-bit
+    // outputs only 1024-byte NZ panels preserve the native 16-element C0.
+    CHECK(!relu) << "Dual-lane FIXPIPE requires pre_relu=False";
+    CHECK(!nz || dst_view.fractal == tile_view_semantics::kAccFractal)
+        << "Dual-lane FIXPIPE needs 1024-byte NZ panels or ND";
+
+    CHECK(!dn && acc->dtype_ == dst->dtype_)
+        << "Dual-lane FIXPIPE requires equal source/destination dtype and an ND or NZ mailbox";
+  }
+  if (!scale && !scalar) {
+    CHECK((acc->dtype_ == DataType::FP32 || acc->dtype_ == DataType::INT32) &&
+          CubeWritebackSupportsDataType(acc->dtype_, dst->dtype_) &&
+          !(src_offset && dst->dtype_ == DataType::INT32))
+        << "Unsupported unscaled direct FIXPIPE conversion from " << acc->dtype_.ToString() << " to "
+        << dst->dtype_.ToString() << (src_offset ? " for a source window" : "");
+  }
+  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
+  CHECK(acc_view.valid_shape.size() == 2 && acc_view.blayout == TileLayout::col_major &&
+        acc_view.slayout == TileLayout::row_major && acc_view.fractal == tile_view_semantics::kAccFractal)
+      << "Direct tpush_to_aiv requires the standard Acc layout";
+  const int64_t block_cols = 256 / static_cast<int64_t>(dst->dtype_.GetBit());
+  const int64_t panel_cols = nz && dst_view.fractal == tile_view_semantics::kAccFractal ? 16 : block_cols;
+  int64_t acc_dims[2], dst_dims[2];
+  const auto physical_rows = As<ConstInt>(acc->shape_[0]);
+  bool complete = IsZeroOffset(offset);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto d = As<ConstInt>(dst->shape_[i]);
+    const auto a = As<ConstInt>(acc->shape_[i]);
+    const auto valid = As<ConstInt>(acc_view.valid_shape[i]);
+    CHECK(d && a && valid && d->value_ > 0 && valid->value_ > 0 && valid->value_ <= a->value_)
+        << "Direct tpush_to_aiv requires static positive source extents within its physical dimensions";
+    dst_dims[i] = d->value_;
+    acc_dims[i] = valid->value_;
+    const int divisor = split == static_cast<int>(i + 1) ? 2 : 1;
+    CHECK(valid->value_ % divisor == 0) << "Direct split writeback requires two equal lane extents";
+    const int64_t extent = valid->value_ / divisor;
+    complete &= extent == d->value_;
+    if (epilogue || src_offset) {
+      CHECK(dst_view.valid_shape.size() == 2) << "Direct FIXPIPE epilogue requires rank-2 valid extents";
+      const auto dst_valid = As<ConstInt>(dst_view.valid_shape[i]);
+      CHECK(dst_valid && dst_valid->value_ == d->value_)
+          << "Direct FIXPIPE epilogue requires a fully valid mailbox";
+    }
+    if (src_offset) {
+      CheckPeerOffset(src_offset, i, valid->value_, d->value_ * divisor, i == 1 ? 16 : 1);
+    } else {
+      const int64_t alignment = i == 1 && !dn ? panel_cols : 1;
+      CheckPeerOffset(offset, i, d->value_, extent, alignment);
+    }
+  }
+  CHECK(dst_dims[dn ? 0 : 1] % block_cols == 0)
+      << "Direct tpush_to_aiv requires a 32-byte-aligned destination pitch";
+  if (nz) {
+    // The NZ converter overrides validRow with SrcTile::Rows and, in dual
+    // mode, rounds columns before distributing them between the lanes.
+    CHECK(acc_dims[0] == physical_rows->value_) << "NZ peer writeback transfers every physical Acc row";
+    CHECK(single_lane || acc_dims[1] % (split == 1 ? 16 : 32) == 0)
+        << "Dual NZ writeback requires complete source column blocks";
+  }
+  if (complete && !src_offset && acc_view.compact == CompactMode::normal) {
+    // TMOV uses the declared physical M pitch for a statically narrowed source.
+    CHECK((acc_dims[0] + 15) / 16 == (physical_rows->value_ + 15) / 16)
+        << "TMOV requires the physical and compact Acc row pitches to agree";
+  }
+  if (src_offset) {
+    CHECK(!nz && !dn) << "TEXTRACT requires an ND peer mailbox";
+    CHECK(IsZeroOffset(offset)) << "Direct tpush_to_aiv cannot combine source and destination windows";
+    CHECK(!phased) << "Phased writeback requires a whole-tile transfer";
+    CHECK(single_lane || (complete && IsZeroOffset(src_offset)))
+        << "Dual-lane TEXTRACT transfers the complete source valid shape";
+  } else if (phased) {
+    CHECK(complete) << "Phased writeback requires the complete destination at offset [0, 0]";
+  } else if (!complete) {
+    CHECK(!dn) << "TINSERT requires an ND or NZ peer mailbox";
+    // TINSERT rounds the write to a whole destination block. A partial
+    // column block would overwrite its neighbor even at an aligned origin.
+    const int64_t lane_cols = acc_dims[1] / (split == 2 ? 2 : 1);
+    CHECK(lane_cols % panel_cols == 0) << "Peer destination windows must write whole column blocks";
+    CHECK((acc_dims[0] + 15) / 16 * 16 == physical_rows->value_ || acc_view.compact == CompactMode::normal)
+        << "TINSERT requires compact Acc storage or a physical row pitch equal to the rounded valid rows";
+  }
+  if (scale) {
+    CHECK(scale->GetMemorySpace() == MemorySpace::Scaling)
+        << "Direct tpush_to_aiv requires pre_quant in Mem.Scaling";
+    ValidateFixpipeScaleTile(scale, args.back()->span_, "Direct tpush_to_aiv");
+    // TEXTRACT offsets FPC by the source column. A runtime origin can select
+    // any in-bounds window, so its table must cover the full source.
+    int64_t read_cols = acc_dims[1];
+    if (src_offset) {
+      if (const auto start = As<ConstInt>(src_offset->elements_[1])) read_cols = start->value_ + dst_dims[1];
+    }
+    const auto scale_view = tile_view_semantics::GetEffectiveTileView(*scale);
+    const auto scale_cols = As<ConstInt>(scale_view.valid_shape[1]);
+    CHECK(scale_cols && scale_cols->value_ >= read_cols &&
+          As<ConstInt>(scale->shape_[1])->value_ >= read_cols)
+        << "Direct tpush_to_aiv needs a scale word for every source column in the transfer";
+  }
+  return GetUnknownType();
+}
+
+}  // namespace
+
+// The named reservation owns the L1 bytes. Either member of the group can
+// construct a descriptor for them without acquiring a second Mat allocation.
+REGISTER_OP("tile.bind_reserved_mat")
+    .set_description("Bind a Mat descriptor to the base of a group L1 reservation")
+    .set_op_category("CrossCoreOp")
+    .add_argument("address", "Base returned by reserve_buffer or import_peer_buffer")
+    .add_argument("shape", "Physical Mat shape")
+    .set_attr<DataType>("dtype")
+    .set_output_memory(MemorySpace::Mat)
+    .no_execution_memory_access()
+    .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
+      CHECK(args.size() == 2) << "tile.bind_reserved_mat requires a reservation address and shape";
+      const auto addr = As<ScalarType>(args[0]->GetType());
+      const auto shape = As<MakeTuple>(args[1]);
+      CHECK(addr && addr->dtype_ == DataType::INT32 && shape && shape->elements_.size() == 2)
+          << "tile.bind_reserved_mat requires an i32 address and a rank-2 shape";
+      const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", "tile.bind_reserved_mat");
+      return std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt,
+                                        MemorySpace::Mat);
+    });
+
+REGISTER_OP("tile.tpush_to_aiv_direct")
+    .set_description("Drain an Acc tile directly to peer AIV UB with FIXPIPE")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .add_argument("tile", "Acc source tile")
+    .add_argument("dst", "Destination contiguous ND, DN or NZ Vec mailbox")
+    .add_argument("offset", "Destination row and column offsets")
+    .add_argument("src_offset_or_scale", "Optional source window origin or packed scale tile")
+    .add_argument("scale", "Optional packed scale tile when a source origin is present")
+    .set_arg_effect(1, ArgEffect::Write)
+    .set_attr<int>("split")
+    .set_attr<int>("st_phase")
+    .set_attr<int>("aiv_subblockid")
+    .set_attr<double>("pre_quant")
+    .set_attr<bool>("pre_relu")
+    .no_memory_spec()
+    .f_deduce_type(DeduceDirectAivPush);
+
+// Explicit author assertion at the peer synchronization boundary. It writes
+// no local bytes, but records the externally produced region as initialized.
+REGISTER_OP("tile.mark_remote_written")
+    .set_description("Mark a Vec view written by a synchronized peer")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .add_argument("tile", "Destination Vec view initialized by peer")
+    .set_arg_effect(0, ArgEffect::Write)
+    .no_memory_spec()
+    .f_deduce_type([](const auto& args, const auto&) -> TypePtr {
+      CHECK(args.size() == 1) << "tile.mark_remote_written requires a tile";
+      auto tile = As<TileType>(args[0]->GetType());
+      CHECK(tile && tile->memory_space_ == MemorySpace::Vec && !tile->shape_.empty() &&
+            tile->shape_.size() <= 2)
+          << "tile.mark_remote_written requires explicit 1D or 2D Vec storage";
+      const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+      CheckPeerMailboxLayout(*tile, view);
+      return GetUnknownType();
+    });
+
 // Push tile data to AIV (from AIC)
 REGISTER_OP("tile.tpush_to_aiv")
     .set_description("Push tile data from AIC to AIV via cross-core pipe")
@@ -443,8 +767,8 @@ REGISTER_OP("tile.tpush_to_aiv")
     .set_cross_core_role(core_affinity::CrossCoreRole::TPush)
     .add_argument("tile", "Tile data to transfer")
     .set_attr<int>("split")
-    // Optional partition stride (see tile.aiv_shard); consumed by the torch
-    // reference runtime, ignored by PTO codegen.
+    // Explicit partition stride used by Torch. On A5 it also preserves the
+    // box transport chosen by the split passes.
     .set_attr<int>("lane_stride")
     .set_attr<int>("id")
     .no_memory_spec()
@@ -457,10 +781,13 @@ REGISTER_OP("tile.tpush_to_aic")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .set_cross_core_role(core_affinity::CrossCoreRole::TPush)
     .add_argument("tile", "Tile data to transfer")
+    .add_argument("aiv_subblockid", "Optional INT64 logical AIV lane operand (0 or 1)")
     .set_attr<int>("split")
     .set_attr<int>("id")
     .no_memory_spec()
-    .f_deduce_type(DeduceUnknownType);
+    .f_deduce_type([](const auto& args, const auto& kwargs) {
+      return DeduceAivTransferType(args, kwargs, true);
+    });
 
 // Pop tile data from AIC (into AIV)
 REGISTER_OP("tile.tpop_from_aic")
@@ -468,14 +795,16 @@ REGISTER_OP("tile.tpop_from_aic")
     .set_op_category("CrossCoreOp")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .set_cross_core_role(core_affinity::CrossCoreRole::TPop)
-    .no_argument()
+    .add_argument("aiv_subblockid", "Optional INT64 logical AIV lane operand (0 or 1)")
     .set_attr<int>("split")
     // Optional partition stride (see tile.aiv_shard); consumed by the torch
     // reference runtime, ignored by PTO codegen.
     .set_attr<int>("lane_stride")
     .set_attr<int>("id")
     .no_memory_spec()
-    .f_deduce_type(DeduceUnknownType);
+    .f_deduce_type([](const auto& args, const auto& kwargs) {
+      return DeduceAivTransferType(args, kwargs, false);
+    });
 
 // Pop tile data from AIV (into AIC)
 REGISTER_OP("tile.tpop_from_aiv")

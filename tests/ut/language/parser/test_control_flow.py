@@ -22,15 +22,13 @@ class TestForLoops:
         """Test simple for loop with one iter_arg."""
 
         @pl.function
-        def sum_loop(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def sum_loop(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
             for i, (sum_val,) in pl.range(10, init_values=(init,)):
                 # ``i`` is an INDEX loop var; cast before use as a scalar operand.
                 new_sum: pl.Tensor[[1], pl.INT32] = pl.add(sum_val, pl.cast(i, pl.INT32))
-                result = pl.yield_(new_sum)
-
-            return result
+                _result = pl.yield_(new_sum)
 
         assert isinstance(sum_loop, ir.Function)
         assert sum_loop.name == "sum_loop"
@@ -39,7 +37,9 @@ class TestForLoops:
         """Test for loop with multiple iteration arguments."""
 
         @pl.function
-        def multi_iter(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def multi_iter(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+        ) -> pl.Tensor[[1], pl.INT32]:
             init1: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
             init2: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
@@ -48,26 +48,25 @@ class TestForLoops:
                 new2: pl.Tensor[[1], pl.INT32] = pl.mul(val2, 2)
                 out1, out2 = pl.yield_(new1, new2)
 
-            return out1
+            return pl.assemble(destination, out1, [0])
 
         for_stmt = _find_for_stmt(multi_iter)
         _assert_range(for_stmt, start=0, stop=5, step=1)
         assert len(for_stmt.iter_args) == 2
         assert len(for_stmt.return_vars) == 2
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
     def test_for_loop_with_range_params(self):
         """Test for loop with start, stop, step parameters."""
 
         @pl.function
-        def range_params(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def range_params(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
             for i, (acc,) in pl.range(0, 10, 2, init_values=(init,)):
                 new_acc: pl.Tensor[[1], pl.INT32] = pl.add(acc, pl.cast(i, pl.INT32))
-                result = pl.yield_(new_acc)
-
-            return result
+                _result = pl.yield_(new_acc)
 
         for_stmt = _find_for_stmt(range_params)
         _assert_range(for_stmt, start=0, stop=10, step=2)
@@ -77,7 +76,9 @@ class TestForLoops:
         """Test nested for loops."""
 
         @pl.function
-        def nested_loops(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def nested_loops(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+        ) -> pl.Tensor[[1], pl.INT32]:
             init: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
             for i, (outer,) in pl.range(3, init_values=(init,)):
@@ -87,13 +88,14 @@ class TestForLoops:
 
                 outer_out = pl.yield_(inner_out)
 
-            return outer_out
+            return pl.assemble(destination, outer_out, [0])
 
         outer = _find_for_stmt(nested_loops)
         _assert_range(outer, start=0, stop=3, step=1)
-        _assert_body_kinds(outer.body, ir.ForStmt, ir.YieldStmt)
+        _assert_body_kinds(outer.body, ir.ForStmt)
+        assert len(outer.body.yield_values) == len(outer.return_vars) > 0
 
-        inner = _top_level_stmts(outer.body)[0]
+        inner = _top_level_stmts(outer.body.stmts)[0]
         assert isinstance(inner, ir.ForStmt), "outer loop body must open with the nested loop"
         _assert_range(inner, start=0, stop=2, step=1)
         assert len(inner.iter_args) == 1
@@ -102,19 +104,22 @@ class TestForLoops:
         """Test for loop with tensor operations."""
 
         @pl.function
-        def loop_ops(x: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[64, 128], pl.FP32]:
+        def loop_ops(
+            x: pl.Tensor[[64, 128], pl.FP32], destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]]
+        ) -> pl.Tensor[[64, 128], pl.FP32]:
             init: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
 
             for i, (acc,) in pl.range(4, init_values=(init,)):
                 temp: pl.Tensor[[64, 128], pl.FP32] = pl.add(acc, x)
                 result = pl.yield_(temp)
 
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
         for_stmt = _find_for_stmt(loop_ops)
         _assert_range(for_stmt, start=0, stop=4, step=1)
         assert len(for_stmt.iter_args) == 1
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
 
 class TestIfStatements:
@@ -128,7 +133,9 @@ class TestIfStatements:
         """Test if statement inside for loop."""
 
         @pl.function
-        def if_in_loop(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
+        def if_in_loop(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
             for i, (acc,) in pl.range(5, init_values=(init,)):
@@ -140,23 +147,24 @@ class TestIfStatements:
 
                 result = pl.yield_(val)
 
-            return result
+            return pl.assemble(destination, result, [0])
 
         for_stmt = _find_for_stmt(if_in_loop)
         _assert_range(for_stmt, start=0, stop=5, step=1)
-        _assert_body_kinds(for_stmt.body, ir.IfStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.IfStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        if_stmt = _top_level_stmts(for_stmt.body)[0]
+        if_stmt = _top_level_stmts(for_stmt.body.stmts)[0]
         assert isinstance(if_stmt, ir.IfStmt)
         assert isinstance(if_stmt.condition, ir.Eq), "condition `i == 0` must parse to Eq"
-        assert if_stmt.else_body is not None, "else branch must be preserved"
+        assert if_stmt.has_else(), "else branch must be preserved"
         assert len(if_stmt.return_vars) == 1
 
     def test_if_yield_type_annotation_preserved(self):
         """Test that type annotations on yield assignments are preserved in IR (issue #185)."""
 
         @pl.function
-        def if_with_annotated_yield(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64, 128], pl.FP32]:
+        def if_with_annotated_yield(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
 
             for i, (acc,) in pl.range(5, init_values=(init,)):
@@ -166,9 +174,7 @@ class TestIfStatements:
                 else:
                     val: pl.Tensor[[64, 128], pl.FP32] = pl.yield_(acc)
 
-                result = pl.yield_(val)
-
-            return result
+                _result = pl.yield_(val)
 
         # Verify function was created successfully
         assert isinstance(if_with_annotated_yield, ir.Function)
@@ -182,16 +188,13 @@ class TestIfStatements:
         """Test that unannotated yield assignments infer the type from the yielded expression (issue #234)."""
 
         @pl.function
-        def if_with_unannotated_yield(
-            x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        def if_with_unannotated_yield(x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]):
             if n == 0:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                z = pl.yield_(y)  # No annotation - should infer Tensor[[64], FP32]
+                _z = pl.yield_(y)  # No annotation - should infer Tensor[[64], FP32]
             else:
                 y2: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                z = pl.yield_(y2)
-            return z
+                _z = pl.yield_(y2)
 
         assert isinstance(if_with_unannotated_yield, ir.Function)
         printed = if_with_unannotated_yield.as_python()
@@ -207,7 +210,9 @@ class TestComplexControlFlow:
         """Test loop with if statement and multiple iter_args."""
 
         @pl.function
-        def complex_flow(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
+        def complex_flow(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             acc1: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             acc2: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
@@ -221,24 +226,27 @@ class TestComplexControlFlow:
 
                 out1, out2 = pl.yield_(val1, val2)
 
-            return out1
+            return pl.assemble(destination, out1, [0])
 
         for_stmt = _find_for_stmt(complex_flow)
         _assert_range(for_stmt, start=0, stop=10, step=1)
         assert len(for_stmt.iter_args) == 2
         assert len(for_stmt.return_vars) == 2
-        _assert_body_kinds(for_stmt.body, ir.IfStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.IfStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        if_stmt = _top_level_stmts(for_stmt.body)[0]
+        if_stmt = _top_level_stmts(for_stmt.body.stmts)[0]
         assert isinstance(if_stmt, ir.IfStmt)
-        assert if_stmt.else_body is not None
+        assert if_stmt.has_else()
         assert len(if_stmt.return_vars) == 2, "both branches yield two values"
 
     def test_sequential_loops(self):
         """Test sequential (not nested) for loops."""
 
         @pl.function
-        def sequential_loops(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
+        def sequential_loops(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
             # First loop
@@ -251,7 +259,7 @@ class TestComplexControlFlow:
                 new_acc2: pl.Tensor[[64], pl.FP32] = pl.mul(acc2, 2.0)
                 result2 = pl.yield_(new_acc2)
 
-            return result2
+            return pl.assemble(destination, result2, [0])
 
         loops = _find_all_for_stmts(sequential_loops)
         assert len(loops) == 2, "the two loops must stay siblings, not nest"
@@ -266,7 +274,9 @@ class TestComplexControlFlow:
         """Test loop without iter_args."""
 
         @pl.function
-        def loop_without_iter_args(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def loop_without_iter_args(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = x
             for i in pl.range(3):
                 if i > 0:
@@ -275,7 +285,7 @@ class TestComplexControlFlow:
                 else:
                     temp = pl.add(result, 1.0)
                     result = temp
-            return result
+            return pl.assemble(destination, result, [0])
 
         for_stmt = _find_for_stmt(loop_without_iter_args)
         _assert_range(for_stmt, start=0, stop=3, step=1)
@@ -291,14 +301,12 @@ class TestParallelForLoops:
         """Test simple parallel for loop with one iter_arg."""
 
         @pl.function
-        def parallel_sum(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def parallel_sum(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
             for i, (sum_val,) in pl.parallel(10, init_values=(init,)):
                 new_sum: pl.Tensor[[1], pl.INT32] = pl.add(sum_val, pl.cast(i, pl.INT32))
-                result = pl.yield_(new_sum)
-
-            return result
+                _result = pl.yield_(new_sum)
 
         assert isinstance(parallel_sum, ir.Function)
         assert parallel_sum.name == "parallel_sum"
@@ -307,12 +315,14 @@ class TestParallelForLoops:
         """Test parallel for loop without iter_args."""
 
         @pl.function
-        def parallel_no_iter(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def parallel_no_iter(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = x
             for i in pl.parallel(3):
                 temp = pl.mul(result, 2.0)
                 result = temp
-            return result
+            return pl.assemble(destination, result, [0])
 
         for_stmt = _find_for_stmt(parallel_no_iter)
         assert for_stmt.kind == ir.ForKind.Parallel
@@ -324,14 +334,12 @@ class TestParallelForLoops:
         """Test parallel for loop with start, stop, step parameters."""
 
         @pl.function
-        def parallel_range(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+        def parallel_range(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
 
             for i, (acc,) in pl.parallel(0, 10, 2, init_values=(init,)):
                 new_acc: pl.Tensor[[1], pl.INT32] = pl.add(acc, pl.cast(i, pl.INT32))
-                result = pl.yield_(new_acc)
-
-            return result
+                _result = pl.yield_(new_acc)
 
         for_stmt = _find_for_stmt(parallel_range)
         assert for_stmt.kind == ir.ForKind.Parallel
@@ -342,12 +350,11 @@ class TestParallelForLoops:
         """Test that pl.parallel() produces ForKind.Parallel in the IR."""
 
         @pl.function
-        def par_func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def par_func(x: pl.Tensor[[64], pl.FP32]):
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             for i, (acc,) in pl.parallel(10, init_values=(init,)):
                 new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                result = pl.yield_(new_acc)
-            return result
+                _result = pl.yield_(new_acc)
 
         # Find the ForStmt in the function body
         body = par_func.body
@@ -369,12 +376,11 @@ class TestParallelForLoops:
         """Test that pl.range() produces ForKind.Sequential in the IR."""
 
         @pl.function
-        def seq_func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def seq_func(x: pl.Tensor[[64], pl.FP32]):
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             for i, (acc,) in pl.range(10, init_values=(init,)):
                 new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                result = pl.yield_(new_acc)
-            return result
+                _result = pl.yield_(new_acc)
 
         # Find the ForStmt in the function body
         body = seq_func.body
@@ -398,12 +404,11 @@ class TestParallelForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.parallel(10, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         printed = Before.as_python()
         assert "pl.parallel(" in printed
@@ -415,12 +420,11 @@ class TestParallelForLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(10, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         printed = Before.as_python()
         assert "pl.parallel(" not in printed
@@ -432,22 +436,20 @@ class TestParallelForLoops:
         @pl.program
         class ParallelProg:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.parallel(10, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         @pl.program
         class SequentialProg:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(10, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         assert not ir.structural_equal(ParallelProg, SequentialProg)
 
@@ -514,9 +516,9 @@ def _assert_var_is(expr: ir.Expr, definition: ir.AssignStmt) -> None:
     assert expr is definition.var, f"operand {expr.name_hint!r} is not the Var bound at its definition"
 
 
-def _assert_body_kinds(body: ir.Stmt, *kinds: type) -> None:
+def _assert_body_kinds(body: ir.ControlFlowBody, *kinds: type) -> None:
     """Assert the exact statement kinds making up a loop/branch body, in order."""
-    actual = [type(s) for s in _top_level_stmts(body)]
+    actual = [type(s) for s in body.stmts.stmts]
     assert actual == list(kinds), (
         f"body is {[k.__name__ for k in actual]}, expected {[k.__name__ for k in kinds]}"
     )
@@ -548,10 +550,9 @@ class TestScalarRange:
         """Test pl.range(n) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_stop(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_stop(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.range(n):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         assert isinstance(scalar_stop, ir.Function)
         for_stmt = _find_for_stmt(scalar_stop)
@@ -564,12 +565,9 @@ class TestScalarRange:
         """Test pl.range(0, n) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_start_stop(
-            n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_start_stop(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.range(0, n):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         assert isinstance(scalar_start_stop, ir.Function)
         for_stmt = _find_for_stmt(scalar_start_stop)
@@ -585,10 +583,9 @@ class TestScalarRange:
             n: pl.Scalar[pl.INT64],
             s: pl.Scalar[pl.INT64],
             x: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             for i in pl.range(0, n, s):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         assert isinstance(scalar_full_range, ir.Function)
         for_stmt = _find_for_stmt(scalar_full_range)
@@ -602,10 +599,9 @@ class TestScalarRange:
         """Test pl.range(n * 2) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_expr_stop(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_expr_stop(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.range(n * 2):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         for_stmt = _find_for_stmt(scalar_expr_stop)
         # stop should be exactly `n * 2`, not merely "some Mul"
@@ -618,12 +614,9 @@ class TestScalarRange:
         """Test pl.range(n * 2 + 1) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_complex_expr(
-            n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_complex_expr(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.range(n * 2 + 1):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         for_stmt = _find_for_stmt(scalar_complex_expr)
         # stop should be exactly `(n * 2) + 1`, preserving precedence
@@ -640,12 +633,9 @@ class TestScalarRange:
         """Test pl.range(n // 4) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_floordiv_expr(
-            n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_floordiv_expr(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.range(n // 4):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         for_stmt = _find_for_stmt(scalar_floordiv_expr)
         # stop should be exactly `n // 4`
@@ -658,14 +648,11 @@ class TestScalarRange:
         """Test pl.range(n, init_values=(init,)) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_range_iter(
-            n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_range_iter(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             for i, (acc,) in pl.range(n, init_values=(init,)):
                 new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                result = pl.yield_(new_acc)
-            return result
+                _result = pl.yield_(new_acc)
 
         assert isinstance(scalar_range_iter, ir.Function)
         for_stmt = _find_for_stmt(scalar_range_iter)
@@ -677,10 +664,9 @@ class TestScalarRange:
         """Test pl.parallel(n) where n is a Scalar[INT64] parameter."""
 
         @pl.function
-        def scalar_parallel(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def scalar_parallel(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             for i in pl.parallel(n):
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return y
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         assert isinstance(scalar_parallel, ir.Function)
         for_stmt = _find_for_stmt(scalar_parallel)
@@ -723,13 +709,12 @@ class TestWhileLoops:
         """Test natural while loop with explicit initialization."""
 
         @pl.function
-        def natural_while_init(limit: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def natural_while_init(limit: pl.Scalar[pl.INT64]):
             counter: pl.Scalar[pl.INT64] = 0
             sum_val: pl.Scalar[pl.INT64] = 0
             while counter < limit:
                 sum_val = sum_val + counter
                 counter = counter + 1
-            return sum_val
 
         assert isinstance(natural_while_init, ir.Function)
 
@@ -747,13 +732,12 @@ class TestWhileLoops:
         """Test while loop with tensor operations."""
 
         @pl.function
-        def while_tensors(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def while_tensors(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             i: pl.Scalar[pl.INT64] = 0
             acc: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             while i < n:
                 i = i + 1
                 acc = pl.add(acc, x)
-            return acc
 
         while_stmt = _find_while_stmt(while_tensors)
 
@@ -769,14 +753,13 @@ class TestWhileLoops:
         """Test nested while loops."""
 
         @pl.function
-        def nested_while(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def nested_while(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             while x < n:
                 y: pl.Scalar[pl.INT64] = 0
                 while y < 3:
                     y = y + 1
                 x = x + 1
-            return x
 
         outer_while = _find_while_stmt(nested_while)
 
@@ -788,12 +771,12 @@ class TestWhileLoops:
         # Outer body: `y = 0`, the nested loop, then `x = x + 1`
         _assert_body_kinds(outer_while.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt)
 
-        inner_while = _top_level_stmts(outer_while.body)[1]
+        inner_while = _top_level_stmts(outer_while.body.stmts)[1]
         assert isinstance(inner_while, ir.WhileStmt)
 
         # Inner condition is exactly `y < 3`
         assert isinstance(inner_while.condition, ir.Lt)
-        _assert_var_is(inner_while.condition.left, _find_binding(outer_while.body, "y"))
+        _assert_var_is(inner_while.condition.left, _find_binding(outer_while.body.stmts, "y"))
         assert isinstance(inner_while.condition.right, ir.ConstInt)
         assert inner_while.condition.right.value == 3
         _assert_body_kinds(inner_while.body, ir.AssignStmt)
@@ -819,14 +802,15 @@ class TestWhileLoops:
         assert len(for_stmt.iter_args) == 1
 
         # For body: `x = 0`, the while loop, `new_sum = ...`, then the yield
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        while_stmt = _top_level_stmts(for_stmt.body)[1]
+        while_stmt = _top_level_stmts(for_stmt.body.stmts)[1]
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # The while condition closes over the enclosing loop variable: `x < i`
         assert isinstance(while_stmt.condition, ir.Lt)
-        _assert_var_is(while_stmt.condition.left, _find_binding(for_stmt.body, "x"))
+        _assert_var_is(while_stmt.condition.left, _find_binding(for_stmt.body.stmts, "x"))
         assert while_stmt.condition.right is for_stmt.loop_var
         _assert_body_kinds(while_stmt.body, ir.AssignStmt)
 
@@ -834,7 +818,7 @@ class TestWhileLoops:
         """Test for loop nested inside a while loop."""
 
         @pl.function
-        def for_in_while(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def for_in_while(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
 
             while x < n:
@@ -844,8 +828,6 @@ class TestWhileLoops:
                     acc_out = pl.yield_(new_acc)
                 x = acc_out
 
-            return x
-
         assert isinstance(for_in_while, ir.Function)
 
         # Find the while statement
@@ -853,12 +835,7 @@ class TestWhileLoops:
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # Find for statement inside the while loop body
-        for_stmt = None
-        if isinstance(while_stmt.body, ir.SeqStmts):
-            for stmt in while_stmt.body.stmts:
-                if isinstance(stmt, ir.ForStmt):
-                    for_stmt = stmt
-                    break
+        for_stmt = next((stmt for stmt in while_stmt.body.stmts if isinstance(stmt, ir.ForStmt)), None)
 
         assert for_stmt is not None, "Expected ForStmt in while loop body"
         assert isinstance(for_stmt, ir.ForStmt)
@@ -868,15 +845,13 @@ class TestWhileLoops:
         """Test while loop with multiple variable updates."""
 
         @pl.function
-        def while_multi_update(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def while_multi_update(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             y: pl.Scalar[pl.INT64] = 1
 
             while x < n:
                 x = x + 1
                 y = y * 2
-
-            return y
 
         assert isinstance(while_multi_update, ir.Function)
 
@@ -885,10 +860,7 @@ class TestWhileLoops:
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # Body should contain multiple assignments
-        assert while_stmt.body is not None
-        if isinstance(while_stmt.body, ir.SeqStmts):
-            # Should have at least 2 statements (x = x + 1, y = y * 2)
-            assert len(while_stmt.body.stmts) >= 2
+        assert len(while_stmt.body.stmts.stmts) >= 2
 
 
 class TestBreakContinue:
@@ -900,12 +872,11 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64]):
                 x: pl.Scalar[pl.INT64] = 0
                 for i in pl.range(10):
                     x = x + 1
                     break
-                return x
 
         printed = Before.as_python()
         assert "break" in printed
@@ -918,11 +889,10 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def main(self, n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.range(10):
                     continue
-                return x
 
         printed = Before.as_python()
         assert "continue" in printed
@@ -935,12 +905,11 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
                     break
-                return x
 
         printed = Before.as_python()
         assert "break" in printed
@@ -953,12 +922,11 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
                     continue
-                return x
 
         printed = Before.as_python()
         assert "continue" in printed
@@ -971,13 +939,12 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64]):
                 x: pl.Scalar[pl.INT64] = 0
                 for i in pl.range(5):
                     for j in pl.range(3):
                         break
                     x = x + 1
-                return x
 
         printed = Before.as_python()
         assert "break" in printed
@@ -990,14 +957,13 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def main(self, n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.range(10):
                     if i == 5:
                         break
                     else:
                         continue
-                return x
 
         printed = Before.as_python()
         assert "break" in printed
@@ -1011,13 +977,12 @@ class TestBreakContinue:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64]):
                 x: pl.Scalar[pl.INT64] = 0
                 for i in pl.parallel(5):
                     for j in pl.range(3):
                         break
                     x = x + 1
-                return x
 
         printed = Before.as_python()
         assert "break" in printed
@@ -1034,44 +999,40 @@ class TestBreakContinueErrors:
         with pytest.raises(InvalidOperationError, match="parallel"):
 
             @pl.function
-            def bad_parallel_break(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def bad_parallel_break(n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.parallel(10):
                     break
-                return x
 
     def test_continue_in_parallel_loop(self):
         """Test that continue in parallel loop raises InvalidOperationError."""
         with pytest.raises(InvalidOperationError, match="parallel"):
 
             @pl.function
-            def bad_parallel_continue(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def bad_parallel_continue(n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.parallel(10):
                     continue
-                return x
 
     def test_break_in_unroll_loop(self):
         """Test that break in unrolled loop raises InvalidOperationError."""
         with pytest.raises(InvalidOperationError, match="unrolled"):
 
             @pl.function
-            def bad_unroll_break(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def bad_unroll_break(n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.unroll(4):
                     break
-                return x
 
     def test_continue_in_unroll_loop(self):
         """Test that continue in unrolled loop raises InvalidOperationError."""
         with pytest.raises(InvalidOperationError, match="unrolled"):
 
             @pl.function
-            def bad_unroll_continue(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
-                x: pl.Scalar[pl.INT64] = 0
+            def bad_unroll_continue(n: pl.Scalar[pl.INT64]):
+                _x: pl.Scalar[pl.INT64] = 0
                 for i in pl.unroll(4):
                     continue
-                return x
 
     # Note: "break/continue outside loop" is caught by Python's own syntax checker
     # before the DSL parser runs, so it cannot be tested via @pl.function.

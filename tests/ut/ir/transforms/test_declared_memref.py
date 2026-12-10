@@ -27,6 +27,7 @@ import re
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.diagnostics import ParserTypeError
 
@@ -97,11 +98,78 @@ def _run_full_pipeline(program: ir.Program, last_pass: str) -> ir.Program:
     manager = PassManager(OptimizationStrategy.Default)
     names = manager.pass_names
     stop = names.index(last_pass)
+    pipeline = passes.PassPipeline()
     for pass_obj in manager.passes[: stop + 1]:
-        pipeline = passes.PassPipeline()
         pipeline.add_pass(pass_obj)
-        program = pipeline.run(program)
-    return program
+    return pipeline.run(program)
+
+
+def _allocated_branch(program: ir.Program) -> tuple[ir.IfStmt, list[ir.Stmt]]:
+    func = _run_full_pipeline(program, "AllocateMemoryAddr").get_function("main")
+    assert func is not None
+    branch = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
+    assert branch.has_else()
+    return branch, branch.else_body.stmts.stmts
+
+
+def _tile_moves(stmts: list[ir.Stmt]) -> list[ir.AssignStmt]:
+    return [
+        stmt
+        for stmt in stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.move").name
+    ]
+
+
+def _branch_slice_program(
+    windows: list[tuple[int, int, int]], swap: bool, *, nested: bool = False
+) -> ir.Program:
+    """Yield (width, then offset, else offset) slices, optionally through a three-way branch."""
+    cols = max(max(then_col, else_col) + width for width, then_col, else_col in windows)
+    groups = 2 if swap else 1
+    slots = 3 if nested else 2
+    count = groups * len(windows)
+    names = ", ".join(f"r{i}" for i in range(count))
+    lines = [
+        "import pypto.language as pl",
+        f'buf = pl.MemRef("buf", slots={slots})',
+        "@pl.program",
+        "class BranchSlices:",
+        "    @pl.function(type=pl.FunctionType.InCore)",
+        f"    def main(self, x: pl.Tensor[[{slots}, {cols}], pl.FP32], flag: pl.Scalar[pl.INT32],",
+        f"             out: pl.Out[pl.Tensor[[{count}, {cols}], pl.FP32]])"
+        f" -> pl.Tensor[[{count}, {cols}], pl.FP32]:",
+    ]
+    conditions = ("if flag > 0:", "if flag == 0:", "else:") if nested else ("if flag > 0:", "else:")
+    inner_names = ", ".join(f"inner{i}" for i in range(count))
+    for arm, condition in enumerate(conditions):
+        if nested and arm == 1:
+            lines.append("        else:")
+        inner_arm = nested and arm > 0
+        body = [f"        {condition}"]
+        views = []
+        for group in range(groups):
+            slot = (arm + group) % slots
+            root = f"tile_{arm}_{group}"
+            body.append(
+                f"            {root}: pl.Tile[[1, {cols}], pl.FP32, buf[{slot}], pl.Mem.Vec]"
+                f" = pl.load(x, [{group}, 0], [1, {cols}])"
+            )
+            body.append(f"            {root}_alias = {root}")
+            for i, (width, then_col, else_col) in enumerate(windows):
+                offset = then_col if arm == 0 else else_col
+                parent = f"{root}_alias" if i == 1 else root
+                view = f"{root}_{i}"
+                body.append(f"            {view} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
+                views.append(view)
+        body.append(f"            {inner_names if inner_arm else names} = pl.yield_({', '.join(views)})")
+        lines.extend("    " + line if inner_arm else line for line in body)
+    if nested:
+        lines.append(f"            {names} = pl.yield_({inner_names})")
+    lines.extend(f"        out = pl.store(r{i}, [{i}, 0], out)" for i in range(count))
+    lines.append("        return out")
+    return pl.parse_program("\n".join(lines))
 
 
 def _run_dsa_rp_pipeline(program: ir.Program) -> ir.Program:
@@ -393,6 +461,328 @@ class Zero:
         ir.assert_structural_equal(after, reparsed)
 
 
+class TestInheritedBinding:
+    """An in-place result may carry its source's declaration without rebinding it."""
+
+    @staticmethod
+    def _initialize(program: ir.Program, through_pipeline: bool) -> ir.Program:
+        # Full lowering exercises both SSA and later type re-deduction; neither
+        # may replace an explicit output constraint with the input's binding.
+        if through_pipeline:
+            return _run_full_pipeline(program, "InitMemRef")
+        return passes.init_mem_ref()(program)
+
+    def test_gather_inherits_seed_binding(self):
+        """Type deduction copies the binding even without a loop or result annotation."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, x: pl.Tensor[[8, 32], pl.BF16]) -> pl.Tile[[8, 32], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result = pl.gather_row(seed, x, [0, 0], [0, 0], [1, 32])
+                return result
+
+        after = _run_memory_pipeline(Before)
+        refs = _tile_memrefs(after)
+        assert refs["result"] is refs["seed"]
+        assert refs["result"].base_.name_hint == "stage"
+        assert refs["result"].size_ == 512
+        assert _alloc_lines(after) == ["stage: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 512, pinned=True)"]
+
+    def test_gather_loop_preserves_binding(self, ascend_backend, tmp_path):
+        """Issue #3439: only the owning seed is annotated, including through SSA."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+            ) -> pl.Tensor[[8, 32], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result = seed
+                for row in pl.range(8):
+                    result = pl.gather_row(result, x, [row, 0], [row, 0], [1, 32])
+                return pl.store(result, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+            ) -> pl.Tensor[[8, 32], pl.BF16]:
+                return self.kernel(x, out)
+
+        after = _run_full_pipeline(Before, "AllocateMemoryAddr")
+        refs = list(_tile_memrefs(after).values())
+        assert len(refs) >= 3  # seed, its alias, and the gather definition
+        assert all(ref.base_ is refs[0].base_ and _const_offset(ref) == 0 for ref in refs)
+        assert refs[0].base_.name_hint == "stage"
+        assert len(_alloc_lines(after)) == 1
+        assert "pinned=True" in _alloc_lines(after)[0]
+        # Exercise codegen as well; assembly and device execution are unnecessary
+        # for checking the storage contract and require a separate PTOAS install.
+        ir.compile(Before, output_dir=str(tmp_path), backend_type=ascend_backend, skip_ptoas=True)
+        assert list(tmp_path.rglob("*.pto"))
+
+    @pytest.mark.parametrize("through_pipeline", [False, True])
+    @pytest.mark.parametrize("result_slot", [0, 1])
+    def test_explicit_gather_binding(self, result_slot, through_pipeline, ascend_backend):
+        """Compatible annotations are legal, but a different slot is not."""
+        stage = pl.MemRef("stage", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+            ) -> pl.Tensor[[8, 32], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, stage[1], pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result: pl.Tile[[8, 32], pl.BF16, stage[result_slot], pl.Mem.Vec] = pl.gather_row(
+                    seed, x, [0, 0], [0, 0], [1, 32]
+                )
+                return pl.store(result, [0, 0], out)
+
+        if result_slot != 1:
+            with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+                self._initialize(Before, through_pipeline)
+            return
+        after = self._initialize(Before, through_pipeline)
+        refs = list(_tile_memrefs(after).values())
+        assert len(refs) == 2
+        assert refs[0] is refs[1]
+        assert _const_offset(refs[1]) == 512
+        assert refs[1].slot_count_ == 2
+
+    @pytest.mark.parametrize("through_pipeline", [False, True])
+    def test_rejects_gather_binding_to_other_allocation(self, through_pipeline, ascend_backend):
+        """An inferred result binding must not hide a conflicting annotation."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+            ) -> pl.Tensor[[8, 32], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result: pl.Tile[[8, 32], pl.BF16, pl.MemRef("elsewhere"), pl.Mem.Vec] = pl.gather_row(
+                    seed, x, [0, 0], [0, 0], [1, 32]
+                )
+                return pl.store(result, [0, 0], out)
+
+        with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+            self._initialize(Before, through_pipeline)
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [
+            "second",
+            "pl.gather_row(second, x, [1, 0], [1, 0], [1, 32])",
+            "pl.reshape(second, [8, 32])",
+            "pl.tile.slice(second, [8, 32], [0, 0])",
+        ],
+    )
+    @pytest.mark.parametrize("binding", [None, "first", "second"])
+    def test_reassignment_follows_new_source(self, ascend_backend, replacement, binding):
+        """Only an explicit annotation may constrain the new definition's binding."""
+        annotation = f': pl.Tile[[8, 32], pl.BF16, pl.MemRef("{binding}"), pl.Mem.Vec]' if binding else ""
+
+        before = pl.parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+    ) -> pl.Tensor[[8, 32], pl.BF16]:
+        first: pl.Tile[[8, 32], pl.BF16, pl.MemRef("first"), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.BF16, value=0.0
+        )
+        second: pl.Tile[[8, 32], pl.BF16, pl.MemRef("second"), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.BF16, value=0.0
+        )
+        result = pl.gather_row(first, x, [0, 0], [0, 0], [1, 32])
+        pl.store(result, [0, 0], out)
+        result{annotation} = {replacement}
+        return pl.store(result, [0, 0], out)
+""")
+        assert isinstance(before, ir.Program)
+        if binding == "first":
+            with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+                _run_full_pipeline(before, "InitMemRef")
+            return
+        after = _run_full_pipeline(before, "InitMemRef")
+        bases = [
+            ref.base_.name_hint for name, ref in _tile_memrefs(after).items() if name.startswith("result")
+        ]
+        assert bases == ["first", "second"]
+
+    @pytest.mark.parametrize("binding", ["source", "other"])
+    def test_plain_alias_definition_keeps_explicit_binding(self, ascend_backend, binding):
+        """A fresh alias's explicit constraint must also survive inlining and SSA."""
+        before = pl.parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]) -> pl.Tensor[[8, 32], pl.BF16]:
+        source: pl.Tile[[8, 32], pl.BF16, pl.MemRef("source"), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.BF16, value=0.0
+        )
+        result: pl.Tile[[8, 32], pl.BF16, pl.MemRef("{binding}"), pl.Mem.Vec] = source
+        return pl.store(result, [0, 0], out)
+""")
+        assert isinstance(before, ir.Program)
+        if binding == "other":
+            with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+                _run_full_pipeline(before, "InitMemRef")
+            return
+        refs = _tile_memrefs(_run_full_pipeline(before, "InitMemRef"))
+        # Canonicalization may eliminate this single-use alias entirely.
+        assert {ref.base_.name_hint for ref in refs.values()} == {"source"}
+
+    @pytest.mark.parametrize("initial", ["first", "pl.gather_row(first, x, [0, 0], [0, 0], [1, 32])"])
+    @pytest.mark.parametrize("through_inline", [False, True])
+    def test_fresh_alias_follows_reassigned_source(self, ascend_backend, initial, through_inline):
+        """An inferred LHS binding must not constrain an alias of a mutable Var."""
+        helper = (
+            """
+    @pl.function(type=pl.FunctionType.Inline)
+    def helper(self, value: pl.Tile[[8, 32], pl.BF16, pl.Mem.Vec]):
+        return value
+"""
+            if through_inline
+            else ""
+        )
+        inline_call = "self.helper(first)" if through_inline else ""
+        before = pl.parse(f"""
+@pl.program
+class Before:
+{helper}
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+    ) -> pl.Tensor[[8, 32], pl.BF16]:
+        first: pl.Tile[[8, 32], pl.BF16, pl.MemRef("first"), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.BF16, value=0.0
+        )
+        second: pl.Tile[[8, 32], pl.BF16, pl.MemRef("second"), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.BF16, value=1.0
+        )
+        {inline_call}
+        current = {initial}
+        pl.store(current, [0, 0], out)
+        current = second
+        alias = current
+        return pl.store(alias, [0, 0], out)
+""")
+        assert isinstance(before, ir.Program)
+        after = _run_full_pipeline(before, "InitMemRef")
+        stored_bases = []
+
+        class StoreVisitor(ir.IRVisitor):
+            def visit_call(self, op: ir.Call) -> None:
+                if op.op.name == ir.get_op("tile.store").name:
+                    tile_type = op.args[0].type
+                    assert isinstance(tile_type, ir.TileType)
+                    assert tile_type.memref is not None
+                    stored_bases.append(tile_type.memref.base_.name_hint)
+                super().visit_call(op)
+
+        StoreVisitor().visit_program(after)
+        assert stored_bases == ["first", "second"]
+
+    def test_plain_alias_reassignment_to_unbound_source(self, ascend_backend):
+        """A plain alias can leave a pinned source for a compiler-managed tile."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]) -> pl.Tensor[[8, 32], pl.BF16]:
+                first: pl.Tile[[8, 32], pl.BF16, pl.MemRef("first"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                second = pl.tile.full([8, 32], dtype=pl.BF16, value=1.0)
+                result = first
+                pl.store(result, [0, 0], out)
+                result = second
+                return pl.store(result, [0, 0], out)
+
+        refs = _tile_memrefs(_run_full_pipeline(Before, "InitMemRef"))
+        results = [ref for name, ref in refs.items() if name.startswith("result")]
+        assert len(results) == 2
+        assert results[0].base_.name_hint == "first"
+        second = next(ref for name, ref in refs.items() if name.startswith("second"))
+        assert results[1] is second
+        assert results[1].base_ is not results[0].base_
+
+    @pytest.mark.parametrize("different_slot", [False, True])
+    def test_runtime_slot_gather_binding(self, different_slot):
+        """Equal symbolic indices need structural comparison, not pointer equality."""
+        result_index = "(i + 1) % 2" if different_slot else "i % 2"
+        source = f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[8, 32], pl.BF16], out: pl.Out[pl.Tensor[[8, 32], pl.BF16]]):
+        for i in pl.range(8):
+            seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage", slots=2)[i % 2], pl.Mem.Vec] = pl.tile.full(
+                [8, 32], dtype=pl.BF16, value=0.0
+            )
+            result: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage", slots=2)[{result_index}], pl.Mem.Vec] = (
+                pl.gather_row(seed, x, [0, 0], [0, 0], [1, 32])
+            )
+            pl.store(result, [0, 0], out)
+"""
+        before = pl.parse(source)
+        assert isinstance(before, ir.Program)
+        if different_slot:
+            with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+                passes.init_mem_ref()(before)
+            return
+        refs = _tile_memrefs(passes.init_mem_ref()(before))
+        assert refs["result"] is refs["seed"]
+        assert not isinstance(refs["result"].byte_offset_, ir.ConstInt)
+
+    def test_matching_reshape_binding(self):
+        """A full view may restate its source's binding without owning a new buffer."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self) -> pl.Tile[[4, 64], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result: pl.Tile[[4, 64], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.reshape(seed, [4, 64])
+                return result
+
+        refs = _tile_memrefs(passes.init_mem_ref()(Before))
+        assert refs["result"] is refs["seed"]
+
+    def test_rejects_slice_binding_at_wrong_offset(self):
+        """A view's base may match while its derived address differs from slot zero."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self) -> pl.Tile[[4, 32], pl.BF16]:
+                seed: pl.Tile[[8, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.full(
+                    [8, 32], dtype=pl.BF16, value=0.0
+                )
+                result: pl.Tile[[4, 32], pl.BF16, pl.MemRef("stage"), pl.Mem.Vec] = pl.tile.slice(
+                    seed, [4, 32], [4, 0]
+                )
+                return result
+
+        with pytest.raises(ValueError, match="lands in its source tile's allocation"):
+            passes.init_mem_ref()(Before)
+
+
 class TestSlots:
     """A declaration may hold N equally-sized slots, selected by subscript.
 
@@ -400,6 +790,68 @@ class TestSlots:
     allocation, so they are contiguous and uniformly sized, and the index may be
     a runtime value so a rotation needs no unrolling.
     """
+
+    @pytest.mark.parametrize("run_simplify", [False, True])
+    def test_nested_constant_slot_index_has_a_static_address(self, run_simplify):
+        """A named constant slot has the same address and metadata as a literal slot."""
+        buffers = pl.MemRef(slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                for _iteration in pl.range(2):
+                    base: pl.Scalar[pl.INDEX] = 2
+                    slot: pl.Scalar[pl.INDEX] = base - 1
+                    selected: pl.Tile[[16, 16], pl.FP32, buffers[slot], pl.Mem.Vec] = pl.load(
+                        a, [0, 0], [16, 16], target_memory=pl.Mem.Vec
+                    )
+                    _result = pl.store(selected, [0, 0], out)
+                return out
+
+        prepared = passes.convert_to_ssa()(Before)
+        if run_simplify:
+            prepared = passes.simplify()(prepared)
+        after = passes.init_mem_ref()(prepared)
+        selected = [memref for name, memref in _tile_memrefs(after).items() if name.startswith("selected")]
+        assert len(selected) == 1
+        assert _const_offset(selected[0]) == 16 * 16 * 4
+        assert isinstance(selected[0].slot_index_, ir.ConstInt)
+        assert selected[0].slot_index_.value == 1
+        assert selected[0].slot_count_ == 2
+
+    def test_simplify_preserves_a_runtime_slot_index(self):
+        """A rotating slot keeps its runtime index in both metadata and address."""
+        buffers = pl.MemRef(slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                for iteration in pl.range(2):
+                    slot: pl.Scalar[pl.INDEX] = iteration % 2
+                    selected: pl.Tile[[16, 16], pl.FP32, buffers[slot], pl.Mem.Vec] = pl.load(
+                        a, [0, 0], [16, 16], target_memory=pl.Mem.Vec
+                    )
+                    _result = pl.store(selected, [0, 0], out)
+                return out
+
+        simplified = passes.simplify()(passes.convert_to_ssa()(Before))
+        after = passes.init_mem_ref()(simplified)
+        selected = [memref for name, memref in _tile_memrefs(after).items() if name.startswith("selected")]
+        assert len(selected) == 1
+        assert selected[0].slot_index_ is not None
+        assert not isinstance(selected[0].slot_index_, ir.ConstInt)
+        assert not isinstance(selected[0].byte_offset_, ir.ConstInt)
+        assert selected[0].slot_count_ == 2
 
     def test_slots_are_one_allocation_at_distinct_offsets(self):
         """N slots become one allocation of N x slot, addressed by offset."""
@@ -431,6 +883,341 @@ class TestSlots:
         # Each MemRef spans its OWN slot, so [offset, offset + size_) stays inside
         # the allocation and the two slots do not overlap for MayAlias.
         assert memrefs["t0"].size_ == memrefs["t1"].size_ == slot_size
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_branches_use_the_same_two_slots_in_reverse_order(self, planner, tmp_path):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if flag > 0:
+                    a: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    t: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    pl.store(a, [1, 0], out)
+                    chosen = pl.yield_(t)
+                else:
+                    b: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    u: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    pl.store(b, [1, 0], out)
+                    chosen = pl.yield_(u)
+                return pl.store(chosen, [0, 0], out)
+
+        with passes.PassContext([], memory_planner=planner):
+            ir.compile(Before, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_reuse_after_nested_branch_waits_for_joined_tile(self, planner, tmp_path):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if flag > 0:
+                    if flag > 1:
+                        keep: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                        inner = pl.yield_(keep)
+                    else:
+                        tmp: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                        inner = pl.yield_(tmp)
+                    chosen = pl.yield_(inner)
+                else:
+                    sibling: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    other: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    pl.store(sibling, [1, 0], out)
+                    chosen = pl.yield_(other)
+                overwrite: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                out = pl.store(overwrite, [1, 0], out)
+                return pl.store(chosen, [0, 0], out)
+
+        # Both planners must identify the write after the join. DSA-RP can report
+        # the copy into the result slot as the tile that write would clobber.
+        with pytest.raises(ValueError, match="and 'overwrite[^']*'.*live at the same time"):
+            with passes.PassContext([], memory_planner=planner):
+                ir.compile(
+                    Before, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True
+                )
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_two_yielded_tiles_can_swap_declared_slots(self, planner, ascend_backend):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[4, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[3, 64], pl.FP32]],
+            ) -> pl.Tensor[[3, 64], pl.FP32]:
+                if flag > 0:
+                    a: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    b: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    first, second, repeated = pl.yield_(a, b, a)
+                else:
+                    c: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [2, 0], [1, 64])
+                    d: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [3, 0], [1, 64])
+                    first, second, repeated = pl.yield_(c, d, c)
+                out = pl.store(first, [0, 0], out)
+                out = pl.store(second, [1, 0], out)
+                return pl.store(repeated, [2, 0], out)
+
+        with passes.PassContext([], memory_planner=planner):
+            branch, stmts = _allocated_branch(Before)
+
+        def address(var):
+            return _const_offset(var.type.memref)
+
+        # Replay writes at their allocated byte addresses. Two sequential moves
+        # around a swap lose the second source, even though the program compiles.
+        contents = {}
+        for stmt in stmts:
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call):
+                if stmt.value.op.name == ir.get_op("tile.load").name:
+                    offsets = stmt.value.args[1]
+                    assert isinstance(offsets, ir.MakeTuple) and isinstance(offsets.elements[0], ir.ConstInt)
+                    contents[address(stmt.var)] = offsets.elements[0].value
+                elif stmt.value.op.name == ir.get_op("tile.move").name:
+                    contents[address(stmt.var)] = contents[address(stmt.value.args[0])]
+        assert [contents[address(var)] for var in branch.return_vars] == [2, 3, 2]
+
+    @pytest.mark.parametrize(
+        ("view_cols", "col", "planner"),
+        [(64, 0, passes.MemoryPlanner.PYPTO), (32, 16, passes.MemoryPlanner.DSA_RP)],
+        ids=["same-window", "shifted-view"],
+    )
+    def test_branch_transfer_preserves_each_yielded_view(self, view_cols, col, planner, ascend_backend):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[3, 64], pl.FP32]],
+            ) -> pl.Tensor[[3, 64], pl.FP32]:
+                if flag > 0:
+                    a: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(
+                        x, [0, 0], [1, 64], valid_shape=[1, 48]
+                    )
+                    av = pl.tile.slice(a, [1, view_cols], [0, col], valid_shape=[1, 32])
+                    av_alias = av
+                    small, full, again = pl.yield_(av, a, av_alias)
+                else:
+                    b: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(
+                        x, [1, 0], [1, 64], valid_shape=[1, 48]
+                    )
+                    bv = pl.tile.slice(b, [1, view_cols], [0, col], valid_shape=[1, 32])
+                    bv_alias = bv
+                    bv_again = bv_alias
+                    small, full, again = pl.yield_(bv_again, b, bv)
+                out = pl.store(small, [0, 0], out)
+                out = pl.store(full, [1, 0], out)
+                return pl.store(again, [2, 0], out)
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            branch, stmts = _allocated_branch(Before)
+        (move,) = _tile_moves(stmts)
+
+        def descriptor(var: ir.Expr) -> tuple[int, int]:
+            tile = var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None
+            view = tile.tile_view
+            shape = view.valid_shape if view and view.valid_shape else tile.shape
+            cols = shape[-1]
+            assert isinstance(cols, ir.ConstInt)
+            return cols.value, _const_offset(tile.memref)
+
+        assert isinstance(move.value, ir.Call)
+        read_cols, src = descriptor(move.value.args[0])
+        write_cols, dst = descriptor(move.var)
+        assert read_cols == write_cols == 48 and src != dst
+        values = branch.else_body.yield_values
+        slice_dst = dst + col * 4
+        assert [descriptor(var) for var in values] == [
+            (32, slice_dst),
+            (48, dst),
+            (32, slice_dst),
+        ]
+
+    @pytest.mark.parametrize(
+        ("outer_col", "planner"),
+        [
+            (16, passes.MemoryPlanner.PYPTO),
+            (16, passes.MemoryPlanner.DSA_RP),
+            (0, passes.MemoryPlanner.PYPTO),
+        ],
+        ids=["pypto", "dsa-rp", "conflicting"],
+    )
+    def test_nested_branch_returns_tile_and_slice(self, outer_col, planner, ascend_backend):
+        buf = pl.MemRef("buf", slots=3)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[3, 64], pl.FP32],
+                mode: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if mode == 0:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, outer_col])
+                elif mode == 1:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, 16])
+                else:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[2], pl.Mem.Vec] = pl.load(x, [2, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, 16])
+                out = pl.store(t, [0, 0], out)
+                return pl.store(s, [1, 0], out)
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            if outer_col != 16:
+                with pytest.raises(ValueError, match="require overlapping destination slots"):
+                    _allocated_branch(Before)
+                return
+            branch, stmts = _allocated_branch(Before)
+
+        def windows(body):
+            copies = []
+            for move in _tile_moves(body):
+                assert isinstance(move.value, ir.Call) and isinstance(move.var.type, ir.TileType)
+                src = move.value.args[0].type
+                dst = move.var.type.memref
+                assert isinstance(src, ir.TileType) and src.memref is not None and dst is not None
+                copies.append((_const_offset(src.memref), _const_offset(dst), dst.size_))
+            return sorted(copies)
+
+        inner = next(stmt for stmt in stmts if isinstance(stmt, ir.IfStmt))
+        assert inner.has_else()
+        # Each join copies the full tile once and reconstructs the slice 64 bytes into it.
+        assert windows(inner.else_body.stmts.stmts) == [(512, 256, 256)]
+        assert windows(stmts) == [(256, 0, 256)]
+        values = branch.else_body.yield_values
+        yielded_windows = []
+        for var in values:
+            tile = var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None
+            yielded_windows.append((_const_offset(tile.memref), tile.memref.size_))
+        assert sorted(yielded_windows) == [(0, 256), (64, 128)]
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_nested_branch_returns_only_sibling_slices(self, planner, ascend_backend):
+        program = _branch_slice_program([(16, 16, 16), (32, 16, 16)], swap=False, nested=True)
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            branch, outer = _allocated_branch(program)
+        inner = next(stmt for stmt in outer if isinstance(stmt, ir.IfStmt))
+        assert inner.has_else()
+        for region in (inner.else_body, branch.else_body):
+            arm = region.stmts.stmts
+            (move,) = _tile_moves(arm)
+            tile = move.var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None and tile.memref.size_ == 128
+            values = region.yield_values
+            windows = []
+            for var in values:
+                view = var.type
+                assert isinstance(view, ir.TileType) and view.memref is not None
+                windows.append((_const_offset(view.memref), view.memref.size_))
+            dst = _const_offset(tile.memref)
+            assert windows == [(dst, 64), (dst, 128)]
+
+    @pytest.mark.parametrize(
+        ("windows", "moved_indices", "swap", "nested_planner"),
+        [
+            pytest.param([(256, i * 8, i * 8) for i in range(16)], range(16), True, None, id="dense-swap"),
+            # A longer, earlier range must not hide the two siblings that can share a transfer.
+            pytest.param(
+                [(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), False, None, id="same-origin-siblings"
+            ),
+            # The last slice misses its immediate predecessor but conflicts with the first one.
+            pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, False, None, id="hidden-conflict"),
+            pytest.param(
+                [(32, 0, 0), (32, 16, 16)], (0, 1), False, passes.MemoryPlanner.PYPTO, id="nested-shift"
+            ),
+            pytest.param(
+                [(32, 0, 8), (32, 16, 24)], (0, 1), False, passes.MemoryPlanner.DSA_RP, id="nested-translated"
+            ),
+            pytest.param(
+                [(32, 0, 0), (32, 16, 8)], None, False, passes.MemoryPlanner.PYPTO, id="nested-conflict"
+            ),
+        ],
+    )
+    def test_shifted_branch_slice_overlaps(
+        self, windows, moved_indices, swap, nested_planner, ascend_backend
+    ):
+        program = _branch_slice_program(windows, swap, nested=nested_planner is not None)
+        with passes.PassContext(
+            [], memory_planner=nested_planner or passes.MemoryPlanner.PYPTO, enable_buffer_ir=False
+        ):
+            if moved_indices is None:
+                with pytest.raises(ValueError, match="require overlapping destination slots"):
+                    _allocated_branch(program)
+                return
+            branch, stmts = _allocated_branch(program)
+
+        def window(var):
+            memref = var.type.memref
+            return _const_offset(memref), memref.size_
+
+        def load_addresses(body):
+            return [
+                window(s.var)[0]
+                for s in body
+                if isinstance(s, ir.AssignStmt)
+                and isinstance(s.value, ir.Call)
+                and s.value.op.name == ir.get_op("tile.load").name
+            ]
+
+        dst = load_addresses(branch.then_body.stmts.stmts)
+        # An inner join places its results in its then arm's slots.
+        inner = next((stmt for stmt in stmts if isinstance(stmt, ir.IfStmt)), None)
+        src = load_addresses(inner.then_body.stmts.stmts if inner is not None else stmts)
+        targets = [(base + col * 4, width * 4) for base in dst for width, col, _ in windows]
+        moves = _tile_moves(stmts)
+        writes = [window(move.var) for move in moves]
+        expected = [(base + windows[i][1] * 4, windows[i][0] * 4) for base in dst for i in moved_indices]
+        # A dense swap saves one backing tile before writing either group of shifted slices.
+        destination_writes = writes
+        if swap:
+            snapshot, *destination_writes = writes
+            assert snapshot[1] == max(col + width for width, _, col in windows) * 4
+        assert sorted(destination_writes) == sorted(expected)
+        assert [window(var) for var in branch.else_body.yield_values] == targets
+        assert [window(var) for var in branch.return_vars] == targets
+
+        # Give every FP32 word a distinct value and replay the actual reads and writes.
+        last_write = max((start + size) // 4 for start, size in writes)
+        last_read = max(src) // 4 + max(col + width for width, _, col in windows)
+        memory = list(range(max(last_write, last_read)))
+        for move in moves:
+            assert isinstance(move.value, ir.Call)
+            read, size = window(move.value.args[0])
+            write, length = window(move.var)
+            assert length == size
+            memory[write // 4 : (write + size) // 4] = memory[read // 4 : (read + size) // 4]
+        for group, base in enumerate(src):
+            for i, (width, _, col) in enumerate(windows):
+                start = targets[group * len(windows) + i][0] // 4
+                original = base // 4 + col
+                assert memory[start : start + width] == list(range(original, original + width))
 
     def test_slot_size_is_the_largest_tile_on_any_slot(self):
         """Slots are uniform, so one slot must hold the biggest bound tile.
@@ -1629,7 +2416,7 @@ class TestLoopCarryRoundtrip:
         assert main is not None
         assert isinstance(main.body, ir.SeqStmts)
         loop = next(s for s in main.body.stmts if isinstance(s, ir.ForStmt))
-        assert isinstance(loop.body, ir.SeqStmts)
+        assert isinstance(loop.body.stmts, ir.SeqStmts)
         add_stmt = next(
             s
             for s in loop.body.stmts

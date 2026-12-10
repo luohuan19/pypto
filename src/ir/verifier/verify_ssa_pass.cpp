@@ -43,16 +43,10 @@ std::string ErrorTypeToString(ErrorType type) {
       return "MULTIPLE_ASSIGNMENT";
     case ErrorType::NAME_SHADOWING:
       return "NAME_SHADOWING";
-    case ErrorType::MISSING_YIELD:
-      return "MISSING_YIELD";
     case ErrorType::ITER_ARGS_RETURN_VARS_MISMATCH:
       return "ITER_ARGS_RETURN_VARS_MISMATCH";
-    case ErrorType::YIELD_COUNT_MISMATCH:
-      return "YIELD_COUNT_MISMATCH";
     case ErrorType::SCOPE_VIOLATION:
       return "SCOPE_VIOLATION";
-    case ErrorType::MISPLACED_YIELD:
-      return "MISPLACED_YIELD";
     default:
       return "UNKNOWN";
   }
@@ -67,7 +61,6 @@ namespace {
  * - Multiple assignments to the same Var pointer
  * - Scope violations (variable used outside defining scope)
  * - Cardinality mismatches (iter_args vs return_vars, yield counts)
- * - Missing yield statements
  */
 class SSAVerifier : public IRVisitor {
  public:
@@ -76,8 +69,8 @@ class SSAVerifier : public IRVisitor {
 
   void VisitVarLike_(const VarPtr& op) override;
   void VisitStmt_(const AssignStmtPtr& op) override;
-  void VisitStmt_(const ForStmtPtr& op) override;
-  void VisitStmt_(const WhileStmtPtr& op) override;
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override;
+  void VisitLoopStmt_(const LoopStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
 
   /**
@@ -186,32 +179,6 @@ class SSAVerifier : public IRVisitor {
    * @brief Record an error
    */
   void RecordError(ssa::ErrorType type, const std::string& message, const Span& span);
-
-  /**
-   * @brief Get the last statement in a statement block (recursive for SeqStmts)
-   */
-  StmtPtr GetLastStmt(const StmtPtr& stmt);
-
-  /**
-   * @brief Record a MISPLACED_YIELD if any YieldStmt appears in `body` other
-   * than as the trailing statement. The diagnostic span points at the
-   * offending YieldStmt itself. Caller is responsible for the trailing check;
-   * this helper covers the "no mid-body yield" half.
-   */
-  void CheckNoMidBodyYield(const std::string& scope_kind, const StmtPtr& body);
-
-  /**
-   * @brief Verify iter_args/return_vars cardinality and yield constraints for a loop statement.
-   *
-   * Shared logic for ForStmt and WhileStmt verification.
-   */
-  void VerifyLoopIterArgsAndYield(const std::string& stmt_kind, size_t iter_args_size,
-                                  size_t return_vars_size, const StmtPtr& body, const Span& span);
-
-  /**
-   * @brief Verify IfStmt specific constraints
-   */
-  void VerifyIfStmt(const IfStmtPtr& if_stmt);
 };
 
 void SSAVerifier::VisitVarLike_(const VarPtr& op) {
@@ -253,143 +220,13 @@ void SSAVerifier::RecordError(ssa::ErrorType type, const std::string& message, c
                             span);
 }
 
-StmtPtr SSAVerifier::GetLastStmt(const StmtPtr& stmt) {
-  if (!stmt) return nullptr;
-
-  // If it's a SeqStmts, recursively get the last statement
-  if (auto seq = As<SeqStmts>(stmt)) {
-    if (!seq->stmts_.empty()) {
-      return GetLastStmt(seq->stmts_.back());
-    }
-  }
-
-  // A RuntimeScopeStmt is transparent to SSA: a for/if body may be wrapped in a
-  // ``with pl.scope()`` whose trailing statement is the carry-yield. Look
-  // through it so the trailing-yield check finds the yield inside the scope.
-  if (auto scope = As<RuntimeScopeStmt>(stmt)) {
-    return GetLastStmt(scope->body_);
-  }
-  // A SplitAivScopeStmt is likewise SSA-transparent (non-boundary, lowered in
-  // place by pass 23); look through it to find the trailing yield.
-  if (auto scope = As<SplitAivScopeStmt>(stmt)) {
-    return GetLastStmt(scope->body_);
-  }
-
-  return stmt;
-}
-
-void SSAVerifier::CheckNoMidBodyYield(const std::string& scope_kind, const StmtPtr& body) {
-  // Transparent through a RuntimeScopeStmt (see GetLastStmt) — check its body.
-  if (auto scope = As<RuntimeScopeStmt>(body)) {
-    CheckNoMidBodyYield(scope_kind, scope->body_);
-    return;
-  }
-  // Transparent through a SplitAivScopeStmt as well (see GetLastStmt).
-  if (auto scope = As<SplitAivScopeStmt>(body)) {
-    CheckNoMidBodyYield(scope_kind, scope->body_);
-    return;
-  }
-  auto seq = As<SeqStmts>(body);
-  if (!seq) return;
-  for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
-    if (As<YieldStmt>(seq->stmts_[i])) {
-      RecordError(ssa::ErrorType::MISPLACED_YIELD,
-                  scope_kind +
-                      " body has YieldStmt before the terminating position; "
-                      "YieldStmt must be the last statement in its scope",
-                  seq->stmts_[i]->span_);
-      return;
-    }
-  }
-  // The trailing statement may itself be a scope ending in the yield; recurse
-  // so a yield buried mid-way inside that scope is still caught.
-  if (!seq->stmts_.empty()) {
-    CheckNoMidBodyYield(scope_kind, seq->stmts_.back());
-  }
-}
-
-void SSAVerifier::VerifyLoopIterArgsAndYield(const std::string& stmt_kind, size_t iter_args_size,
-                                             size_t return_vars_size, const StmtPtr& body, const Span& span) {
-  // Cardinality check: iter_args.size() == return_vars.size()
-  if (iter_args_size != return_vars_size) {
-    std::ostringstream msg;
-    msg << stmt_kind << " iter_args count (" << iter_args_size << ") != return_vars count ("
-        << return_vars_size << ")";
-    RecordError(ssa::ErrorType::ITER_ARGS_RETURN_VARS_MISMATCH, msg.str(), span);
-  }
-
-  // Check: If iter_args is not empty, body must end with YieldStmt and no
-  // YieldStmt may appear mid-body (the trailing yield is the scope's
-  // terminator). When iter_args is empty the scope produces no values, so
-  // the mid-body check does not apply (matches the pre-SSA bare-yield case).
-  if (iter_args_size > 0) {
-    StmtPtr last_stmt = GetLastStmt(body);
-    if (!last_stmt || !As<YieldStmt>(last_stmt)) {
-      RecordError(ssa::ErrorType::MISSING_YIELD,
-                  stmt_kind + " with iter_args must have YieldStmt as last statement in body", span);
-    } else {
-      auto yield = As<YieldStmt>(last_stmt);
-      if (yield->value_.size() != iter_args_size) {
-        std::ostringstream msg;
-        msg << stmt_kind << " YieldStmt value count (" << yield->value_.size() << ") != iter_args count ("
-            << iter_args_size << ")";
-        RecordError(ssa::ErrorType::YIELD_COUNT_MISMATCH, msg.str(), span);
-      } else {
-        // Trailing yield is sound; check no earlier yield sits mid-body.
-        // Skipping when trailing already failed avoids cascading errors.
-        CheckNoMidBodyYield(stmt_kind, body);
-      }
-    }
-  }
-}
-
-void SSAVerifier::VerifyIfStmt(const IfStmtPtr& if_stmt) {
-  if (!if_stmt) return;
-
-  // Check only if return_vars is not empty
-  if (if_stmt->return_vars_.empty()) {
-    return;
-  }
-
-  // Check 1: else_body must exist
-  if (!if_stmt->else_body_.has_value()) {
-    RecordError(ssa::ErrorType::MISSING_YIELD, "IfStmt with return_vars must have else branch",
-                if_stmt->span_);
-    return;
-  }
-
-  // Check 2: Both then_body and else_body must end with YieldStmt
-  StmtPtr then_last = GetLastStmt(if_stmt->then_body_);
-  StmtPtr else_last = GetLastStmt(if_stmt->else_body_.value());
-
-  auto then_yield = As<YieldStmt>(then_last);
-  auto else_yield = As<YieldStmt>(else_last);
-
-  if (!then_yield) {
-    RecordError(ssa::ErrorType::MISSING_YIELD,
-                "IfStmt then branch must end with YieldStmt when return_vars exist", if_stmt->span_);
-  } else if (then_yield->value_.size() != if_stmt->return_vars_.size()) {
-    std::ostringstream msg;
-    msg << "IfStmt then-branch YieldStmt value count (" << then_yield->value_.size()
-        << ") != return_vars count (" << if_stmt->return_vars_.size() << ")";
-    RecordError(ssa::ErrorType::YIELD_COUNT_MISMATCH, msg.str(), if_stmt->span_);
-  } else {
-    // Trailing yield is sound; check no earlier yield sits mid-body. Skipping
-    // when trailing already failed avoids cascading errors with redundant
-    // function dumps.
-    CheckNoMidBodyYield("IfStmt then-branch", if_stmt->then_body_);
-  }
-
-  if (!else_yield) {
-    RecordError(ssa::ErrorType::MISSING_YIELD,
-                "IfStmt else branch must end with YieldStmt when return_vars exist", if_stmt->span_);
-  } else if (else_yield->value_.size() != if_stmt->return_vars_.size()) {
-    std::ostringstream msg;
-    msg << "IfStmt else-branch YieldStmt value count (" << else_yield->value_.size()
-        << ") != return_vars count (" << if_stmt->return_vars_.size() << ")";
-    RecordError(ssa::ErrorType::YIELD_COUNT_MISMATCH, msg.str(), if_stmt->span_);
-  } else {
-    CheckNoMidBodyYield("IfStmt else-branch", if_stmt->else_body_.value());
+void SSAVerifier::VisitStmt_(const SimtLaunchStmtPtr& op) {
+  for (const auto& dim : op->block_dims_) VisitExpr(dim);
+  for (const auto& arg : op->args_) VisitExpr(arg);
+  for (const auto& result : op->results_) {
+    CheckVariableAssignment(result);
+    DefineVar(result);
+    RegisterTypeVars(result->GetType());
   }
 }
 
@@ -412,103 +249,39 @@ void SSAVerifier::VisitStmt_(const AssignStmtPtr& op) {
   RegisterTypeVars(op->var_->GetType());
 }
 
-void SSAVerifier::VisitStmt_(const ForStmtPtr& op) {
+void SSAVerifier::VisitLoopStmt_(const LoopStmtPtr& op) {
   if (!op) return;
 
-  // return_vars are visible after the loop, but not while evaluating the loop
-  // header or body.
+  // Check assignments in the enclosing scope. The results become visible
+  // only after the loop exits.
   for (const auto& return_var : op->return_vars_) {
-    if (return_var) {
-      CheckVariableAssignment(return_var);
-    }
+    if (return_var) CheckVariableAssignment(return_var);
   }
 
-  // Visit start, stop, step, and iter_args' initValue in current (outer) scope
-  if (op->start_) VisitExpr(op->start_);
-  if (op->stop_) VisitExpr(op->stop_);
-  if (op->step_) VisitExpr(op->step_);
-
+  auto for_stmt = As<ForStmt>(op);
+  if (for_stmt) {
+    if (for_stmt->start_) VisitExpr(for_stmt->start_);
+    if (for_stmt->stop_) VisitExpr(for_stmt->stop_);
+    if (for_stmt->step_) VisitExpr(for_stmt->step_);
+  }
   for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg && iter_arg->initValue_) {
-      VisitExpr(iter_arg->initValue_);
-    }
+    if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
   }
 
-  // Enter body scope for loop_var and iter_args
   EnterScope();
-
-  // Define loop_var in body scope
-  DefineVar(op->loop_var_);
-
-  // Define iter_args in body scope
+  if (for_stmt) DefineVar(for_stmt->loop_var_);
   for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg) {
-      DefineVar(iter_arg);
-    }
+    if (iter_arg) DefineVar(iter_arg);
   }
 
-  // Visit loop body
-  if (op->body_) {
-    VisitStmt(op->body_);
+  // The while condition can reference the current carries.
+  if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
+    VisitExpr(while_stmt->condition_);
   }
-
+  if (op->body_) VisitControlFlowBody(op->body_);
   ExitScope();
 
-  VerifyLoopIterArgsAndYield("ForStmt", op->iter_args_.size(), op->return_vars_.size(), op->body_, op->span_);
-
-  // return_vars become visible only after the loop exits
-  for (const auto& return_var : op->return_vars_) {
-    DefineVar(return_var);
-  }
-}
-
-void SSAVerifier::VisitStmt_(const WhileStmtPtr& op) {
-  if (!op) return;
-
-  // return_vars are visible after the loop, but not while evaluating the loop
-  // header, condition, or body.
-  for (const auto& return_var : op->return_vars_) {
-    if (return_var) {
-      CheckVariableAssignment(return_var);
-    }
-  }
-
-  // Visit iter_args' initValue in current (outer) scope
-  for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg && iter_arg->initValue_) {
-      VisitExpr(iter_arg->initValue_);
-    }
-  }
-
-  // Enter body scope
-  EnterScope();
-
-  // Define iter_args in body scope
-  for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg) {
-      DefineVar(iter_arg);
-    }
-  }
-
-  // Visit condition in body scope (it references iter_args)
-  if (op->condition_) {
-    VisitExpr(op->condition_);
-  }
-
-  // Visit loop body
-  if (op->body_) {
-    VisitStmt(op->body_);
-  }
-
-  ExitScope();
-
-  VerifyLoopIterArgsAndYield("WhileStmt", op->iter_args_.size(), op->return_vars_.size(), op->body_,
-                             op->span_);
-
-  // return_vars become visible only after the loop exits
-  for (const auto& return_var : op->return_vars_) {
-    DefineVar(return_var);
-  }
+  for (const auto& return_var : op->return_vars_) DefineVar(return_var);
 }
 
 void SSAVerifier::VisitStmt_(const IfStmtPtr& op) {
@@ -529,19 +302,18 @@ void SSAVerifier::VisitStmt_(const IfStmtPtr& op) {
   // Visit then branch in its own scope
   EnterScope();
   if (op->then_body_) {
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
   }
   ExitScope();
 
   // Visit else branch in its own scope (if exists)
-  if (op->else_body_.has_value() && op->else_body_.value()) {
+  if (op->HasElse()) {
     EnterScope();
-    VisitStmt(op->else_body_.value());
+    VisitControlFlowBody(op->else_body_);
     ExitScope();
   }
 
   // Verify IfStmt specific constraints
-  VerifyIfStmt(op);
 
   // return_vars become visible only after the if exits
   for (const auto& return_var : op->return_vars_) {

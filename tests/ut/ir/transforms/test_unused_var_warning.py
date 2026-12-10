@@ -16,9 +16,10 @@ from pypto.ir import builder
 
 
 def _run_unused_var_check(program: ir.Program) -> list[passes.Diagnostic]:
-    """Run the UnusedVariable warning check and return all warnings."""
-    all_checks = passes.DiagnosticCheckRegistry.get_warning_checks()
-    return passes.DiagnosticCheckRegistry.run_checks(all_checks, passes.DiagnosticPhase.PRE_PIPELINE, program)
+    """Run only UnusedVariable so scalar return signatures can exercise use tracking."""
+    checks = passes.DiagnosticCheckSet()
+    checks.insert(passes.DiagnosticCheck.UnusedVariable)
+    return passes.DiagnosticCheckRegistry.run_checks(checks, passes.DiagnosticPhase.PRE_PIPELINE, program)
 
 
 def _warnings(diagnostics: list[passes.Diagnostic]) -> list[passes.Diagnostic]:
@@ -98,7 +99,7 @@ def test_no_warning_ptr_used_in_memref_annotation():
         def main(
             self,
             x: pl.Tensor[[64, 64], pl.FP32],
-            out: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.tile.add(tile_a, tile_a)
@@ -249,10 +250,9 @@ def test_pipeline_disabled_diagnostics_no_output():
     ib = builder.IRBuilder()
 
     with ib.function("pipeline_test") as f:
-        a = f.param("a", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
+        f.param("a", ir.ScalarType(DataType.INT64))
         _unused = ib.let("unused", ir.ConstInt(42, DataType.INT64, ir.Span.unknown()))
-        ib.return_stmt(a)
+        ib.return_stmt()
 
     program = ir.Program([f.get_result()], "prog", ir.Span.unknown())
 

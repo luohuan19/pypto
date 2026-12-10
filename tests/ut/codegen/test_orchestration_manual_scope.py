@@ -21,7 +21,6 @@ from _orchestration_codegen_common import (
 from pypto import backend, passes
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
-from pypto.pypto_core import ir
 
 
 class TestManualScopeCodegen:
@@ -40,24 +39,23 @@ class TestManualScopeCodegen:
         second. Matched by Var identity, not name.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class DumpPerSubmitProgram:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch_per_submit(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def orch_per_submit(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x, dumps=[x])  # dump x on task 0 only
-                    b, _ = pl.submit(self.k2, x, deps=[a_tid])  # task 1 dumps nothing
-                return b
+                    (), a_tid = pl.submit(self.k1, x, dumps=[x])  # dump x on task 0 only
+                    _ = pl.submit(self.k2, x, deps=[a_tid])  # task 1 dumps nothing
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(DumpPerSubmitProgram)
@@ -74,38 +72,38 @@ class TestManualScopeCodegen:
     def test_submit_runtime_out_after_materialized_comm_ctx_aliases_task_output(self):
         """Runtime Out aliases must ignore trailing materialized CommCtx args."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class SubmitRuntimeOutWithCtxProgram:
-            @pl.function(type=pl.FunctionType.InCore)
+            @pl.function(type=pl.FunctionType.AIV)
             def producer(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 signal: pld.DistributedTensor[[1], pl.INT32],
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                tile = pl.load(x, [0], [64])
-                return pl.store(tile, [0], out)
+                return out
 
-            @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return y
+            @pl.function(type=pl.FunctionType.AIV)
+            def consumer(self, y: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 signal: pld.DistributedTensor[[1], pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     y, _tid = pl.submit(self.producer, x, signal)
-                z = self.consumer(y)
-                return z
+                self.consumer(y)
 
-        pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        transformed = pm.run_passes(SubmitRuntimeOutWithCtxProgram)
-        code = _generate_orch_code(transformed)
+        # Codegen still handles a legacy omitted Out before the materialized context suffix.
+        # Construct that IR directly because pipeline input verification rejects the omission.
+        with passes.PassContext([]):
+            transformed = passes.materialize_dist_tensor_ctx()(SubmitRuntimeOutWithCtxProgram)
+            code = _generate_orch_code(transformed)
 
         assert code.count("params_t0.add_scalar(signal_ctx);") == 1, code
         assert "const Tensor& y = task_0_outs.get_ref(0);" in code, code
@@ -114,24 +112,23 @@ class TestManualScopeCodegen:
 
     def test_manual_scope_emits_manual_pto2_scope_and_task_id_capture(self):
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, a, deps=[a_tid])
-                return b
+                    (), a_tid = pl.submit(self.k1, x)
+                    _ = pl.submit(self.k2, x, deps=[a_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -151,30 +148,29 @@ class TestManualScopeCodegen:
 
     def test_manual_scope_emits_explicit_user_deps(self):
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k3(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
-                    b, b_tid = pl.submit(self.k2, x)
+                    (), a_tid = pl.submit(self.k1, x)
+                    (), b_tid = pl.submit(self.k2, x)
                     # Explicit deps even though `c` doesn't consume `a`/`b` data.
-                    c, _ = pl.submit(self.k3, x, deps=[a_tid, b_tid])
-                return c
+                    _ = pl.submit(self.k3, x, deps=[a_tid, b_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -195,30 +191,29 @@ class TestManualScopeCodegen:
 
     def test_user_written_task_dummy_lowers_to_dummy_submit(self):
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         N_BRANCHES = 4
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(N_BRANCHES, pl.TASK_ID)
                     for j in pl.parallel(N_BRANCHES):
-                        _branch_out, tid = pl.submit(self.k1, x)
+                        (), tid = pl.submit(self.k1, x)
                         tids[j] = tid
                     barrier = pl.system.task_dummy(deps=[tids])
-                    b, _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
-                return b
+                    (), _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -234,25 +229,24 @@ class TestManualScopeCodegen:
 
     def test_user_written_task_dummy_accepts_scalar_dep_codegen(self):
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
+                    (), tid = pl.submit(self.k1, x)
                     barrier = pl.system.task_dummy(deps=[tid])
-                    b, _consumer_tid = pl.submit(self.k2, a, deps=[barrier])
-                return b
+                    (), _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -276,20 +270,19 @@ class TestManualScopeCodegen:
         # added to each consumer's fanin. It is submitted unconditionally — an
         # ``if (deps_count > 0)`` guard would statically elide it (issue #1976).
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     barrier = pl.system.task_dummy(deps=[])
-                    y, _tid = pl.submit(self.k1, x, deps=[barrier])
-                return y
+                    (), _tid = pl.submit(self.k1, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -314,7 +307,7 @@ class TestManualScopeCodegen:
     def test_manual_scope_preserves_user_deps_without_compiler_deps(self):
         """Auto-deps: user deps stay intact while manual scopes are skipped."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -326,24 +319,23 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def unrelated(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def unrelated(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 other: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    _unused, user_tid = pl.submit(self.unrelated, other)
-                    out, _ = pl.submit(self.consume, produced, deps=[user_tid])
-                return out
+                    (), user_tid = pl.submit(self.unrelated, other)
+                    _ = pl.submit(self.consume, produced, deps=[user_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -357,18 +349,17 @@ class TestManualScopeCodegen:
     def test_auto_scope_does_not_emit_task_id_capture(self):
         """Sanity: plain ``self.kernel(...)`` in auto scope stays fire-and-forget."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                a = self.k1(x)
-                return a
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                self.k1(x)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -390,7 +381,7 @@ class TestManualScopeCodegen:
         but matches the ``pl.at``-block programming style.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -400,7 +391,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[64], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 # Two back-to-back pl.at blocks writing *disjoint* output
                 # tensors (scratch / out) so the test pins the deps wiring
                 # without tripping the pre-existing SSA rename limitation
@@ -413,7 +404,7 @@ class TestManualScopeCodegen:
                     t2t: pl.Tile[[64], pl.FP32] = pl.load(x, [0], [64])
                     r2: pl.Tile[[64], pl.FP32] = pl.add(t2t, t2t)
                     out = pl.store(r2, [0], out)
-                return out
+                return scratch, out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -441,7 +432,7 @@ class TestManualScopeCodegen:
         dependency for a later ``pl.at(..., deps=[tid])`` in the caller.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -491,23 +482,22 @@ class TestManualScopeCodegen:
         (auto OverlapMap) stays on.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                a, a_tid = pl.submit(self.k1, x)
-                b, _ = pl.submit(self.k2, x, deps=[a_tid])
-                return b
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                (), a_tid = pl.submit(self.k1, x)
+                _ = pl.submit(self.k2, x, deps=[a_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -537,7 +527,7 @@ class TestManualScopeCodegen:
         path as user-written deps when AUTO-scope analysis is explicitly enabled.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -549,15 +539,14 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced = self.fill(scratch)
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -579,7 +568,7 @@ class TestManualScopeCodegen:
     def test_compiler_derived_deps_in_default_auto_scope_do_not_emit_set_dependencies(self):
         """Default auto_scope=True is skipped unless AUTO-scope analysis is enabled."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -591,14 +580,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -612,7 +600,7 @@ class TestManualScopeCodegen:
     def test_compiler_derived_deps_in_default_auto_scope_emit_set_dependencies_when_enabled(self):
         """Default auto_scope=True can become MANUAL when analysis covers the body."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -624,14 +612,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -653,7 +640,7 @@ class TestManualScopeCodegen:
     def test_compiler_derived_deps_for_plain_auto_call_do_not_capture_task_id_by_default(self):
         """pl.at-style ordinary calls stay fire-and-forget by default."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -665,14 +652,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -685,7 +671,7 @@ class TestManualScopeCodegen:
     def test_compiler_derived_deps_for_plain_auto_call_capture_task_id_when_enabled(self):
         """pl.at-style ordinary calls are captured when deps need them."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
@@ -697,14 +683,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -726,32 +711,31 @@ class TestManualScopeCodegen:
     def test_auto_scope_task_id_array_slot_dep_uses_scalar_snapshot(self):
         """A TaskId array slot read is a valid explicit dep in auto scope."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k3(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 tids = pl.array.create(1, pl.TASK_ID)
-                a, first_tid = pl.submit(self.k1, x)
+                (), first_tid = pl.submit(self.k1, x)
                 tids[0] = first_tid
                 prev = tids[0]
-                b, second_tid = pl.submit(self.k2, x)
+                (), second_tid = pl.submit(self.k2, x)
                 tids[0] = second_tid
-                c, _ = pl.submit(self.k3, x, deps=[prev])
-                return c
+                _ = pl.submit(self.k3, x, deps=[prev])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -786,7 +770,7 @@ class TestManualScopeCodegen:
         (stage2→stage1 within each iteration), absent everywhere else.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         M, N = 4, 8
         TILE_R, TILE_C = 32, 32
@@ -826,7 +810,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.range(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -834,7 +818,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, stage1_tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[stage1_tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         # Property-only verification: the explicit Submit dep covers the
@@ -878,7 +861,7 @@ class TestManualScopeCodegen:
         loop dispatches tiles concurrently.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         M, N = 8, 4
         TILE_R, TILE_C = 32, 32
@@ -918,7 +901,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.parallel(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -926,7 +909,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, stage1_tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[stage1_tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         # Property-only verification: the explicit Submit dep covers the
@@ -976,7 +958,7 @@ class TestManualScopeCodegen:
         enclosing-scope-valid, so the per-slot write threads through one array.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         N, LOOP, ROWS, COLS = 4, 2, 16, 256
         TILE = COLS // N
@@ -1073,7 +1055,7 @@ class TestManualScopeCodegen:
         clear user-facing CHECK — before codegen ever runs.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         ROWS, COLS = 128, 128
         TILE_R, TILE_C = 32, 32
@@ -1124,7 +1106,7 @@ class TestManualScopeCodegen:
         inside the parallel body.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         ROWS, COLS = 128, 128
         TILE_R, TILE_C = 32, 32
@@ -1179,24 +1161,23 @@ class TestManualScopeCodegen:
     def test_manual_scope_phase_fence_scalar_dep_does_not_emit_dummy_barrier(self):
         """Scalar TaskId deps remain on the legacy single-edge lowering path."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, a, deps=[tid])
-                return b
+                    (), tid = pl.submit(self.k1, x)
+                    _ = pl.submit(self.k2, x, deps=[tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -1209,7 +1190,7 @@ class TestManualScopeCodegen:
     def test_manual_scope_phase_fence_mixed_deps_do_not_emit_dummy_barrier(self):
         """Mixed array + scalar deps are intentionally outside first-version scope."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         ROWS, COLS = 128, 128
         TILE_R, TILE_C = 32, 32
@@ -1265,7 +1246,7 @@ class TestManualScopeCodegen:
     def test_auto_scope_array_dep_does_not_emit_dummy_barrier(self):
         """Array deps outside manual_scope keep the existing explicit-deps lowering."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         ROWS, COLS = 128, 128
         TILE_R, TILE_C = 32, 32
@@ -1324,7 +1305,7 @@ class TestManualScopeCodegen:
             params_t1.set_dependencies(params_t1_deps, params_t1_deps_count);
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         M, N = 4, 4
         TILE_R, TILE_C = 32, 32
@@ -1364,7 +1345,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.range(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -1372,7 +1353,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
@@ -1402,7 +1382,7 @@ class TestManualScopeCodegen:
         first iteration contributes no edge.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         N_BRANCHES, N_STEPS = 4, 4
         TILE_M, BIG_N = 32, 32
@@ -1469,30 +1449,29 @@ class TestManualScopeCodegen:
         not leak back into the parent scope.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k_outer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k_outer(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k_inner(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k_inner(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # Outer producer in auto scope — captures TaskId for the
                 # cross-scope fence. ``outer_a`` is bound but unused; the
                 # only edge from outer to inner is the explicit TaskId dep.
-                outer_a, outer_tid = pl.submit(self.k_outer, x)
+                (), outer_tid = pl.submit(self.k_outer, x)
                 with pl.manual_scope():
                     # Inner consumer in manual scope. The two kernels share
                     # no data input (both read ``x``), so the ``deps=`` edge
                     # is the *only* thing fencing inner behind outer.
-                    inner_b, _ = pl.submit(self.k_inner, x, deps=[outer_tid])
-                return inner_b
+                    _ = pl.submit(self.k_inner, x, deps=[outer_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -1526,19 +1505,18 @@ class TestManualScopeCodegen:
         codegen path consumes a Submit's dump_vars from the kwarg surface.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    out, _ = pl.submit(self.k, x, dumps=[x])
-                return out
+                    _ = pl.submit(self.k, x, dumps=[x])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -1550,41 +1528,21 @@ class TestManualScopeCodegen:
         assert any("ext_x" in ln for ln in dump_lines), code
 
     def test_submit_runtime_allocated_out_synths_add_output_and_get_ref_alias(self):
-        """A ``pl.submit`` that omits a trailing ``pl.Out`` param exercises all
-        three ``Submit::args_`` coverage regions in one program.
-
-        ``Submit::args_.size() <= callee->params_.size()`` (see the canonical
-        statement on ``Submit::args_`` in ``include/pypto/ir/expr.h``): the
-        callee param the call site does not supply is *runtime-allocated*, so
-        orchestration codegen must synthesise a ``TensorCreateInfo`` +
-        ``add_output`` for it and alias the matching return-tuple element to
-        ``task_<n>_outs.get_ref(...)`` rather than to an arg.
-
-        The gap is written directly in DSL source here — no pass produces it,
-        because both signature-extending passes (``ConvertTensorToTileOps``,
-        ``InjectGMPipeBuffer``) forward the arg they append. Task 1 pins the
-        contrasting *caller-allocated* branch in the same program: ``out`` is
-        passed positionally, so it aliases to ``ext_out`` and must NOT go
-        through ``get_ref`` — ``TaskOutputTensors`` holds only runtime-created
-        outputs (``runtime/.../types.h``), so a ``get_ref`` there would
-        index past it.
-        """
+        """Codegen synthesizes an omitted output and aliases only that output via TaskOutputTensors."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class GapProgram:
-            @pl.function(type=pl.FunctionType.InCore)
+            @pl.function(type=pl.FunctionType.AIV)
             def producer(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                xt = pl.load(x, [0], [64], [64], target_memory=pl.Mem.Vec)
-                yt = pl.tile.add(xt, xt)
-                return pl.store(yt, [0], ret0__out)
+                return ret0__out
 
-            @pl.function(type=pl.FunctionType.InCore)
+            @pl.function(type=pl.FunctionType.AIV)
             def consumer(
                 self,
                 a: pl.Tensor[[64], pl.FP32],
@@ -1604,28 +1562,9 @@ class TestManualScopeCodegen:
                     a, a_tid = pl.submit(self.producer, x)
                     _tid = pl.submit(self.consumer, a, out, deps=[a_tid])
 
-        pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        transformed = pm.run_passes(GapProgram)
-
-        # The gap survives the whole pipeline — this is what codegen must handle.
-        funcs = {gv.name: f for gv, f in transformed.functions.items()}
-
-        class _SubmitCoverage(ir.IRVisitor):
-            def __init__(self):
-                super().__init__()
-                self.coverage = []
-
-            def visit_submit(self, op):
-                callee = funcs[op.op.name]
-                self.coverage.append((op.op.name, len(op.args), len(callee.params)))
-                return super().visit_submit(op)
-
-        collector = _SubmitCoverage()
-        collector.visit_stmt(funcs["main"].body)
-        assert ("producer", 1, 2) in collector.coverage, collector.coverage
-        assert ("consumer", 2, 2) in collector.coverage, collector.coverage
-
-        code = _generate_orch_code(transformed)
+        # Exercise the codegen entry point on legacy IR. The normal pipeline rejects it at input.
+        with passes.PassContext([]):
+            code = _generate_orch_code(GapProgram)
 
         # Task 0, region 2 (runtime-allocated): synthesised TensorCreateInfo,
         # consumed by add_output, and the result aliased through get_ref.

@@ -194,7 +194,7 @@ def _build_array_iter_arg_program(dtype: DataType, extent: int) -> tuple[ir.Prog
             else:
                 value = k
             updated = ib.let("upd", ir_array.update_element(arr_iter, k, value))
-            ib.emit(ir.YieldStmt([updated], ir.Span.unknown()))
+            ib.set_yield([updated], ir.Span.unknown())
         ib.return_stmt(x)
     program = ir.Program([orch_f.get_result()], "test_array_iter_arg", ir.Span.unknown())
     return _classify_carries(program)
@@ -379,10 +379,10 @@ def _build_nested_array_iter_arg_program(
                 else:
                     value = branch
                 updated = ib.let("upd", ir_array.update_element(inner_arr, branch, value))
-                ib.emit(ir.YieldStmt([updated], ir.Span.unknown()))
+                ib.set_yield([updated], ir.Span.unknown())
             inner_for = inner.get_result()
             inner_rv = inner_for.return_vars[0]
-            ib.emit(ir.YieldStmt([inner_rv], ir.Span.unknown()))
+            ib.set_yield([inner_rv], ir.Span.unknown())
         ib.return_stmt(x)
     program = ir.Program([orch_f.get_result()], "test_nested_array_iter_arg", ir.Span.unknown())
     return _classify_carries(program)
@@ -464,7 +464,7 @@ def _generate_pto(program_cls) -> str:
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program_cls)
@@ -483,7 +483,7 @@ def test_incore_array_declare_set_get_lower_to_local_array():
         def k(
             self,
             x: pl.Tensor[[16, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             arr = pl.array.create(8, pl.INT32)
             arr[0] = 5
@@ -523,7 +523,7 @@ def test_incore_array_dynamic_index_casts_to_index_and_value_to_elem_dtype():
         def k(
             self,
             x: pl.Tensor[[16, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             arr = pl.array.create(8, pl.INT32)
             for i in pl.range(8):
@@ -555,7 +555,7 @@ def test_incore_array_if_else_assignment_shares_one_backing():
             self,
             cond_t: pl.Tensor[[1, 8], pl.INT32],
             x: pl.Tensor[[16, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             cond_tile: pl.Tile[[1, 8], pl.INT32] = pl.load(cond_t, [0, 0], [1, 8])
             c: pl.Scalar[pl.INT32] = pl.tile.read(cond_tile, [0, 0])
@@ -594,7 +594,7 @@ def test_incore_array_nested_if_in_loop_shares_one_backing():
         def k(
             self,
             x: pl.Tensor[[16, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             arr = pl.array.create(8, pl.INT32)
             for i in pl.range(8):
@@ -628,7 +628,7 @@ def test_incore_array_loop_build_then_dynamic_read():
             self,
             idx_t: pl.Tensor[[1, 8], pl.INT32],
             x: pl.Tensor[[16, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             arr = pl.array.create(8, pl.INT32)
             for i in pl.range(8):
@@ -670,7 +670,7 @@ def _compile_orch(program_cls) -> str:
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
 
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program_cls)
@@ -1104,7 +1104,7 @@ class P:
     @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
     def main(
         self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-    ) -> pl.Tensor[[64], pl.FP32]:
+    ):
         tids = pl.array.create(1, pl.TASK_ID)
         dep = pl.system.task_invalid()
         {control_flow}:
@@ -1113,7 +1113,6 @@ class P:
             # Keep the implicit yield outside the producer's scope.
             _fence = pl.system.task_dummy(deps=[])
         tids[0] = dep
-        return x
 """)
 
     with pytest.raises(ValueError, match="is yielded after") as excinfo:
@@ -1143,14 +1142,13 @@ class P:
         x: pl.Tensor[[64], pl.FP32],
         seed: pl.Scalar[pl.TASK_ID],
         flag: pl.Scalar[pl.INT64],
-    ) -> pl.Tensor[[64], pl.FP32]:
+    ):
         dep = seed
         if flag > 0:
             dep = seed
         else:
             dep = seed
         _ = pl.system.task_dummy(deps=[dep])
-        return x
 """)
 
     code = _compile_orch(prog)
@@ -1188,7 +1186,7 @@ def test_orch_loop_carried_task_id_republished_via_inline_callee():
     # Entry must also be auto_scope=False: after InlineFunctions splices the
     # callee, the hand-placed ``pl.scope()`` lives in the orchestration body.
     @jit(auto_scope=False)
-    def prog(out: pl.Tensor[[rows, cols], pl.FP32]):
+    def prog(out: pl.Out[pl.Tensor[[rows, cols], pl.FP32]]):
         dep = pl.system.task_dummy(deps=[])
         for _ in pl.range(2):
             dep = stage(out, dep)

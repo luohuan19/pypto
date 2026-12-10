@@ -65,10 +65,10 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # annotate
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["annotate"]
@@ -77,9 +77,9 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 y = x  # trailing
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["trailing"]
@@ -88,10 +88,10 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 """hello world"""
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["hello world"]
@@ -100,11 +100,11 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 """doc"""
                 # hash
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["doc", "hash"]
@@ -113,13 +113,13 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 y = x
                 # main loop
                 for i in pl.range(16):  # tiles
                     # body
                     y = y + 1.0
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         # stmts: [AssignStmt y=x, ForStmt, ReturnStmt]
@@ -135,14 +135,14 @@ class TestAttachInParsedProgram:
             else:
                 body_stmts.append(s)
 
-        _flatten(for_stmt.body)
+        _flatten(for_stmt.body.stmts)
         assert body_stmts[0].leading_comments == ["body"]
 
     def test_if_else_branches(self):
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # check positivity
                 if x > 0.0:  # positive
                     # print x
@@ -150,7 +150,7 @@ class TestAttachInParsedProgram:
                 # fallback
                 else:
                     y = -x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         if_stmt = next(s for s in stmts if isinstance(s, ir.IfStmt))
@@ -162,10 +162,10 @@ class TestAttachInParsedProgram:
                 return block.stmts[0]
             return block
 
-        assert _first_of(if_stmt.then_body).leading_comments == ["print x"]
+        assert _first_of(if_stmt.then_body.stmts).leading_comments == ["print x"]
         # else body first stmt gets "fallback" (the comment above `else:` attaches to first else stmt)
-        assert if_stmt.else_body is not None
-        assert _first_of(if_stmt.else_body).leading_comments == ["fallback"]
+        assert if_stmt.has_else()
+        assert _first_of(if_stmt.else_body.stmts).leading_comments == ["fallback"]
 
 
 class TestTailOfBlockWarning:
@@ -177,11 +177,11 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail
-                    return x
+                    return pl.write(destination, [0], x)
 
         # The tail comment must NOT attach to the outer return stmt.
         stmts = _body_stmts(P)
@@ -194,9 +194,9 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     y = x
-                    return y
+                    return pl.write(destination, [0], y)
                     # trailing after return
 
     def test_tail_in_if_then_branch_warns(self):
@@ -205,13 +205,13 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     if x > 0.0:
                         y = x
                         # tail in then
                     else:
                         y = -x
-                    return y
+                    return pl.write(destination, [0], y)
 
 
 class TestSiblingBlockAttribution:
@@ -224,20 +224,20 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail of first for
                     for j in pl.range(4):
                         # leading for y
                         y = x * 2.0
-                    return y
+                    return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         # The second for-loop's first body stmt should carry the leading comment.
         for_stmts = [s for s in stmts if isinstance(s, ir.ForStmt)]
         assert len(for_stmts) == 2
-        second_body = for_stmts[1].body
+        second_body = for_stmts[1].body.stmts
         first = second_body.stmts[0] if isinstance(second_body, ir.SeqStmts) else second_body
         assert "leading for y" in first.leading_comments
         # The "tail of first for" must NOT leak into the second loop's body.
@@ -249,19 +249,19 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     if x > 0.0:
                         y = x
                         # tail in first if
                     if x < 0.0:
                         # leading in second if
                         y = -x
-                    return y
+                    return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         if_stmts = [s for s in stmts if isinstance(s, ir.IfStmt)]
         assert len(if_stmts) == 2
-        second_then = if_stmts[1].then_body
+        second_then = if_stmts[1].then_body.stmts
         first = second_then.stmts[0] if isinstance(second_then, ir.SeqStmts) else second_then
         assert "leading in second if" in first.leading_comments
         assert "tail in first if" not in first.leading_comments
@@ -275,19 +275,19 @@ class TestWrappedHeaderComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 for i in pl.range(
                     4,
                     # wrap comment
                 ):
                     x = x + 1.0
-                return x
+                return pl.write(destination, [0], x)
 
         stmts = _body_stmts(P)
         for_stmt = next(s for s in stmts if isinstance(s, ir.ForStmt))
         assert "wrap comment" in for_stmt.leading_comments
         # The wrap comment must NOT attach to the inner body stmt.
-        body = for_stmt.body
+        body = for_stmt.body.stmts
         first = body.stmts[0] if isinstance(body, ir.SeqStmts) else body
         assert "wrap comment" not in first.leading_comments
 
@@ -297,10 +297,10 @@ class TestRoundTripIdempotency:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # outer
                 y = x  # trailing
-                return y
+                return pl.write(destination, [0], y)
 
         src1 = ir.python_print(P)
         P2 = pl.parse_program(src1)

@@ -42,8 +42,8 @@ def _typecheck_diagnostics(stmt: ir.Stmt, *, params: list[ir.Var] | None = None)
 
 def _if_with_types(then_type: ir.Type, else_type: ir.Type, return_type: ir.Type) -> ir.IfStmt:
     condition = ir.ConstInt(1, DataType.BOOL, _SPAN)
-    then_body = ir.YieldStmt([ir.Var("then_value", then_type, _SPAN)], _SPAN)
-    else_body = ir.YieldStmt([ir.Var("else_value", else_type, _SPAN)], _SPAN)
+    then_body = ir.ControlFlowBody([], [ir.Var("then_value", then_type, _SPAN)], _SPAN, _SPAN)
+    else_body = ir.ControlFlowBody([], [ir.Var("else_value", else_type, _SPAN)], _SPAN, _SPAN)
     return_var = ir.Var("result", return_type, _SPAN)
     return ir.IfStmt(condition, then_body, else_body, [return_var], _SPAN)
 
@@ -59,7 +59,7 @@ def test_type_check_for_type_mismatch():
     loop_var = ir.Var("i", ir.ScalarType(DataType.INT64), span)
     iter_arg = ir.IterArg("sum", ir.ScalarType(DataType.INT64), a, span)  # INT64
     yield_value = ir.ConstFloat(1.0, DataType.FP32, span)  # FP32 - mismatch!
-    body = ir.YieldStmt([yield_value], span)
+    body = ir.ControlFlowBody([], [yield_value], span, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
     for_stmt = ir.ForStmt(
@@ -92,8 +92,10 @@ def test_type_check_if_type_mismatch():
     return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-    then_body = ir.YieldStmt([ir.ConstInt(1, DataType.INT64, span)], span)  # INT64
-    else_body = ir.YieldStmt([ir.ConstFloat(2.0, DataType.FP32, span)], span)  # FP32 - mismatch!
+    then_body = ir.ControlFlowBody([], [ir.ConstInt(1, DataType.INT64, span)], span, span)  # INT64
+    else_body = ir.ControlFlowBody(
+        [], [ir.ConstFloat(2.0, DataType.FP32, span)], span, span
+    )  # FP32 - mismatch!
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -126,7 +128,7 @@ def test_type_check_tensor_shape_mismatch():
     iter_arg = ir.IterArg("tensor", tensor_type1, a, span)
     temp = ir.Var("temp", tensor_type2, span)
     assign_temp = ir.AssignStmt(temp, iter_arg, span)  # defined from iter_arg (type mismatch intended)
-    body = ir.SeqStmts([assign_temp, ir.YieldStmt([temp], span)], span)
+    body = ir.ControlFlowBody([assign_temp], [temp], span, span)
     result_var = ir.Var("result", tensor_type1, span)
 
     for_stmt = ir.ForStmt(
@@ -167,8 +169,10 @@ def test_type_check_dimension_count_mismatch():
     condition = ir.Gt(
         ir.ConstInt(1, DataType.INT64, span), ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span
     )
-    then_body = ir.YieldStmt([ir.Var("t1", tensor_type1, span)], span)
-    else_body = ir.YieldStmt([ir.Var("t2", tensor_type2, span)], span)  # Different dimensions!
+    then_body = ir.ControlFlowBody([], [ir.Var("t1", tensor_type1, span)], span, span)
+    else_body = ir.ControlFlowBody(
+        [], [ir.Var("t2", tensor_type2, span)], span, span
+    )  # Different dimensions!
     result_var = ir.Var("result", tensor_type1, span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -200,8 +204,8 @@ def test_type_check_tile_shape_mismatch():
     condition = ir.Gt(
         ir.ConstInt(1, DataType.INT64, span), ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span
     )
-    then_body = ir.YieldStmt([ir.Var("tile1", tile_type1, span)], span)
-    else_body = ir.YieldStmt([ir.Var("tile2", tile_type2, span)], span)  # Different shape!
+    then_body = ir.ControlFlowBody([], [ir.Var("tile1", tile_type1, span)], span, span)
+    else_body = ir.ControlFlowBody([], [ir.Var("tile2", tile_type2, span)], span, span)  # Different shape!
     result_var = ir.Var("result", tile_type1, span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -231,7 +235,7 @@ def test_type_check_valid_types():
 
     loop_var = ir.Var("i", ir.ScalarType(DataType.INT64), span)
     iter_arg = ir.IterArg("tensor", tensor_type, a, span)
-    body = ir.YieldStmt([iter_arg], span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
     result_var = ir.Var("result", tensor_type, span)
 
     for_stmt = ir.ForStmt(
@@ -266,7 +270,9 @@ def test_type_check_if_condition_must_be_bool():
     # Condition is INT64 ConstInt — must fail BOOL check
     condition = ir.ConstInt(1, DataType.INT64, span)
     then_body = ir.SeqStmts([], span)
-    if_stmt = ir.IfStmt(condition, then_body, None, [], span)
+    if_stmt = ir.IfStmt(
+        condition, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody(span), [], span
+    )
 
     func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_if_non_bool", params, return_types, func_body, span)
@@ -287,7 +293,7 @@ def test_type_check_while_condition_must_be_bool():
 
     condition = ir.ConstInt(1, DataType.INDEX, span)
     body = ir.SeqStmts([], span)
-    while_stmt = ir.WhileStmt(condition, [], body, [], span)
+    while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody(body, [], span), [], span)
 
     func_body = ir.SeqStmts([while_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_while_non_bool", params, return_types, func_body, span)
@@ -309,7 +315,9 @@ def test_type_check_bool_condition_passes():
     # BOOL-typed comparison condition
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
     then_body = ir.SeqStmts([], span)
-    if_stmt = ir.IfStmt(condition, then_body, None, [], span)
+    if_stmt = ir.IfStmt(
+        condition, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody(span), [], span
+    )
 
     func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_bool_cond", params, return_types, func_body, span)
@@ -416,7 +424,7 @@ def test_type_check_rejects_loop_carrier_metadata_disagreement(
     init_value = ir.Var("init", _tensor_type(_idx(init_valid)), _SPAN)
     iter_arg = ir.IterArg("carry", _tensor_type(_idx(declared_valid)), init_value, _SPAN)
     yield_value = ir.Var("yield_value", _tensor_type(_idx(yield_valid)), _SPAN)
-    body = ir.YieldStmt([yield_value], _SPAN)
+    body = ir.ControlFlowBody([], [yield_value], _SPAN, _SPAN)
     return_var = ir.Var("result", _tensor_type(_idx(return_valid)), _SPAN)
     if loop_kind == "for":
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), _SPAN)
@@ -458,7 +466,7 @@ def _buffer_boundary(kind: str, types: list[ir.Type]) -> ir.Stmt:
         return _if_with_types(*types)
     initial = ir.Var("initial", types[0], _SPAN)
     carry = ir.IterArg("carry", types[1], initial, _SPAN)
-    body = ir.YieldStmt([ir.Var("yielded", types[2], _SPAN)], _SPAN)
+    body = ir.ControlFlowBody([], [ir.Var("yielded", types[2], _SPAN)], _SPAN, _SPAN)
     result = ir.Var("result", types[3], _SPAN)
     if kind == "while":
         return ir.WhileStmt(ir.ConstBool(True, _SPAN), [carry], body, [result], _SPAN)
@@ -615,6 +623,88 @@ def test_device_dispatch_layout_direction_for_call_and_submit(submit, caller_lay
     )
     mismatched = any("Layout mismatch" in d.message for d in diagnostics)
     assert mismatched is not accepted
+
+
+@pytest.mark.parametrize("type_class", [ir.TensorType, ir.TileType])
+@pytest.mark.parametrize("submit", [False, True])
+@pytest.mark.parametrize(
+    "formal_dtype,actual_dtype",
+    [
+        (DataType.FP4E2M1X2, DataType.FP4E2M1X2),
+        (DataType.FP4E1M2X2, DataType.FP4E1M2X2),
+        (DataType.FP4E2M1X2, DataType.FP4E1M2X2),
+        (DataType.FP4E1M2X2, DataType.FP4E2M1X2),
+        (DataType.FP4E2M1X2, DataType.UINT8),
+        (DataType.FP4E1M2X2, DataType.UINT8),
+        (DataType.FP4E2M1X2, DataType.INT8),
+        (DataType.FP4E1M2X2, DataType.INT8),
+        (DataType.UINT8, DataType.FP4E2M1X2),
+        (DataType.UINT8, DataType.FP4E1M2X2),
+        (DataType.INT8, DataType.FP4E2M1X2),
+        (DataType.INT8, DataType.FP4E1M2X2),
+    ],
+)
+def test_void_call_checks_packed_fp4_formats_without_inline_functions(
+    type_class, submit, formal_dtype, actual_dtype
+):
+    """Hand-built dispatches cannot silently alias bytes as either packed format."""
+    formal = ir.Var("formal", type_class([16, 32], formal_dtype), _SPAN)
+    actual = ir.Var("actual", type_class([16, 32], actual_dtype), _SPAN)
+    callee = ir.Function("sink", [formal], [], ir.ReturnStmt([], _SPAN), _SPAN)
+    if submit:
+        call = ir.Submit(
+            ir.GlobalVar("sink"), [actual], [], ir.TupleType([ir.ScalarType(DataType.TASK_ID)]), _SPAN
+        )
+    else:
+        call = ir.Call(ir.GlobalVar("sink"), [actual], ir.TupleType([]), _SPAN)
+    caller = ir.Function("caller", [actual], [], ir.EvalStmt(call, _SPAN), _SPAN)
+    diagnostics = _layout_diagnostics(ir.Program([callee, caller], "PackedFormats", _SPAN))
+    if actual_dtype == formal_dtype:
+        assert diagnostics == []
+    else:
+        assert len(diagnostics) == 1
+        assert diagnostics[0].error_code == passes.TypeCheckErrorType.DTYPE_MISMATCH.value
+        assert "packed FP4 formats must match" in diagnostics[0].message
+
+
+@pytest.mark.parametrize("direction", [ir.ParamDirection.Out, ir.ParamDirection.InOut])
+@pytest.mark.parametrize("actual_dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2, DataType.UINT8])
+def test_submit_packed_format_checks_skip_omitted_outputs_before_commctx(direction, actual_dtype):
+    """An omitted output cannot steal a required input or the trailing context argument."""
+    e2_type = ir.TensorType([16, 32], DataType.FP4E2M1X2)
+    e1_type = ir.TensorType([16, 32], DataType.FP4E1M2X2)
+    before = ir.Var("before", e2_type, _SPAN)
+    source = ir.Var("source", e1_type, _SPAN)
+    after = ir.Var("after", e2_type, _SPAN)
+    context = ir.Var("context", ir.CommCtxType(), _SPAN)
+    callee = ir.Function(
+        "sink",
+        [
+            (before, direction),
+            (source, ir.ParamDirection.In),
+            (after, direction),
+            (context, ir.ParamDirection.In),
+        ],
+        [],
+        ir.ReturnStmt([], _SPAN),
+        _SPAN,
+    )
+    actual = ir.Var("actual", ir.TensorType([16, 32], actual_dtype), _SPAN)
+    actual_context = ir.Var("actual_context", ir.CommCtxType(), _SPAN)
+    call = ir.Submit(
+        ir.GlobalVar("sink"),
+        [actual, actual_context],
+        [],
+        ir.TupleType([ir.ScalarType(DataType.TASK_ID)]),
+        _SPAN,
+    )
+    caller = ir.Function("caller", [actual, actual_context], [], ir.EvalStmt(call, _SPAN), _SPAN)
+    diagnostics = _layout_diagnostics(ir.Program([callee, caller], "PackedFormats", _SPAN))
+    if actual_dtype == DataType.FP4E1M2X2:
+        assert diagnostics == []
+    else:
+        assert len(diagnostics) == 1
+        assert "parameter 'source' expects fp4e1m2x2" in diagnostics[0].message
 
 
 if __name__ == "__main__":

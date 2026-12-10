@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Conservative Linux inventories for the compiler paths used by JIT.
+"""Linux JIT identity policy selection and legacy content inventories.
 
 Unknown launchers and compiler layouts are unavailable, never weak identities.
 Installed files are immutable until process exit; mutable application inputs
@@ -16,6 +16,7 @@ are handled separately. Discovery is cached by effective tool selection.
 
 import ast
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -25,19 +26,21 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from pypto._environment import toolchain_probe_env
 from pypto._identity import (
     ComponentInputs,
     ContentRoot,
     InstallationIdentityCache,
     ToolchainIdentity,
     ToolchainInputs,
+    digest_record,
 )
 from pypto.backend._ptoas_locate import find_ptoas_binary
 
@@ -48,28 +51,33 @@ _LDD_WORKERS = 32
 _identities: dict[tuple[Any, ...], ToolchainIdentity] = {}
 
 
-# Every probe below reads its answer out of a tool's diagnostic output, and
-# those strings are translated: on a non-English host gcc prints its own
-# rendering of "#include <...> search starts here:", which no marker here
-# matches. Pin the C locale for the probes rather than teach every parser
-# every translation.
-_C_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": ""}
-
-
-def _run(command: list[str]) -> str:
+def _run(command: list[str], *, cwd: Path | None = None) -> str:
     result = subprocess.run(
         command,
         capture_output=True,
         text=True,
         timeout=30,
         check=True,
-        env={**os.environ, **_C_LOCALE},
+        env=toolchain_probe_env(c_locale=True),
+        cwd=cwd,
     )
     return result.stdout + result.stderr
 
 
-def _executable(name: str) -> Path:
-    selected = shutil.which(name)
+def _which(name: str, cwd: Path | None = None) -> str | None:
+    """Resolve relative executable paths as a subprocess in cwd would."""
+    if cwd is None:
+        return shutil.which(name)
+    if os.path.dirname(name):
+        return shutil.which(str(cwd / name))
+    search = os.pathsep.join(
+        str(cwd / entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep)
+    )
+    return shutil.which(name, path=search)
+
+
+def _executable(name: str, *, cwd: Path | None = None) -> Path:
+    selected = _which(name, cwd)
     if selected is None:
         raise ValueError(f"Compiler executable is unavailable: {name}")
     path = Path(selected).resolve(strict=True)
@@ -79,7 +87,7 @@ def _executable(name: str) -> Path:
     return path
 
 
-def _invocable(name: str) -> Path:
+def _invocable(name: str, *, cwd: Path | None = None) -> Path:
     """Return the compiler as the build invokes it, without resolving it.
 
     A compiler on PATH may be a wrapper that dispatches on argv[0]: ccache
@@ -95,7 +103,7 @@ def _invocable(name: str) -> Path:
     The file behind the name still has to be an ELF image; a wrapper written
     as a shell script needs its own dependency adapter, exactly as before.
     """
-    selected = shutil.which(name)
+    selected = _which(name, cwd)
     if selected is None:
         raise ValueError(f"Compiler executable is unavailable: {name}")
     path = Path(selected)
@@ -110,7 +118,7 @@ def _elf_inputs(path: Path, library_path: str | None = None) -> set[Path]:
     with path.open("rb") as stream:
         if stream.read(4) != b"\x7fELF":
             raise ValueError(f"Expected an ELF installation input: {path}")
-    environment = {**os.environ, **_C_LOCALE}
+    environment = toolchain_probe_env(c_locale=True)
     if library_path is not None:
         environment["LD_LIBRARY_PATH"] = library_path
     result = subprocess.run(
@@ -256,7 +264,7 @@ _WRAPPER_VARIABLES = tuple(sorted({name for names in _WRAPPER_SELECTION.values()
 _WRAPPER_REDIRECTS = ("compiler", "path", "prefix_command", "prefix_command_cpp")
 
 
-def _wrapper_redirects(wrapper: Path) -> list[str]:
+def _wrapper_redirects(wrapper: Path, *, cwd: Path | None = None) -> list[str]:
     """Report every configured redirect of a wrapper, with where it came from.
 
     A prefix is the case the rest of this module cannot see: it applies to
@@ -266,7 +274,8 @@ def _wrapper_redirects(wrapper: Path) -> list[str]:
     artifacts.
     """
     try:
-        output = _run([str(wrapper), "--show-config"])
+        command = [str(wrapper), "--show-config"]
+        output = _run(command) if cwd is None else _run(command, cwd=cwd)
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"its configuration could not be read ({exc})"]
     redirects: list[str] = []
@@ -278,7 +287,7 @@ def _wrapper_redirects(wrapper: Path) -> list[str]:
     return redirects
 
 
-def _driver_executed(output: str, executable: Path) -> Path:
+def _driver_executed(output: str, executable: Path, *, cwd: Path | None = None) -> Path:
     """Return the compiler driver the invocation actually ran.
 
     Invoking through a wrapper reaches a different binary: ccache's shim execs
@@ -298,7 +307,10 @@ def _driver_executed(output: str, executable: Path) -> Path:
     driver = None
     for line in output.splitlines():
         if line.startswith("COLLECT_GCC="):
-            driver = Path(line.partition("=")[2].strip()).resolve(strict=True)
+            selected = line.partition("=")[2].strip()
+            if cwd is not None:
+                selected = _which(selected, cwd) or str(cwd / selected)
+            driver = Path(selected).resolve(strict=True)
             break
     if driver is None:
         raise ValueError(f"Cannot identify the compiler driver actually executed: {executable}")
@@ -310,7 +322,7 @@ def _driver_executed(output: str, executable: Path) -> Path:
             raise ValueError(
                 f"Compiler wrapper with untracked selection inputs: {invoked.name} at {executable}"
             )
-        redirects = _wrapper_redirects(invoked)
+        redirects = _wrapper_redirects(invoked) if cwd is None else _wrapper_redirects(invoked, cwd=cwd)
         if redirects:
             raise ValueError(
                 f"Compiler wrapper redirects compilation beyond this inventory: "
@@ -648,7 +660,7 @@ def _ptoas_inputs(launcher: Path, ancestors: frozenset[Path] = frozenset()) -> s
     library_path = str(root / "lib") + os.pathsep + os.environ.get("LD_LIBRARY_PATH", "")
     # Query interpreter resources without loading PTOAS or running a compiler.
     # Match the launcher's PYTHONHOME removal and library search environment.
-    environment = {**os.environ, **_C_LOCALE}
+    environment = toolchain_probe_env(c_locale=True)
     environment.pop("PYTHONHOME", None)
     environment["LD_LIBRARY_PATH"] = library_path
     probe = subprocess.run(
@@ -692,6 +704,7 @@ def _unaccounted_checkout_state(checkout: Path) -> str:
     try:
         result = subprocess.run(
             ["git", "status", "--porcelain", "--ignored"],
+            env=toolchain_probe_env(),
             cwd=checkout,
             capture_output=True,
             text=True,
@@ -787,15 +800,227 @@ def _cann_install_version(cann_root: Path) -> str:
         return ""
     if len(found) != 1:
         return ""
-    fields: dict[str, str] = {}
     try:
-        for line in found.pop().read_text().splitlines():
-            key, separator, value = line.partition("=")
-            if separator:
-                fields[key.strip()] = value.strip()
-    except OSError:
+        # A same-size replacement can share a timestamp on coarse filesystems.
+        return _parse_cann_version(found.pop().read_text())
+    except (OSError, UnicodeError):
         return ""
+
+
+@lru_cache(maxsize=32)
+def _parse_cann_version(install_info: str) -> str:
+    fields: dict[str, str] = {}
+    for line in install_info.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields[key.strip()] = value.strip()
     return fields.get("innerversion") or fields.get("version") or ""
+
+
+@dataclass(frozen=True)
+class SdkRoot:
+    """Canonical SDK installation and the build or revision that identifies its headers."""
+
+    root: Path
+    version: str
+
+
+def _resolve_cann_root(candidate: Path) -> SdkRoot | None:
+    try:
+        candidate = candidate.resolve(strict=True)
+        version = _cann_install_version(candidate)
+        if not version and (candidate / _CANN_INSTALL_INFO).is_file():
+            candidate = candidate.parent
+            version = _cann_install_version(candidate)
+        return SdkRoot(candidate, version) if version else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def _cann_root_from_compiler(cxx_path: str) -> SdkRoot | None:
+    try:
+        ccec = Path(cxx_path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if tuple(p.name for p in ccec.parents[:3]) == ("bin", "bisheng_compiler", "tools"):
+        return _resolve_cann_root(ccec.parents[3])
+    return None
+
+
+def identified_sdk_roots(
+    compiler: Any = None, *, allow_resolve_pto_isa: bool = False, allow_path_lookup: bool = False
+) -> dict[str, SdkRoot]:
+    """Identify extern SDK inputs. Only explicit PTO-ISA resolution may fetch a checkout."""
+    from pypto.runtime import pto_isa  # noqa: PLC0415
+
+    roots: dict[str, SdkRoot] = {}
+    cxx = getattr(getattr(getattr(compiler, "sdk", None), "ccec", None), "cxx_path", None)
+    cann = _cann_root_from_compiler(cxx) if cxx else None
+    if cann is None:
+        if home := os.environ.get("ASCEND_HOME_PATH"):
+            cann = _resolve_cann_root(Path(home))
+        elif allow_path_lookup and (cxx := shutil.which("ccec")):
+            cann = _cann_root_from_compiler(cxx)
+    if cann:
+        roots["cann"] = cann
+
+    isa = None
+    if allow_resolve_pto_isa:
+        isa = pto_isa.ensure_pto_isa_root()
+    elif pto_isa._resolve_pinned_pto_isa_root.cache_info().currsize:
+        isa = pto_isa._resolve_pinned_pto_isa_root()
+    if isa is not None:
+        revision = importlib.import_module("simpler_setup.pto_isa").read_pto_isa_pin()
+        roots["pto_isa"] = SdkRoot(Path(isa), revision)
+    return roots
+
+
+def classify_include_dir(path: Path, sdk_roots: Mapping[str, SdkRoot]) -> tuple[str, str, str] | None:
+    """Return the SDK tag, canonical relative include directory and build identity."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    for tag, sdk in sdk_roots.items():
+        if resolved.is_relative_to(sdk.root) and resolved.is_dir():
+            return tag, resolved.relative_to(sdk.root).as_posix(), sdk.version
+    return None
+
+
+def _simpler_roots_from_package() -> tuple[Path | None, Path | None]:
+    """Locate the installed simpler_setup package and runtime root without heavy imports."""
+    module = sys.modules.get("simpler_setup")
+    origin = getattr(module, "__file__", None) if module is not None else None
+    if origin is None and "simpler_setup" not in sys.modules:
+        try:
+            spec = importlib.util.find_spec("simpler_setup")
+        except (ImportError, ValueError):
+            spec = None
+        origin = spec.origin if spec is not None else None
+    if not origin:
+        return None, None
+    try:
+        setup_root = Path(origin).resolve(strict=True).parent
+    except (OSError, RuntimeError):
+        return None, None
+    assets = setup_root / "_assets"
+    runtime_candidate = assets if (assets / "src").is_dir() else setup_root.parent
+    try:
+        runtime_root = runtime_candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return setup_root, None
+    return setup_root, runtime_root
+
+
+def _add_contained_include_dir(
+    result: list[tuple[Path, Path]], seen: set[Path], candidate: Path, roots: tuple[Path, ...]
+) -> None:
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+    if not resolved.is_dir() or resolved in seen:
+        return
+    for root in roots:
+        if resolved.is_relative_to(root):
+            seen.add(resolved)
+            result.append((resolved, root))
+            return
+
+
+def _compiler_implicit_include_dirs(
+    result: list[tuple[Path, Path]],
+    seen: set[Path],
+    compiler: Any,
+    runtime_name: str | None,
+    setup_root: Path | None,
+) -> None:
+    project_root = getattr(compiler, "project_root", None)
+    if project_root is None:
+        return
+    try:
+        runtime_root = Path(project_root).resolve(strict=True)
+    except (OSError, RuntimeError):
+        runtime_root = None
+    roots = tuple(r for r in (runtime_root, setup_root) if r is not None)
+    if not roots:
+        return
+    raw_dirs: list[str] = []
+    get_incore = getattr(compiler, "get_incore_include_dirs", None)
+    if callable(get_incore):
+        raw_dirs.extend(cast("Iterable[str]", get_incore()))
+    get_kernel = getattr(compiler, "get_kernel_include_dirs", None)
+    if runtime_name is not None and callable(get_kernel):
+        raw_dirs.extend(cast("Iterable[str]", get_kernel(runtime_name)))
+    for directory in raw_dirs:
+        _add_contained_include_dir(result, seen, Path(directory), roots)
+
+
+def _package_implicit_include_dirs(
+    result: list[tuple[Path, Path]],
+    seen: set[Path],
+    setup_root: Path | None,
+    package_runtime_root: Path | None,
+) -> None:
+    if setup_root is not None:
+        _add_contained_include_dir(result, seen, setup_root / "incore", (setup_root,))
+    if package_runtime_root is None:
+        return
+    src_root = package_runtime_root / "src"
+    for sub in (
+        src_root / "common" / "platform" / "include",
+        src_root / "common",
+        src_root / "common" / "task_interface",
+    ):
+        _add_contained_include_dir(result, seen, sub, (package_runtime_root,))
+    if not src_root.is_dir():
+        return
+    for arch_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and p.name != "common"):
+        rt_parent = arch_dir / "runtime"
+        if not rt_parent.is_dir():
+            continue
+        _add_contained_include_dir(result, seen, rt_parent, (package_runtime_root,))
+        for rt_dir in sorted(p for p in rt_parent.iterdir() if p.is_dir()):
+            for sub_name in ("runtime", "common", "aicore"):
+                _add_contained_include_dir(result, seen, rt_dir / sub_name, (package_runtime_root,))
+
+
+def implicit_extern_include_dirs(
+    platform: str | None = None,
+    runtime_name: str | None = None,
+    *,
+    sdk_roots: Mapping[str, SdkRoot] | None = None,
+    compiler: Any = None,
+) -> tuple[tuple[Path, Path], ...]:
+    """Return compiler-supplied SDK/runtime include dirs and their containment roots.
+
+    Matches the implicit ``-I`` search order that ``KernelCompiler.compile_incore``
+    prepends before ``extra_include_dirs``: PTO-ISA headers first when identified,
+    followed by Simpler's incore and runtime kernel include directories. All
+    returned directories belong to toolchain components already covered by
+    ``ToolchainIdentity``.
+    """
+    result: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
+
+    if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
+        for sub in (isa.root / "include", isa.root / "include" / "pto"):
+            _add_contained_include_dir(result, seen, sub, (isa.root,))
+
+    setup_root, package_runtime_root = _simpler_roots_from_package()
+    if compiler is None and platform is not None:
+        try:
+            compiler = _selected_compiler(platform)
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+            compiler = None
+
+    if compiler is not None:
+        _compiler_implicit_include_dirs(result, seen, compiler, runtime_name, setup_root)
+    elif platform is None:
+        # Standalone packaging calls without target metadata fall back to the
+        # installed Simpler runtime's standard incore/runtime header layout.
+        _package_implicit_include_dirs(result, seen, setup_root, package_runtime_root)
+    return tuple(result)
 
 
 def _outside(paths: set[Path], install_root: Path) -> set[Path]:
@@ -870,6 +1095,8 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
     )
     orchestration = compiler._orchestration_toolchain(runtime_name)
     device = _gcc_inputs(_invocable(orchestration.cxx_path))
+    if compiler.platform == "a5":
+        device.update(_gcc_inputs(_invocable(compiler.sdk.host_gxx.cxx_path)))
     cann_root: Path | None = None
     if compiler.platform.endswith("sim"):
         device.update(_gcc_inputs(_invocable(compiler.sdk.gxx15.cxx_path)))
@@ -917,18 +1144,39 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
 
 
 @lru_cache(maxsize=32)
-def _compiler(platform: str, path: str | None, sdk: str | None, sanitizers: str) -> Any:
+def _compiler(platform: str, path: str | None, sdk: str | None, sanitizers: str, cwd: str) -> Any:
     """Cache immutable compiler metadata by effective selection inputs."""
     from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
     return KernelCompiler(platform)
 
 
+def _selected_compiler(platform: str) -> Any:
+    """Load optional SDK metadata only after a discovery miss."""
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = _compiler(
+        platform,
+        os.environ.get("PATH"),
+        os.environ.get("ASCEND_HOME_PATH"),
+        KernelCompiler._sanitizers,
+        os.getcwd(),
+    )
+    if compiler._sanitizers:
+        raise ValueError("Sanitized compiler installations require a cache adapter")
+    return compiler
+
+
 def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
     """Resolve effective tools; return explicit unavailable evidence on failure."""
     try:
-        # These mechanisms can redirect arbitrary implicit inputs. Supporting
-        # them requires tracing their dependencies, not hashing their strings.
+        policy = os.environ.get("PYPTO_CACHE_IDENTITY", "build")
+        if policy not in ("build", "content"):
+            raise ValueError(f"PYPTO_CACHE_IDENTITY must be build or content, got {policy!r}")
+        # These mechanisms directly select compiler/header/link inputs.
+        # Supporting them requires preserving search order and dependencies,
+        # not hashing their strings. Runtime-only loader injection follows the
+        # deployment contract documented in _environment and is absent here.
         unsupported = {
             "CPATH": os.environ.get("CPATH"),
             "CPLUS_INCLUDE_PATH": os.environ.get("CPLUS_INCLUDE_PATH"),
@@ -936,31 +1184,32 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             "COMPILER_PATH": os.environ.get("COMPILER_PATH"),
             "GCC_EXEC_PREFIX": os.environ.get("GCC_EXEC_PREFIX"),
             "LIBRARY_PATH": os.environ.get("LIBRARY_PATH"),
-            "LD_PRELOAD": os.environ.get("LD_PRELOAD"),
-            "LD_AUDIT": os.environ.get("LD_AUDIT"),
         }
         for name, value in unsupported.items():
             if value:
                 raise ValueError(f"Implicit dependency override requires a cache adapter: {name}")
-        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-        compiler = _compiler(
-            platform, os.environ.get("PATH"), os.environ.get("ASCEND_HOME_PATH"), KernelCompiler._sanitizers
-        )
-        if compiler._sanitizers:
-            raise ValueError("Sanitized compiler installations require a cache adapter")
+        compiler_module = sys.modules.get("pypto.runtime.kernel_compiler")
+        sanitizers = getattr(getattr(compiler_module, "KernelCompiler", None), "_sanitizers", "")
         # Installed paths (including launcher symlinks) are immutable for the
         # process lifetime. Re-resolve on selection changes, including cwd for
         # relative search roots; do not probe every executable on an object hit.
-        selected = (
+        loader_path = os.environ.get("LD_LIBRARY_PATH")
+        # The loader accepts both ':' and ';'; an empty entry also means cwd.
+        loader_cwd = (
+            os.getcwd()
+            if loader_path is not None and any(not os.path.isabs(p) for p in re.split("[:;]", loader_path))
+            else None
+        )
+        build_context = (
+            policy,
+            os.environ.get("PYPTO_CACHE_EPOCH"),
             platform,
             runtime_name,
-            str(compiler.project_root),
-            os.getcwd(),
-            os.environ.get("PATH"),
+            sanitizers,
             os.environ.get("ASCEND_HOME_PATH"),
             os.environ.get("PTOAS_ROOT"),
-            os.environ.get("LD_LIBRARY_PATH"),
+            loader_path,
+            loader_cwd,
             os.environ.get("PTOAS_PYTHON"),
             os.environ.get("PYTHONPATH"),
             os.environ.get("PYTHONHOME"),
@@ -981,15 +1230,27 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             os.environ.get("CCACHE_PREFIX"),
             os.environ.get("CCACHE_PREFIX_CPP"),
         )
+        # cwd/PATH select tools and trigger rediscovery. Their raw spelling is
+        # not build evidence: unchanged effective tools may reuse disk entries.
+        # Retain other overrides conservatively (e.g. loader/interpreter flags
+        # can affect execution even when selected executable paths are equal).
+        selected = (os.getcwd(), os.environ.get("PATH"), build_context)
         with _discovery_lock:
             identity = _identities.get(selected)
             if identity is None:
                 ptoas = find_ptoas_binary()
                 if ptoas is None:
                     raise ValueError("PTOAS is unavailable")
-                inputs = _discover(compiler, ptoas, runtime_name)
+                if policy == "content":
+                    inputs = _discover(_selected_compiler(platform), ptoas, runtime_name)
+                else:
+                    from ._build_identity import discover_builds  # noqa: PLC0415
+
+                    inputs = discover_builds(lambda: _selected_compiler(platform), ptoas, runtime_name)
                 identity = _identity_cache.capture(inputs)
                 if identity.usable:
+                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
+                        identity = replace(identity, pypto=digest_record((identity.pypto, build_context)))
                     _identities[selected] = identity
             return identity
     except Exception as exc:

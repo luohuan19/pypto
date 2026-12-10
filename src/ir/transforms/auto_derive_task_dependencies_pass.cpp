@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 
@@ -492,13 +493,6 @@ void DebugNoDepBucket(const std::string& call_name, size_t arg_index, const std:
   std::cerr << "[auto-deps-loop-debug] " << oss.str() << '\n';
 }
 
-YieldStmtPtr GetTrailingYield(const StmtPtr& stmt) {
-  if (auto yield = As<YieldStmt>(stmt)) return yield;
-  auto seq = As<SeqStmts>(stmt);
-  if (!seq || seq->stmts_.empty()) return nullptr;
-  return As<YieldStmt>(seq->stmts_.back());
-}
-
 bool IsTaskIdVar(const VarPtr& var) {
   auto scalar_ty = As<ScalarType>(var ? var->GetType() : TypePtr{});
   return scalar_ty && scalar_ty->dtype_ == DataType::TASK_ID;
@@ -605,9 +599,12 @@ std::optional<int64_t> StaticPositiveTripCount(const ForStmtPtr& op) {
   return (*stop - *start + *step - 1) / *step;
 }
 
+using ReturnedParamIndexCache = std::unordered_map<const Function*, std::vector<std::optional<size_t>>>;
+
 class StorageRootAnalysis : public IRVisitor {
  public:
-  explicit StorageRootAnalysis(ProgramPtr program) : program_(std::move(program)) {}
+  StorageRootAnalysis(ProgramPtr program, ReturnedParamIndexCache& returned_param_indices)
+      : program_(std::move(program)), returned_param_indices_(returned_param_indices) {}
 
   void Initialize(const std::vector<VarPtr>& params) {
     for (const auto& param : params) {
@@ -655,16 +652,16 @@ class StorageRootAnalysis : public IRVisitor {
  protected:
   void VisitStmt_(const IfStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    if (!op || op->return_vars_.empty() || !op->else_body_.has_value()) return;
+    if (!op || op->return_vars_.empty() || !op->HasElse()) return;
 
-    auto then_yield = GetTrailingYield(op->then_body_);
-    auto else_yield = GetTrailingYield(op->else_body_.value());
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
     if (!then_yield || !else_yield) return;
 
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-      if (i >= then_yield->value_.size() || i >= else_yield->value_.size()) break;
-      auto then_location = ResolveExpr(then_yield->value_[i]);
-      auto else_location = ResolveExpr(else_yield->value_[i]);
+      if (i >= then_yield->yield_values_.size() || i >= else_yield->yield_values_.size()) break;
+      auto then_location = ResolveExpr(then_yield->yield_values_[i]);
+      auto else_location = ResolveExpr(else_yield->yield_values_[i]);
       if (!HasLocation(then_location) || !HasLocation(else_location)) {
         RegisterUnsupportedLocation(op->return_vars_[i]);
         continue;
@@ -690,11 +687,11 @@ class StorageRootAnalysis : public IRVisitor {
     }
     IRVisitor::VisitStmt_(op);
 
-    auto yield = GetTrailingYield(op->body_);
+    auto yield = op->body_;
     for (size_t i = 0; i < op->iter_args_.size() && i < op->return_vars_.size(); ++i) {
       auto location = init_locations[i];
-      if (yield && i < yield->value_.size()) {
-        auto yield_location = ResolveExpr(yield->value_[i]);
+      if (yield && i < yield->yield_values_.size()) {
+        auto yield_location = ResolveExpr(yield->yield_values_[i]);
         if (!HasLocation(location) || !HasLocation(yield_location)) {
           RegisterUnsupportedLocation(op->return_vars_[i]);
           continue;
@@ -722,11 +719,11 @@ class StorageRootAnalysis : public IRVisitor {
     }
     IRVisitor::VisitStmt_(op);
 
-    auto yield = GetTrailingYield(op->body_);
+    auto yield = op->body_;
     for (size_t i = 0; i < op->iter_args_.size() && i < op->return_vars_.size(); ++i) {
       auto location = init_locations[i];
-      if (yield && i < yield->value_.size()) {
-        auto yield_location = ResolveExpr(yield->value_[i]);
+      if (yield && i < yield->yield_values_.size()) {
+        auto yield_location = ResolveExpr(yield->yield_values_[i]);
         if (!HasLocation(location) || !HasLocation(yield_location)) {
           RegisterUnsupportedLocation(op->return_vars_[i]);
           continue;
@@ -825,13 +822,6 @@ class StorageRootAnalysis : public IRVisitor {
   }
 
  private:
-  static YieldStmtPtr GetTrailingYield(const StmtPtr& stmt) {
-    if (auto yield = As<YieldStmt>(stmt)) return yield;
-    auto seq = As<SeqStmts>(stmt);
-    if (!seq || seq->stmts_.empty()) return nullptr;
-    return As<YieldStmt>(seq->stmts_.back());
-  }
-
   static MemRefPtr GetShapedMemRef(const TypePtr& type) {
     auto shaped = As<ShapedType>(type);
     if (!shaped || !shaped->memref_.has_value()) return nullptr;
@@ -882,15 +872,23 @@ class StorageRootAnalysis : public IRVisitor {
   std::unordered_map<const Var*, MemRefPtr> root_memrefs_;
   std::unordered_map<const Var*, std::vector<StorageLocation>> tuple_locations_;
   std::unordered_set<const Var*> unsupported_locations_;
+  ReturnedParamIndexCache& returned_param_indices_;
 
   std::vector<StorageLocation> CollectReturnedLocations(const CallPtr& call,
                                                         const FunctionPtr& callee) const {
-    auto ret = GetTrailingReturn(callee ? callee->body_ : StmtPtr{});
-    if (!ret) return {};
+    auto it = returned_param_indices_.find(callee.get());
+    if (it == returned_param_indices_.end()) {
+      it = returned_param_indices_.emplace(callee.get(), return_lineage::ExplicitReturnedParamIndices(callee))
+               .first;
+    }
+    const auto& indices = it->second;
     std::vector<StorageLocation> locations;
-    locations.reserve(ret->value_.size());
-    for (const auto& value : ret->value_) {
-      locations.push_back(ResolveCalleeReturnExpr(value, call, callee));
+    locations.reserve(indices.size());
+    for (const auto& index : indices) {
+      // Unknown slots keep their position; dropping one would shift every
+      // later TupleGetItem onto a different storage dependency.
+      locations.push_back(index && *index < call->args_.size() ? ResolveExpr(call->args_[*index])
+                                                               : StorageLocation{});
     }
     bool has_location = false;
     for (const auto& location : locations) {
@@ -901,25 +899,6 @@ class StorageRootAnalysis : public IRVisitor {
     }
     if (!has_location) return {};
     return locations;
-  }
-
-  StorageLocation ResolveCalleeReturnExpr(const ExprPtr& expr, const CallPtr& call,
-                                          const FunctionPtr& callee) const {
-    auto var = AsVarLike(expr);
-    if (!var || !call || !callee) return {};
-    for (size_t i = 0; i < callee->params_.size() && i < call->args_.size(); ++i) {
-      if (callee->params_[i] && callee->params_[i]->UniqueId() == var->UniqueId()) {
-        return ResolveExpr(call->args_[i]);
-      }
-    }
-    return {};
-  }
-
-  static ReturnStmtPtr GetTrailingReturn(const StmtPtr& stmt) {
-    if (auto ret = As<ReturnStmt>(stmt)) return ret;
-    auto seq = As<SeqStmts>(stmt);
-    if (!seq || seq->stmts_.empty()) return nullptr;
-    return As<ReturnStmt>(seq->stmts_.back());
   }
 };
 
@@ -1132,13 +1111,13 @@ class SubmitTaskIdCollector : public IRVisitor {
   }
 
   void PropagateLoopCarriedTaskIds(const std::vector<IterArgPtr>& iter_args,
-                                   const std::vector<VarPtr>& return_vars, const StmtPtr& body) {
-    auto yield = GetTrailingYield(body);
+                                   const std::vector<VarPtr>& return_vars, const ControlFlowBodyPtr& body) {
+    const auto& yield = body;
     if (!yield) return;
 
-    const size_t count = std::min({iter_args.size(), return_vars.size(), yield->value_.size()});
+    const size_t count = std::min({iter_args.size(), return_vars.size(), yield->yield_values_.size()});
     for (size_t i = 0; i < count; ++i) {
-      VarPtr task_id = CanonicalTaskIdForExpr(yield->value_[i]);
+      VarPtr task_id = CanonicalTaskIdForExpr(yield->yield_values_[i]);
       if (!task_id) continue;
 
       if (iter_args[i]) {
@@ -1153,12 +1132,13 @@ class SubmitTaskIdCollector : public IRVisitor {
   }
 
   void PropagateLoopCarriedTaskIdArrays(const std::vector<IterArgPtr>& iter_args,
-                                        const std::vector<VarPtr>& return_vars, const YieldStmtPtr& yield) {
+                                        const std::vector<VarPtr>& return_vars,
+                                        const ControlFlowBodyPtr& yield) {
     if (!yield) return;
 
-    const size_t count = std::min({iter_args.size(), return_vars.size(), yield->value_.size()});
+    const size_t count = std::min({iter_args.size(), return_vars.size(), yield->yield_values_.size()});
     for (size_t i = 0; i < count; ++i) {
-      auto yielded_array = AsVarLike(yield->value_[i]);
+      auto yielded_array = AsVarLike(yield->yield_values_[i]);
       if (!yielded_array || !IsTaskIdArrayVar(yielded_array)) continue;
 
       auto lineage_it = array_lineage_by_var_id_.find(yielded_array->UniqueId());
@@ -1356,24 +1336,24 @@ class AutoDepMutator : public IRMutator {
     MarkCurrentScopeLayerUnsupported();
     auto condition = VisitExpr(op->condition_);
     prior_stack_.emplace_back();
-    auto then_body = VisitStmt(op->then_body_);
+    auto then_body = VisitControlFlowBody(op->then_body_);
     auto then_accesses = std::move(prior_stack_.back());
     prior_stack_.pop_back();
-    std::optional<StmtPtr> else_body;
+    auto else_body = op->else_body_;
     std::vector<StorageAccess> else_accesses;
-    if (op->else_body_) {
+    if (op->HasElse()) {
       prior_stack_.emplace_back();
-      else_body = VisitStmt(*op->else_body_);
+      else_body = VisitControlFlowBody(op->else_body_);
       else_accesses = std::move(prior_stack_.back());
       prior_stack_.pop_back();
     }
-    auto merge = [&](std::vector<StorageAccess>& accesses, const StmtPtr& body) {
+    auto merge = [&](std::vector<StorageAccess>& accesses, const ControlFlowBodyPtr& body) {
       std::unordered_map<uint64_t, VarPtr> lifted_ids;
-      if (auto yield = GetTrailingYield(body)) {
-        for (size_t i = 0; i < op->return_vars_.size() && i < yield->value_.size(); ++i) {
+      if (const auto& yield = body) {
+        for (size_t i = 0; i < op->return_vars_.size() && i < yield->yield_values_.size(); ++i) {
           const auto& result = op->return_vars_[i];
           if (!IsTaskIdVar(result)) continue;
-          auto source = AsVarLike(yield->value_[i]);
+          auto source = AsVarLike(yield->yield_values_[i]);
           if (auto canonical = CanonicalTaskId(source)) {
             lifted_ids[canonical->UniqueId()] = result;
           }
@@ -1397,7 +1377,7 @@ class AutoDepMutator : public IRMutator {
       }
     };
     merge(then_accesses, then_body);
-    if (else_body) merge(else_accesses, *else_body);
+    if (else_body) merge(else_accesses, else_body);
     // Keep all incoming accesses too: the empty branch did not overwrite its
     // buffers, so consumers (including users of the original argument aliases)
     // must still depend on their earlier producers and readers.
@@ -1547,7 +1527,7 @@ class AutoDepMutator : public IRMutator {
 
   void RemapSingleTripLoopAccessTaskIds(const ForStmtPtr& op) {
     if (prior_stack_.empty() || !op) return;
-    auto yield = GetTrailingYield(op->body_);
+    auto yield = op->body_;
     if (!yield) return;
 
     auto remap = BuildLoopCarryTaskIdRemap(op, yield);
@@ -1565,7 +1545,7 @@ class AutoDepMutator : public IRMutator {
 
   void RemapFixedTripLoopAccessTaskIds(const ForStmtPtr& op, size_t fixed_loop_depth) {
     if (prior_stack_.empty() || !op) return;
-    auto yield = GetTrailingYield(op->body_);
+    auto yield = op->body_;
     if (!yield) return;
 
     auto remap = BuildLoopCarryTaskIdRemap(op, yield);
@@ -1622,7 +1602,7 @@ class AutoDepMutator : public IRMutator {
   }
 
   std::unordered_map<uint64_t, LoopCarryTaskIdMapping> BuildLoopCarryTaskIdRemap(
-      const ForStmtPtr& op, const YieldStmtPtr& yield) const {
+      const ForStmtPtr& op, const ControlFlowBodyPtr& yield) const {
     std::unordered_map<uint64_t, LoopCarryTaskIdMapping> remap;
     if (!op || !yield) return remap;
 
@@ -1641,11 +1621,11 @@ class AutoDepMutator : public IRMutator {
       }
     };
 
-    const size_t yield_count = std::min(op->return_vars_.size(), yield->value_.size());
+    const size_t yield_count = std::min(op->return_vars_.size(), yield->yield_values_.size());
     for (size_t i = 0; i < yield_count; ++i) {
       const auto& return_var = op->return_vars_[i];
       if (!return_var) continue;
-      add_mapping(AsVarLike(yield->value_[i]), return_var);
+      add_mapping(AsVarLike(yield->yield_values_[i]), return_var);
     }
 
     const size_t iter_arg_count = std::min(op->return_vars_.size(), op->iter_args_.size());
@@ -1682,6 +1662,23 @@ class AutoDepMutator : public IRMutator {
                                           submit->allow_early_resolve_, submit->predicate_);
   }
 
+  /// Derive compiler dependency edges and NoDep / OutputExisting candidates
+  /// for one call (a Submit is analysed through its Call view).
+  ///
+  /// Two candidate kinds are tracked per argument, both keyed by the same
+  /// hazard scan:
+  /// * `auto_no_dep` — a precise read of an `Input` argument.
+  /// * `auto_output_existing` — the same rule for a `ReadWrite` / `InOut`
+  ///   argument whose output buffer already exists.
+  ///
+  /// A candidate is emitted only when the scan found a hazard that a
+  /// user-supplied edge already orders (`has_covered_hazard`). A prior write
+  /// from a dynamic producer that cannot be tied to an active/inactive loop or
+  /// to complete user-edge coverage marks the candidate `blocked` and
+  /// withdraws it. Arguments with no hazard get no candidate.
+  ///
+  /// Returns @p call unchanged when no edge or candidate was derived. The
+  /// Submit caller maps a rewritten Call's attrs back onto the original Submit.
   ExprPtr AnalyzeCallLike(const CallPtr& call, const Expr* identity_key,
                           const std::vector<std::pair<std::string, std::any>>& output_attrs) {
     if (prior_stack_.empty() || active_scope_stack_.empty()) return call;
@@ -1709,6 +1706,9 @@ class AutoDepMutator : public IRMutator {
     if (accesses.empty()) return call;
 
     auto arg_directions = call->GetArgDirections();
+    // Candidate predicates and state transitions. A candidate needs a precise
+    // region and the matching direction; it becomes "covered" once a hazard is
+    // ordered, and "blocked" when a dynamic producer cannot be resolved.
     std::unordered_map<size_t, AutoNoDepCandidateState> auto_no_dep_candidates;
     std::unordered_map<size_t, AutoNoDepCandidateState> auto_output_existing_candidates;
     auto can_consider_auto_no_dep = [&](const StorageAccess& access) {
@@ -1754,6 +1754,8 @@ class AutoDepMutator : public IRMutator {
                          auto_no_dep_detail(access, prior_edge));
       }
     };
+    // State transitions: "covered" records a hazard the user edge already
+    // orders; "blocked" withdraws the candidate.
     auto mark_auto_no_dep_blocked = [&](const StorageAccess& access) {
       if (!can_consider_auto_no_dep(access)) return;
       auto& state = auto_no_dep_candidates[access.arg_index];
@@ -1773,6 +1775,9 @@ class AutoDepMutator : public IRMutator {
       auto_output_existing_candidates[access.arg_index].has_covered_hazard = true;
     };
 
+    // Hazard scan over every prior access in the enclosing scopes: alias,
+    // region overlap and direction decide whether an edge is required, and a
+    // user edge that already orders the pair satisfies it.
     std::vector<VarPtr> compiler_edges;
     for (const auto& access : accesses) {
       for (auto frame_it = prior_stack_.rbegin(); frame_it != prior_stack_.rend(); ++frame_it) {
@@ -1783,6 +1788,10 @@ class AutoDepMutator : public IRMutator {
           VarPtr prior_edge =
               prior.task_id_var_is_direct ? prior.task_id_var : CanonicalTaskId(prior.task_id_var);
           if (!prior_edge) prior_edge = prior.task_id_var;
+          // Classify the prior producer before deciding: an active/inactive
+          // dynamic loop bounds which user edges are trustworthy, complete
+          // coverage means every use is already ordered, and
+          // `covered_by_user_edge` answers that for this specific pair.
           const bool active_dynamic_prior = prior.dynamic_producer && prior.innermost_dynamic_loop_id != 0 &&
                                             IsActiveDynamicLoopId(prior.innermost_dynamic_loop_id);
           const bool inactive_dynamic_prior =
@@ -1835,6 +1844,8 @@ class AutoDepMutator : public IRMutator {
       }
     }
 
+    // Resolve candidates: a covered, unblocked argument is emitted; everything
+    // else stays conservative (no candidate).
     std::vector<int32_t> auto_no_dep_indices;
     for (const auto& [arg_index, state] : auto_no_dep_candidates) {
       if (!state.has_covered_hazard) {
@@ -1865,6 +1876,7 @@ class AutoDepMutator : public IRMutator {
     }
     std::sort(auto_output_existing_indices.begin(), auto_output_existing_indices.end());
 
+    // Record this call's own accesses so later calls can depend on them.
     for (auto& access : accesses) {
       access.task_id_var = task_id ? task_id : ProducerTaskIdForAccess(call, access);
       access.task_id_var_is_direct = access.task_id_var && IsTaskIdVar(access.task_id_var);
@@ -1875,6 +1887,7 @@ class AutoDepMutator : public IRMutator {
       prior_stack_.back().push_back(std::move(access));
     }
 
+    // Derive attrs only when something was found; otherwise keep the node.
     if (compiler_edges.empty() && auto_no_dep_indices.empty() && auto_output_existing_indices.empty()) {
       return call;
     }
@@ -2320,12 +2333,15 @@ Pass AutoDeriveTaskDependencies(bool analyze_auto_scopes) {
 
     auto new_functions = program->functions_;
     bool changed = false;
+    // All analyses read the original immutable Program. Share the cache across
+    // callers so nested returns in a callee's body are scanned only once per pass.
+    ReturnedParamIndexCache returned_param_indices;
 
     for (auto& [gvar, func] : new_functions) {
       (void)gvar;
       if (!func || !func->body_) continue;
 
-      StorageRootAnalysis storage(program);
+      StorageRootAnalysis storage(program, returned_param_indices);
       storage.Initialize(func->params_);
       storage.VisitStmt(func->body_);
 

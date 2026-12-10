@@ -19,6 +19,7 @@ Uses assert_structural_equal to compare pass output with expected IR.
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.language.parser import parse_program
 from pypto.pypto_core import passes as _core_passes
 
 
@@ -34,6 +35,114 @@ def NormalizeIR(program):
     return passes.normalize_stmt_structure()(program)
 
 
+def test_tensor_dim_in_loop_carried_type_stays_an_expression():
+    """Type metadata must not acquire statement-local temporaries (#2951)."""
+
+    @pl.program
+    class Before:
+        @pl.function
+        def main(self, x: pl.Tensor[[8, 32], pl.FP32]):
+            flat = pl.reshape(x, [pl.tensor.dim(x, 0) * 2, 16])
+            for i, (acc,) in pl.range(2, init_values=(flat,)):
+                result = pl.yield_(pl.add(pl.exp(acc), 1.0))
+            return result
+
+    after = passes.flatten_call_expr()(Before)
+    before_func = next(iter(Before.functions.values()))
+    after_func = next(iter(after.functions.values()))
+    assert isinstance(before_func.body, ir.SeqStmts)
+    assert isinstance(after_func.body, ir.SeqStmts)
+    before_assign = before_func.body.stmts[0]
+    assert isinstance(before_assign, ir.AssignStmt)
+    before_flat = before_assign.var
+    after_flat = next(
+        stmt.var
+        for stmt in after_func.body.stmts
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "flat"
+    )
+    ir.assert_structural_equal(before_flat, after_flat)
+    assert before_flat.unique_id == after_flat.unique_id
+    assert "__FREE_VAR" not in ir.python_print(after)
+
+
+def test_asymmetric_atomic_operands_keep_evaluation_order():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            result = pl.simt.atomic_exch(buf, (0,), one) - (pl.simt.atomic_exch(buf, (0,), two) + one)
+            pl.simt.store(buf, (0,), result)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            t__tmp_v0 = pl.simt.atomic_exch(buf, (0,), one)
+            t__tmp_v1 = pl.simt.atomic_exch(buf, (0,), two)
+            result = t__tmp_v0 - (t__tmp_v1 + one)
+            pl.simt.store(buf, (0,), result)
+
+    # Deeper nesting on the right must not make its exchange execute first.
+    after = passes.flatten_call_expr()(Before)
+    ir.assert_structural_equal(after, NormalizeIR(Expected))
+
+
+def test_tuple_projection_materializes_all_atomic_elements_in_order():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            result = (pl.simt.atomic_exch(buf, (0,), one), pl.simt.atomic_exch(buf, (0,), two) + one)[0]
+            pl.simt.store(buf, (0,), result)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            t__tmp_v0 = pl.simt.atomic_exch(buf, (0,), one)
+            t__tmp_v1 = pl.simt.atomic_exch(buf, (0,), two)
+            result = (t__tmp_v0, t__tmp_v1 + one)[0]
+            pl.simt.store(buf, (0,), result)
+
+    # Both slots are evaluated before projection, including the unselected one.
+    after = passes.flatten_call_expr()(Before)
+    ir.assert_structural_equal(after, NormalizeIR(Expected))
+    # Composite lowering may fold the projection only after calls are bound.
+    ir.assert_structural_equal(passes.lower_composite_ops()(after), passes.lower_composite_ops()(Expected))
+
+
+def test_asymmetric_range_operands_keep_evaluation_order():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            for i in pl.range(pl.simt.atomic_exch(buf, (0,), one), pl.simt.atomic_exch(buf, (0,), two) + one):
+                pl.simt.store(buf, (0,), pl.cast(i, pl.INT32))
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def main(self, buf: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+            one = pl.const(1, pl.INT32)
+            two = pl.const(2, pl.INT32)
+            t__tmp_v0 = pl.simt.atomic_exch(buf, (0,), one)
+            t__tmp_v1 = pl.simt.atomic_exch(buf, (0,), two)
+            for i in pl.range(t__tmp_v0, t__tmp_v1 + one):
+                pl.simt.store(buf, (0,), pl.cast(i, pl.INT32))
+
+    ir.assert_structural_equal(passes.flatten_call_expr()(Before), NormalizeIR(Expected))
+
+
 class TestFlattenCallInCallArgs:
     """Tests for flattening nested calls in call arguments."""
 
@@ -43,19 +152,25 @@ class TestFlattenCallInCallArgs:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Nested call: mul(add(x, 1.0), 2.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Flattened: temp variable for inner call
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -70,10 +185,12 @@ class TestFlattenCallInCallArgs:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # Multiple nested calls in args
                 result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.mul(y, 3.0))
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
@@ -82,12 +199,14 @@ class TestFlattenCallInCallArgs:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # Both nested calls extracted
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.mul(y, 3.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, t__tmp_v1)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -98,20 +217,26 @@ class TestFlattenCallInCallArgs:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Deeply nested: mul(add(exp(x), 1.0), 2.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(pl.exp(x), 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # All nested calls extracted in order
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.exp(x)
                 t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, 1.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v1, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -130,18 +255,24 @@ class TestFlattenCallInBinaryExpr:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Nested call in left operand
                 result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), x)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, x)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -152,18 +283,24 @@ class TestFlattenCallInBinaryExpr:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Nested call in right operand
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.exp(x))
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.exp(x)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, t__tmp_v0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -174,19 +311,25 @@ class TestFlattenCallInBinaryExpr:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Nested calls in both operands
                 result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.exp(x))
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.exp(x)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, t__tmp_v1)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -201,18 +344,24 @@ class TestFlattenCallInUnaryExpr:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 # Unary-like operation with nested call: exp(exp(x))
                 result: pl.Tensor[[64], pl.FP32] = pl.exp(pl.exp(x))
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.exp(x)
                 result: pl.Tensor[[64], pl.FP32] = pl.exp(t__tmp_v0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -231,24 +380,30 @@ class TestFlattenCallInIfCondition:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i in pl.range(10):
                     if i > 5:
                         # Nested call in then branch
                         result = pl.add(pl.mul(result, 2.0), 1.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i in pl.range(10):
                     if i > 5:
                         t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(result, 2.0)
                         result = pl.add(t__tmp_v0, 1.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(passes.convert_to_ssa()(Before))
         ir.assert_structural_equal(After, NormalizeIR(passes.convert_to_ssa()(Expected)))
@@ -270,6 +425,7 @@ class TestFlattenCallInIfCondition:
                 z: pl.Tensor[[64], pl.FP32],
                 b: pl.Tensor[[64], pl.FP32],
                 c: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 # Nested call before if
@@ -279,7 +435,8 @@ class TestFlattenCallInIfCondition:
                         _result: pl.Tensor[[64], pl.FP32] = pl.add(result, 1.0)
                 # Nested call after if
                 a: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(b, 2.0), c)
-                return pl.add(x, a)
+                stored = pl.assemble(destination, pl.add(x, a), [0])
+                return stored
 
         @pl.program
         class Expected:
@@ -290,6 +447,7 @@ class TestFlattenCallInIfCondition:
                 z: pl.Tensor[[64], pl.FP32],
                 b: pl.Tensor[[64], pl.FP32],
                 c: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 # Flattened: temp variable for first nested call
@@ -302,7 +460,8 @@ class TestFlattenCallInIfCondition:
                 t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.add(b, 2.0)
                 a: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v1, c)
                 t__tmp_v2: pl.Tensor[[64], pl.FP32] = pl.add(x, a)
-                return t__tmp_v2
+                stored = pl.assemble(destination, t__tmp_v2, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -314,7 +473,7 @@ class TestFlattenCallInIfCondition:
         class Before:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 # get_block_idx() in if condition
                 if pl.tile.get_block_idx() < 10:
@@ -326,7 +485,7 @@ class TestFlattenCallInIfCondition:
         class Expected:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 t__tmp_v0: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
                 if t__tmp_v0 < 10:
@@ -362,19 +521,24 @@ class TestFlattenCallInWhileCondition:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 for cnt, x_iter in pl.while_(init_values=(n, x_0)):
                     pl.cond(pl.tile.get_block_idx() < 10)
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                     c2: pl.Scalar[pl.INT64] = cnt + 1
                     cnt, x_iter = pl.yield_(c2, y)
-                return x_iter
+                stored = pl.assemble(destination, x_iter, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 # get_block_idx() hoisted to a sibling before the while loop.
                 t__tmp_v0: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
@@ -383,10 +547,58 @@ class TestFlattenCallInWhileCondition:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                     c2: pl.Scalar[pl.INT64] = cnt + 1
                     cnt, x_iter = pl.yield_(c2, y)
-                return x_iter
+                stored = pl.assemble(destination, x_iter, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "pl.simt.vote_any(n > 0)",
+        "pl.simt.vote_any(pl.simt.shuffle_idx(n, 0) > 0)",
+        "pl.simt.vote_ballot(n > 0) != 0",
+        "not pl.simt.vote_all(n <= 0)",
+    ],
+)
+def test_simt_while_condition_keeps_calls_in_loop(condition):
+    """Condition calls use loop IterArgs and must execute on every check."""
+    before = parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.SIMT)
+    def helper(self, dst: pl.InOut[pl.Tensor[[32], pl.INT32]]):
+        n = pl.simt.lane_id()
+        while {condition}:
+            pl.simt.store(dst, (n,), pl.cast(pl.simt.redux_max(n) + 1, pl.INT32))
+            n = pl.cast(n - 1, pl.INT32)
+        return
+""")
+    before = passes.convert_to_ssa()(before)
+    props = _core_passes.IRPropertySet()
+    props.insert(_core_passes.IRProperty.NoNestedCalls)
+    # Exempting conditions must not also exempt nested calls in the body.
+    assert _core_passes.PropertyVerifierRegistry.verify(props, before)
+    after = passes.flatten_call_expr()(before)
+    props.insert(_core_passes.IRProperty.SSAForm)
+    props.insert(_core_passes.IRProperty.UseAfterDef)
+    assert not _core_passes.PropertyVerifierRegistry.verify(props, after)
+
+    def condition_of(program):
+        loops = []
+
+        class Collector(ir.IRVisitor):
+            def visit_while_stmt(self, op):
+                loops.append(op)
+                super().visit_while_stmt(op)
+
+        Collector().visit_program(program)
+        assert len(loops) == 1
+        return loops[0].condition
+
+    ir.assert_structural_equal(condition_of(before), condition_of(after))
 
 
 class TestFlattenCallInForRange:
@@ -402,22 +614,28 @@ class TestFlattenCallInForRange:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(10):
                     # Nested call in loop body
                     result = pl.mul(pl.add(result, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(10):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(result, 1.0)
                     result = pl.mul(t__tmp_v0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(passes.convert_to_ssa()(Before))
         ir.assert_structural_equal(After, NormalizeIR(passes.convert_to_ssa()(Expected)))
@@ -483,7 +701,7 @@ class TestFlattenCallInForRange:
         class Before:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 # get_block_idx() in for range
                 for _i in pl.range(pl.tile.get_block_idx()):
@@ -495,7 +713,7 @@ class TestFlattenCallInForRange:
         class Expected:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 t__tmp_v0: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
                 for _i in pl.range(t__tmp_v0):
@@ -521,7 +739,7 @@ class TestFlattenCallInForRange:
         class Before:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 for _i in pl.range(pl.tile.get_block_idx(), 10, pl.tile.get_block_num()):
                     tile: pl.Tile[[32, 32], pl.FP32] = pl.tile.load(a, offsets=[0, 0], shapes=[32, 32])
@@ -532,7 +750,7 @@ class TestFlattenCallInForRange:
         class Expected:
             @pl.function
             def main(
-                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Tensor[[64, 64], pl.FP32]
+                self, a: pl.Tensor[[64, 64], pl.FP32], output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 t__tmp_v0: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
                 t__tmp_v1: pl.Scalar[pl.INDEX] = pl.tile.get_block_num()
@@ -554,7 +772,9 @@ class TestFlattenComplexNesting:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(5):
                     temp: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(result, 2.0), pl.exp(x))
@@ -562,12 +782,15 @@ class TestFlattenComplexNesting:
                         result = temp
                     else:
                         result = pl.add(temp, 1.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for i in pl.range(5):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(result, 2.0)
@@ -577,7 +800,8 @@ class TestFlattenComplexNesting:
                         result = temp
                     else:
                         result = pl.add(temp, 1.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(passes.convert_to_ssa()(Before))
         ir.assert_structural_equal(After, NormalizeIR(passes.convert_to_ssa()(Expected)))
@@ -588,16 +812,21 @@ class TestFlattenComplexNesting:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), 1.0)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(a, 3.0), 4.0)
                 c: pl.Tensor[[64], pl.FP32] = pl.add(pl.exp(b), pl.exp(a))
-                return c
+                stored = pl.assemble(destination, c, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                 a: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, 1.0)
                 t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.add(a, 3.0)
@@ -605,7 +834,8 @@ class TestFlattenComplexNesting:
                 t__tmp_v2: pl.Tensor[[64], pl.FP32] = pl.exp(b)
                 t__tmp_v3: pl.Tensor[[64], pl.FP32] = pl.exp(a)
                 c: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v2, t__tmp_v3)
-                return c
+                stored = pl.assemble(destination, c, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -620,20 +850,26 @@ class TestFlattenAlreadyFlat:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, 2.0)
                 c: pl.Tensor[[64], pl.FP32] = pl.exp(b)
-                return c
+                stored = pl.assemble(destination, c, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, 2.0)
                 c: pl.Tensor[[64], pl.FP32] = pl.exp(b)
-                return c
+                stored = pl.assemble(destination, c, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -644,14 +880,20 @@ class TestFlattenAlreadyFlat:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                stored = pl.assemble(destination, x, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                stored = pl.assemble(destination, x, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -666,17 +908,23 @@ class TestFlattenPreservesFuncType:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(x, 1.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(tmp0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -687,17 +935,23 @@ class TestFlattenPreservesFuncType:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(x, 1.0)
                 result: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(tmp0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -723,8 +977,10 @@ class TestFlattenPreservesAttrs:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
             def k2(
@@ -741,7 +997,8 @@ class TestFlattenPreservesAttrs:
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.k1, x, k1_out)
                     # Inline `pl.slice(...)` arg forces FlattenCallExpr to rebuild
                     # the k2 Submit. The deps=[a_tid] kwarg attaches the dep on
                     # Submit::deps_ which must survive the rebuild.
@@ -847,19 +1104,25 @@ class TestFlattenCallInScopeStmt:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -870,22 +1133,28 @@ class TestFlattenCallInScopeStmt:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     a: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), 1.0)
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(a, 3.0), 4.0)
-                return b
+                stored = pl.assemble(destination, b, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                     a: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, 1.0)
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.add(a, 3.0)
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v1, 4.0)
-                return b
+                stored = pl.assemble(destination, b, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -900,11 +1169,13 @@ class TestFlattenCallInScopeStmt:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
                 with pl.at(level=pl.Level.CORE_GROUP):
                     b: pl.Tensor[[64], pl.FP32] = pl.add(pl.exp(y), 3.0)
-                return pl.add(a, b)
+                stored = pl.assemble(destination, pl.add(a, b), [0])
+                return stored
 
         @pl.program
         class Expected:
@@ -913,6 +1184,7 @@ class TestFlattenCallInScopeStmt:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 a: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v0, 2.0)
@@ -920,7 +1192,8 @@ class TestFlattenCallInScopeStmt:
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.exp(y)
                     b: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v1, 3.0)
                 t__tmp_v2: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return t__tmp_v2
+                stored = pl.assemble(destination, t__tmp_v2, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -931,23 +1204,29 @@ class TestFlattenCallInScopeStmt:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for _i in pl.range(10):
                     with pl.at(level=pl.Level.CORE_GROUP):
                         result = pl.mul(pl.add(result, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = x
                 for _i in pl.range(10):
                     with pl.at(level=pl.Level.CORE_GROUP):
                         t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(result, 1.0)
                         result = pl.mul(t__tmp_v0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(passes.convert_to_ssa()(Before))
         ir.assert_structural_equal(After, NormalizeIR(passes.convert_to_ssa()(Expected)))
@@ -958,20 +1237,26 @@ class TestFlattenCallInScopeStmt:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(pl.exp(x), 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.exp(x)
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.add(t__tmp_v0, 1.0)
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v1, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -1000,19 +1285,25 @@ class TestFlattenCallInClusterScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster():
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(x, 1.0), 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster():
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v0, 2.0)
-                return result
+                stored = pl.assemble(destination, result, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -1125,10 +1416,10 @@ class TestFlattenCallInReturn:
 
 
 class TestFlattenCallInYield:
-    """Tests for flattening Call expressions that appear directly inside YieldStmt.
+    """Tests for flattening Call expressions that appear directly in yield values.
 
     Regression tests for issue #2229: `pl.yield_(some_call(...))` (no intermediate
-    variable) used to leave a YieldStmt-wrapped Call untouched. Passes that rewrite
+    variable) used to leave a yielded Call untouched. Passes that rewrite
     operations walk top-level AssignStmt/EvalStmt, so they silently skipped it — a
     `tensor.add` carried by a loop stayed `tensor.add` through
     ConvertTensorToTileOps while its operands became Tiles, and the tensor-level
@@ -1141,19 +1432,25 @@ class TestFlattenCallInYield:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for _i, (acc,) in pl.range(1, 4, init_values=(x,)):
                     total: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.add(acc, x))
-                return total
+                stored = pl.assemble(destination, total, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for _i, (acc,) in pl.range(1, 4, init_values=(x,)):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
                     total: pl.Tensor[[64], pl.FP32] = pl.yield_(t__tmp_v0)
-                return total
+                stored = pl.assemble(destination, total, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -1164,20 +1461,26 @@ class TestFlattenCallInYield:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for _i, (acc,) in pl.range(1, 4, init_values=(x,)):
                     total: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.mul(pl.add(acc, x), 2.0))
-                return total
+                stored = pl.assemble(destination, total, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for _i, (acc,) in pl.range(1, 4, init_values=(x,)):
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.mul(t__tmp_v0, 2.0)
                     total: pl.Tensor[[64], pl.FP32] = pl.yield_(t__tmp_v1)
-                return total
+                stored = pl.assemble(destination, total, [0])
+                return stored
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))
@@ -1189,19 +1492,26 @@ class TestFlattenCallInYield:
         class Before:
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if flag > 0:
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.add(x, 1.0))
                 else:
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.mul(x, 2.0))
-                return out
+                stored = pl.assemble(destination, out, [0])
+                return stored
 
         @pl.program
         class Expected:
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if flag > 0:
                     t__tmp_v0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
@@ -1209,7 +1519,38 @@ class TestFlattenCallInYield:
                 else:
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(t__tmp_v1)
-                return out
+                stored = pl.assemble(destination, out, [0])
+                return stored
+
+        After = passes.flatten_call_expr()(Before)
+        ir.assert_structural_equal(After, NormalizeIR(Expected))
+
+    def test_call_in_if_yield_stays_in_runtime_scope(self):
+        """The extracted tensor read must be in the C++ scope that declares its index."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, a: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        _result = pl.yield_(pl.tensor.read(a, [idx]))
+                else:
+                    _result = pl.yield_(pl.tensor.read(a, [0]))
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, a: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        t__tmp_v0 = pl.tensor.read(a, [idx])
+                        _result = pl.yield_(t__tmp_v0)
+                else:
+                    t__tmp_v1 = pl.tensor.read(a, [0])
+                    _result = pl.yield_(t__tmp_v1)
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))

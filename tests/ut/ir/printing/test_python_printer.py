@@ -78,7 +78,7 @@ def test_python_print_tensor_type_annotation():
     result = assign.as_python()
 
     assert "a:" in result or "a :" in result
-    assert "pl.Tensor[[64, 128], pl.FP32]" in result
+    assert "pl.Tensor[[pl.const(64, pl.INT32), pl.const(128, pl.INT32)], pl.FP32]" in result
 
 
 def test_python_print_function_with_annotations():
@@ -92,8 +92,7 @@ def test_python_print_function_with_annotations():
     add = ir.Add(x, y, dtype, span)
     z = ir.Var("z", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(z, add, span)
-    yield_stmt = ir.YieldStmt([z], span)
-    body = ir.SeqStmts([assign, yield_stmt], span)
+    body = ir.SeqStmts([assign, ir.ReturnStmt([z], span)], span)
 
     func = ir.Function("add_func", [x, y], [ir.ScalarType(dtype)], body, span)
     result = func.as_python()
@@ -146,7 +145,7 @@ def test_python_print_if_stmt_basic():
     c1 = ir.ConstInt(1, dtype, span)
     assign = ir.AssignStmt(y, c1, span)
 
-    if_stmt = ir.IfStmt(condition, assign, None, [], span)
+    if_stmt = ir.IfStmt(condition, ir.ControlFlowBody([assign], [], span), ir.ControlFlowBody(span), [], span)
     result = if_stmt.as_python()
 
     assert "if" in result
@@ -168,7 +167,7 @@ def test_python_print_for_stmt_basic():
     mul = ir.Mul(i, c2, dtype, span)
     assign = ir.AssignStmt(x, mul, span)
 
-    for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+    for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
     result = for_stmt.as_python()
 
     assert "for" in result
@@ -195,7 +194,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -208,7 +207,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -223,7 +222,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(2, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -237,7 +236,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(24, dtype, span),
         ir.ConstInt(3, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -259,7 +258,7 @@ def test_python_print_for_range_concise_with_var_bounds():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -274,7 +273,7 @@ def test_python_print_for_range_concise_with_var_bounds():
         ir.ConstInt(8, dtype, span),
         s,
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -296,7 +295,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(4, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Unroll,
@@ -310,7 +309,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(16, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Parallel,
@@ -324,7 +323,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(16, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Parallel,
@@ -448,30 +447,24 @@ def test_python_print_op_with_attributes():
     assert "b" in result
 
 
-def test_python_print_yield_stmt():
-    """Test yield statement printing."""
+def test_python_print_control_flow_body():
+    """Test printing a control-flow body with a yield operand."""
     span = ir.Span.unknown()
     dtype = DataType.INT64
     x = ir.Var("x", ir.ScalarType(dtype), span)
     y = ir.Var("y", ir.ScalarType(dtype), span)
 
-    # Yield with no values
-    yield_empty = ir.YieldStmt(span)
-    result = yield_empty.as_python()
-    assert "yield_" in result
-
-    # Yield with single value
-    yield_single = ir.YieldStmt([x], span)
-    result = yield_single.as_python()
-    assert "yield_" in result
-    assert "x" in result
-
-    # Yield with multiple values
-    yield_multi = ir.YieldStmt([x, y], span)
-    result = yield_multi.as_python()
-    assert "yield_" in result
-    assert "x" in result
-    assert "y" in result
+    cond = ir.ConstBool(True, span)
+    for values in ([], [x], [x, y]):
+        body = ir.ControlFlowBody([], list(values), span)
+        phis = [ir.Var(f"phi{i}", value.type, span) for i, value in enumerate(values)]
+        text = ir.IfStmt(cond, body, body, phis, span).as_python()
+        if values:
+            assert "yield_(" in text
+            for value in values:
+                assert value.name_hint in text
+        else:
+            assert "pass" in text
 
 
 def test_python_print_seq_stmts():
@@ -511,7 +504,7 @@ def test_python_print_tile_type():
     result = assign.as_python()
 
     assert "t:" in result
-    assert "pl.Tile[[16, 16], pl.FP16]" in result
+    assert "pl.Tile[[pl.const(16, pl.INT32), pl.const(16, pl.INT32)], pl.FP16]" in result
 
 
 def test_python_print_tile_type_prints_explicit_tile_memory_space():
@@ -524,7 +517,7 @@ def test_python_print_tile_type_prints_explicit_tile_memory_space():
 
     result = ir.python_print_type(tile_type)
 
-    assert 'pl.MemRef("mem_vec_0", 0, 512)' in result
+    assert 'pl.MemRef("mem_vec_0", pl.const(0, pl.INDEX), 512)' in result
     assert ", pl.Mem.Vec" in result
 
 
@@ -545,7 +538,7 @@ def test_python_print_tile_type_explicit_layout_default_omits_implicit():
 
     result = python_print(acc)
 
-    assert result == "pl.Tile[[128, 128], pl.FP32, pl.Mem.Acc]"
+    assert result == "pl.Tile[[pl.const(128, pl.INT32), pl.const(128, pl.INT32)], pl.FP32, pl.Mem.Acc]"
     assert "TileView" not in result
 
 
@@ -561,7 +554,7 @@ def test_python_print_tile_type_explicit_layout_resolves_acc():
     result = python_print(acc, explicit_layout=True)
 
     assert result == (
-        "pl.Tile[[128, 128], pl.FP32, pl.Mem.Acc, "
+        "pl.Tile[[pl.const(128, pl.INT32), pl.const(128, pl.INT32)], pl.FP32, pl.Mem.Acc, "
         "pl.TileView(blayout=pl.TileLayout.col_major, "
         "slayout=pl.TileLayout.row_major, fractal=1024)]"
     )
@@ -599,7 +592,10 @@ def test_python_print_tile_type_explicit_layout_roundtrips_to_canonical():
 
     # The explicit view matched the implicit Acc view -> canonicalized to nullopt.
     assert reconstructed.tile_view is None
-    assert python_print(reconstructed) == "pl.Tile[[128, 128], pl.FP32, pl.Mem.Acc]"
+    assert (
+        python_print(reconstructed)
+        == "pl.Tile[[pl.const(128, pl.INT32), pl.const(128, pl.INT32)], pl.FP32, pl.Mem.Acc]"
+    )
 
 
 def test_python_print_distributed_tensor_preserves_window_reference():
@@ -698,13 +694,12 @@ def test_python_print_complex_nested_function():
     update_sum = ir.AssignStmt(sum_var, add_expr, span)
 
     # For loop
-    for_stmt = ir.ForStmt(i, start, n, step, [], update_sum, [], span)
+    for_stmt = ir.ForStmt(i, start, n, step, [], ir.ControlFlowBody([update_sum], [], span), [], span)
 
     # Yield sum
-    yield_stmt = ir.YieldStmt([sum_var], span)
 
     # Function body
-    body = ir.SeqStmts([init_sum, for_stmt, yield_stmt], span)
+    body = ir.SeqStmts([init_sum, for_stmt, ir.ReturnStmt([sum_var], span)], span)
     func = ir.Function("loop_sum", [n], [ir.ScalarType(dtype)], body, span)
 
     result = func.as_python()
@@ -946,7 +941,7 @@ def test_python_print_while_stmt_natural():
     add = ir.Add(x, one, dtype, span)
     assign = ir.AssignStmt(x, add, span)
 
-    while_stmt = ir.WhileStmt(condition, [], assign, [], span)
+    while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
     result = while_stmt.as_python()
 
     assert "while" in result
@@ -971,12 +966,12 @@ def test_python_print_while_stmt_ssa_single_iter_arg():
     # Body: yield x + 1
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     # Return var
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax with pl.while_()
@@ -1009,13 +1004,13 @@ def test_python_print_while_stmt_ssa_multiple_iter_args():
     two = ir.ConstInt(2, dtype, span)
     x_add = ir.Add(x_iter, one, dtype, span)
     y_mul = ir.Mul(y_iter, two, dtype, span)
-    yield_stmt = ir.YieldStmt([x_add, y_mul], span)
+    body = ir.ControlFlowBody([], [x_add, y_mul], span, span)
 
     # Return vars
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
     y_final = ir.Var("y_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], yield_stmt, [x_final, y_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], body, [x_final, y_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax
@@ -1046,11 +1041,11 @@ def test_python_print_while_stmt_with_complex_condition():
     # Body
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     assert "pl.while_" in result
@@ -1073,7 +1068,7 @@ def test_python_print_nested_while_loops():
     inner_condition = ir.Lt(y_iter, three, dtype, span)
     one = ir.ConstInt(1, dtype, span)
     y_add = ir.Add(y_iter, one, dtype, span)
-    inner_yield = ir.YieldStmt([y_add], span)
+    inner_yield = ir.ControlFlowBody([], [y_add], span, span)
     y_final = ir.Var("y_final", ir.ScalarType(dtype), span)
     inner_while = ir.WhileStmt(inner_condition, [y_iter], inner_yield, [y_final], span)
 
@@ -1084,7 +1079,7 @@ def test_python_print_nested_while_loops():
     outer_condition = ir.Lt(x_iter, ten, dtype, span)
     # Outer body contains inner while and yield
     x_add = ir.Add(x_iter, one, dtype, span)
-    outer_body = ir.SeqStmts([inner_while, ir.YieldStmt([x_add], span)], span)
+    outer_body = ir.ControlFlowBody([inner_while], [x_add], span, span)
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
     outer_while = ir.WhileStmt(outer_condition, [x_iter], outer_body, [x_final], span)
 
@@ -1108,7 +1103,7 @@ def test_python_print_program_preserves_function_type():
     tensor_type = ir.TensorType([dim, dim], DataType.FP32)
 
     x = ir.Var("x", tensor_type, span)
-    yield_stmt = ir.YieldStmt([x], span)
+    yield_stmt = ir.ReturnStmt([x], span)
 
     # Create function with InCore type
     func = ir.Function("test_func", [x], [tensor_type], yield_stmt, span, type=ir.FunctionType.InCore)
@@ -1129,7 +1124,7 @@ def test_python_print_program_opaque_function_type():
     span = ir.Span.unknown()
     dtype = DataType.INT64
     x = ir.Var("x", ir.ScalarType(dtype), span)
-    yield_stmt = ir.YieldStmt([x], span)
+    yield_stmt = ir.ReturnStmt([x], span)
 
     # Create function with default Opaque type
     func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], yield_stmt, span)
@@ -1174,8 +1169,8 @@ def test_python_print_const_float_default_dtype():
     assert result == "1.0"
 
 
-def test_python_print_tensor_shape_dims_always_bare():
-    """Test that tensor shape dimensions always print as bare integers."""
+def test_python_print_tensor_shape_dims_preserve_dtype():
+    """Test that tensor shape dimensions retain their integer dtype."""
     span = ir.Span.unknown()
     # Use INT32 (non-default) dtype for shape dims
     dim1 = ir.ConstInt(64, DataType.INT32, span)
@@ -1183,19 +1178,19 @@ def test_python_print_tensor_shape_dims_always_bare():
     tensor_type = ir.TensorType([dim1, dim2], DataType.FP32)
 
     result = ir.python_print_type(tensor_type)
-    # Shape dims should be bare integers, NOT pl.const(...)
-    assert "pl.Tensor[[64, 128], pl.FP32]" == result
+    # Non-INDEX shape dimensions need explicit dtype annotations
+    assert "pl.Tensor[[pl.const(64, pl.INT32), pl.const(128, pl.INT32)], pl.FP32]" == result
 
 
-def test_python_print_tile_shape_dims_always_bare():
-    """Test that tile shape dimensions always print as bare integers."""
+def test_python_print_tile_shape_dims_preserve_dtype():
+    """Test that tile shape dimensions retain their integer dtype."""
     span = ir.Span.unknown()
     dim1 = ir.ConstInt(16, DataType.INT32, span)
     dim2 = ir.ConstInt(16, DataType.INT32, span)
     tile_type = ir.TileType([dim1, dim2], DataType.FP16)
 
     result = ir.python_print_type(tile_type)
-    assert "pl.Tile[[16, 16], pl.FP16]" == result
+    assert "pl.Tile[[pl.const(16, pl.INT32), pl.const(16, pl.INT32)], pl.FP16]" == result
 
 
 def test_python_print_concise_assignment():
@@ -1223,8 +1218,7 @@ def test_python_print_concise_preserves_function_signature():
     add = ir.Add(x, y, dtype, span)
     z = ir.Var("z", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(z, add, span)
-    yield_stmt = ir.YieldStmt([z], span)
-    body = ir.SeqStmts([assign, yield_stmt], span)
+    body = ir.SeqStmts([assign, ir.ReturnStmt([z], span)], span)
 
     func = ir.Function("add_func", [x, y], [ir.ScalarType(dtype)], body, span)
     result = func.as_python(concise=True)
@@ -1250,10 +1244,10 @@ def test_python_print_concise_yield_assignment():
     condition = ir.Lt(x_iter, ten, dtype, span)
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 
     verbose_result = while_stmt.as_python()
     concise_result = while_stmt.as_python(concise=True)
@@ -1310,7 +1304,7 @@ def test_python_print_distinct_iter_args_same_name_hint_disambiguated():
         acc = ir.IterArg("acc", scalar_ty, ir.ConstInt(0, dtype, span), span)
         loop_var = ir.Var(loop_name, scalar_ty, span)
         rv = ir.Var(rv_name, scalar_ty, span)
-        body = ir.YieldStmt([ir.Add(acc, one, dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(acc, one, dtype, span)], span, span)
         for_stmt = ir.ForStmt(
             loop_var,
             ir.ConstInt(0, dtype, span),
@@ -1355,7 +1349,7 @@ def test_python_print_distinct_iter_args_disambiguated_at_stmt_root():
         acc = ir.IterArg("acc", scalar_ty, ir.ConstInt(0, dtype, span), span)
         loop_var = ir.Var(loop_name, scalar_ty, span)
         rv = ir.Var(rv_name, scalar_ty, span)
-        body = ir.YieldStmt([ir.Add(acc, one, dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(acc, one, dtype, span)], span, span)
         return ir.ForStmt(
             loop_var,
             ir.ConstInt(0, dtype, span),
@@ -1395,7 +1389,7 @@ def test_python_print_dangling_iter_arg_use_disambiguated():
     # pointer-identity bug surfaced as a dangling use.
     loop_var = ir.Var("i", scalar_ty, span)
     rv = ir.Var("acc_final", scalar_ty, span)
-    body = ir.YieldStmt([ir.Add(stale_acc, one, dtype, span)], span)
+    body = ir.ControlFlowBody([], [ir.Add(stale_acc, one, dtype, span)], span, span)
     for_stmt = ir.ForStmt(
         loop_var,
         ir.ConstInt(0, dtype, span),
@@ -1567,8 +1561,183 @@ def test_composite_shape_dim_roundtrips(dim_factory):
     prog = _make_program_with_shape_dim(dim_factory(m, span))
     printed = python_print(prog, format=False)
     reparsed = pl.parse(printed)
-    ir.assert_structural_equal(prog, reparsed)
+    ir.assert_structural_equal(prog, reparsed, enable_auto_mapping=True)
     # Printing must also be a fixed point.
+    assert python_print(reparsed, format=False) == printed
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unallocated_tensor_dim_binding_roundtrips(nested):
+    """Inlining may retain a dim call that the authoring parser normally folds."""
+    span = ir.Span.unknown()
+    extent = ir.Var("T", ir.ScalarType(DataType.INDEX), span)
+    x = ir.Var("x", ir.TensorType([extent, ir.ConstInt(32, DataType.INDEX, span)], DataType.FP32), span)
+    size = ir.Var("size", ir.ScalarType(DataType.INDEX), span)
+    dim = ir.Call(
+        ir.get_op("tensor.dim"),
+        [x, ir.ConstInt(0, DataType.INDEX, span)],
+        {},
+        {},
+        size.type,
+        span,
+    )
+    value = ir.Add(dim, ir.ConstInt(1, DataType.INDEX, span), DataType.INDEX, span) if nested else dim
+    function = ir.Function(
+        "main",
+        [x],
+        [size.type],
+        ir.SeqStmts([ir.AssignStmt(size, value, span), ir.ReturnStmt([size], span)], span),
+        span,
+        ir.FunctionType.Orchestration,
+    )
+    original = ir.Program([function], "DimBinding", span)
+    restored = pl.parse(python_print(original, format=False))
+    ir.assert_structural_equal(original, restored)
+    assert ir.structural_hash(original) == ir.structural_hash(restored)
+
+
+@pytest.mark.parametrize("prefix", ["pl", "custom"])
+@pytest.mark.parametrize("dtype", [DataType.INDEX, DataType.INT64])
+@pytest.mark.parametrize("composite", [False, True])
+@pytest.mark.parametrize("shape_position", ["parameter", "local"])
+def test_recorded_call_shape_dim_roundtrips(prefix, dtype, composite, shape_position):
+    """Storage operands select recorded calls even inside shape annotations."""
+    span = ir.Span.unknown()
+    storage = ir.MemRef("storage", 0, 1024, span)
+    x = ir.Var("x", ir.TensorType([8, 32], DataType.FP32, storage), span)
+    # INT64 deliberately differs from tensor.dim's inferred INDEX type: a
+    # recorded call must keep its saved type and metadata, without inference.
+    dim_call = ir.Call(
+        ir.get_op("tensor.dim"),
+        [x, ir.ConstInt(0, DataType.INDEX, span)],
+        {},
+        {"saved": True},
+        ir.ScalarType(dtype),
+        span,
+    )
+    dim = ir.Mul(dim_call, ir.ConstInt(2, dtype, span), dtype, span) if composite else dim_call
+    trailing = ir.ConstInt(16 if composite else 32, DataType.INDEX, span)
+    result_type = ir.TensorType([dim, trailing], DataType.FP32, storage)
+    y = ir.Var("y", result_type, span)
+    params = [x, y] if shape_position == "parameter" else [x]
+    stmts: list[ir.Stmt] = []
+    if shape_position == "local":
+        reshape = ir.Call(
+            ir.get_op("tensor.reshape"),
+            [x, ir.MakeTuple([dim, trailing], span)],
+            {},
+            {},
+            result_type,
+            span,
+        )
+        stmts.append(ir.AssignStmt(y, reshape, span))
+    stmts.append(ir.ReturnStmt([y], span))
+    body = ir.SeqStmts(stmts, span) if len(stmts) > 1 else stmts[0]
+    func = ir.Function("main", params, [result_type], body, span, ir.FunctionType.InCore)
+    program = ir.Program([func], "RecordedShapeDim", span)
+
+    canonical = python_print(program, format=False)
+    # Exercise the marker's configurable prefix independently of decorator
+    # syntax, whose function-type enum uses the canonical pl qualifier.
+    printed = canonical.replace("pl._dump.call(", f"{prefix}._dump.call(")
+    if prefix != "pl":
+        printed = f"import pypto.language as {prefix}\n{printed}"
+    assert f'{prefix}._dump.call("tensor.dim"' in printed
+    reparsed = pl.parse(printed)
+    assert isinstance(reparsed, ir.Program)
+    ir.verify_structural_bindings(reparsed)
+    ir.assert_structural_equal(program, reparsed)
+    assert ir.structural_hash(program) == ir.structural_hash(reparsed)
+    assert python_print(reparsed, format=False) == canonical
+
+    restored_func = next(iter(reparsed.functions.values()))
+    restored_type = restored_func.return_types[0]
+    assert isinstance(restored_type, ir.TensorType)
+    restored_dim = restored_type.shape[0]
+    if composite:
+        assert isinstance(restored_dim, ir.Mul)
+        assert isinstance(restored_dim.right, ir.ConstInt)
+        assert restored_dim.right.value == 2
+        assert restored_dim.right.dtype == dtype
+        restored_dim = restored_dim.left
+    assert isinstance(restored_dim, ir.Call)
+    assert restored_dim.op.name == ir.get_op("tensor.dim").name
+    assert isinstance(restored_dim.type, ir.ScalarType)
+    assert restored_dim.type.dtype == dtype
+    assert restored_dim.args[0] is restored_func.params[0]
+    assert restored_dim.attrs == {"saved": True}
+    source_type = restored_func.params[0].type
+    assert isinstance(source_type, ir.TensorType)
+    assert source_type.memref is not None
+    assert restored_type.memref is not None
+    assert restored_type.memref.base_ is source_type.memref.base_
+
+
+@pytest.mark.parametrize("operand_scope", ["parameter", "local"])
+@pytest.mark.parametrize("composite", [False, True])
+def test_recorded_shape_call_preserves_renamed_operand(operand_scope, composite):
+    """A shape call must keep the second x binding after name disambiguation."""
+    span = ir.Span.unknown()
+    storage = ir.MemRef("storage", 0, 1024, span)
+    first = ir.Var("x", ir.TensorType([8, 32], DataType.FP32, storage), span)
+    operand = ir.Var("x", ir.TensorType([16, 16], DataType.FP32, storage), span)
+    params = [first]
+    stmts: list[ir.Stmt] = []
+    if operand_scope == "parameter":
+        params.append(operand)
+    else:
+        shape = ir.MakeTuple([ir.ConstInt(16, DataType.INDEX, span)] * 2, span)
+        value = ir.Call(ir.get_op("tensor.reshape"), [first, shape], {}, {}, operand.type, span)
+        stmts.append(ir.AssignStmt(operand, value, span))
+    dim = ir.Call(
+        ir.get_op("tensor.dim"),
+        [operand, ir.ConstInt(0, DataType.INDEX, span)],
+        {},
+        {},
+        ir.ScalarType(DataType.INDEX),
+        span,
+    )
+    shape_dim = ir.Mul(dim, ir.ConstInt(2, DataType.INDEX, span), DataType.INDEX, span) if composite else dim
+    trailing = ir.ConstInt(8 if composite else 16, DataType.INDEX, span)
+    result_type = ir.TensorType([shape_dim, trailing], DataType.FP32, storage)
+    result = ir.Var("result", result_type, span)
+    if operand_scope == "parameter":
+        params.append(result)
+    else:
+        shape = ir.MakeTuple([shape_dim, trailing], span)
+        value = ir.Call(ir.get_op("tensor.reshape"), [operand, shape], {}, {}, result_type, span)
+        stmts.append(ir.AssignStmt(result, value, span))
+    stmts.append(ir.ReturnStmt([result], span))
+    body = ir.SeqStmts(stmts, span) if len(stmts) > 1 else stmts[0]
+    func = ir.Function("main", params, [], body, span, ir.FunctionType.InCore)
+    program = ir.Program([func], "RenamedShapeOperand", span)
+    ir.verify_structural_bindings(program)
+
+    printed = python_print(program, format=False)
+    reparsed = pl.parse(printed)
+    assert isinstance(reparsed, ir.Program)
+    restored = next(iter(reparsed.functions.values()))
+    if operand_scope == "parameter":
+        restored_operand = restored.params[1]
+        restored_result = restored.params[2]
+    else:
+        assert isinstance(restored.body, ir.SeqStmts)
+        assignments = [stmt for stmt in restored.body.stmts if isinstance(stmt, ir.AssignStmt)]
+        restored_operand, restored_result = (stmt.var for stmt in assignments)
+    restored_type = restored_result.type
+    assert isinstance(restored_type, ir.TensorType)
+    restored_dim = restored_type.shape[0]
+    if composite:
+        assert isinstance(restored_dim, ir.Mul)
+        restored_dim = restored_dim.left
+    assert isinstance(restored_dim, ir.Call)
+    # Both bindings are in scope: checking only parse success or scope validity
+    # misses a call silently rebound to the first x (extent 8 instead of 16).
+    assert restored_dim.args[0] is restored_operand
+    assert restored_dim.args[0] is not restored.params[0]
+    ir.verify_structural_bindings(reparsed)
+    ir.assert_structural_equal(program, reparsed)
+    assert ir.structural_hash(program) == ir.structural_hash(reparsed)
     assert python_print(reparsed, format=False) == printed
 
 
@@ -1608,8 +1777,8 @@ def test_generic_attr_in_attrs_dict_roundtrips():
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(
+        ):
+            _r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(
                 a,
                 b,
                 attrs={
@@ -1617,7 +1786,6 @@ def test_generic_attr_in_attrs_dict_roundtrips():
                     "arg_direction_overrides": [1],
                 },
             )
-            return r
 
     printed = python_print(Prog)
     assert "arg_direction_overrides" in printed, printed
@@ -1662,9 +1830,8 @@ def test_generic_empty_vector_attr_roundtrips():
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(a, b, attrs={"arg_direction_overrides": []})
-            return r
+        ):
+            _r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(a, b, attrs={"arg_direction_overrides": []})
 
     reparsed = pl.parse_program(python_print(Prog))
     ir.assert_structural_equal(Prog, reparsed)
@@ -1819,6 +1986,39 @@ def test_acc_init_cond_print_parse_roundtrip():
     assert python_print(reparsed, format=False) == printed
 
 
+@pytest.mark.parametrize("phase", ["Partial", "Final"])
+def test_matmul_acc_phase_print_parse_roundtrip(phase):
+    """Explicit tile printing preserves phase without widening the tensor API."""
+    source = textwrap.dedent(f"""\
+        @pl.program
+        class PhasedMatmul:
+            @pl.function(type=pl.FunctionType.InCore)
+            def base(
+                self,
+                lhs: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat],
+                rhs: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat],
+            ) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc]:
+                return pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.{phase})
+
+            @pl.function(type=pl.FunctionType.InCore)
+            def acc(
+                self,
+                acc: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
+                lhs: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat],
+                rhs: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat],
+                k0: pl.Scalar[pl.INDEX],
+            ) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc]:
+                return pl.tile.matmul_acc(acc, lhs, rhs, k0 == 0, acc_phase=pl.AccPhase.{phase})
+    """)
+    program = pl.parse_program(source)
+    printed = python_print(program, format=False)
+    assert f"pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.{phase})" in printed
+    assert f"pl.tile.matmul_acc(acc, lhs, rhs, k0 == 0, acc_phase=pl.AccPhase.{phase})" in printed
+    reparsed = pl.parse_program(printed)
+    ir.assert_structural_equal(program, reparsed)
+    assert python_print(reparsed, format=False) == printed
+
+
 def test_full_special_case_preserves_serialized_attrs():
     """Special full-call printing must not drop pipeline membership."""
     source = textwrap.dedent("""\
@@ -1886,7 +2086,7 @@ def test_keyword_named_tile_op_round_trips(dsl_name):
             self,
             a: pl.Tensor[[128, 128], pl.INT32],
             b: pl.Tensor[[128, 128], pl.INT32],
-            output: pl.Tensor[[128, 128], pl.INT32],
+            output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
         ) -> pl.Tensor[[128, 128], pl.INT32]:
             tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
             tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -1910,10 +2110,11 @@ def test_keyword_named_tensor_op_round_trips(dsl_name):
             self,
             x: pl.Tensor[[128, 128], pl.INT16],
             mask: pl.Tensor[[128, 128], pl.INT16],
+            destination: pl.Out[pl.Tensor[[128, 128], pl.INT16]],
         ) -> pl.Tensor[[128, 128], pl.INT16]:
             masked: pl.Tensor[[128, 128], pl.INT16] = pl.tensor.and_(x, mask)
             merged: pl.Tensor[[128, 128], pl.INT16] = pl.tensor.or_(masked, mask)
-            return pl.tensor.not_(merged)
+            return pl.assemble(destination, pl.tensor.not_(merged), [0, 0])
 
     printed = python_print(Program, format=False)
     assert f"pl.tensor.{dsl_name}(" in printed
@@ -2118,3 +2319,57 @@ def test_dep_edge_attrs_are_rejected_outside_task_dummy():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_loop_result_storage_annotations_roundtrip(multiple):
+    """Result storage is independent of both initializer and yielded value types."""
+    result_type = 'pl.Tensor[[4], pl.FP32, pl.MemRef("result", 16, 16)]'
+    initial_type = 'pl.Tensor[[4], pl.FP32, pl.MemRef("initial", 0, 16)]'
+    yield_line = (
+        f"x, y = pl._dump.yield_(a, b, types=[{result_type}, {initial_type}])"
+        if multiple
+        else f"x: {result_type} = pl.yield_(a)"
+    )
+    variables = "a, b" if multiple else "a,"
+    seeds = "seed, seed" if multiple else "seed,"
+    source = f"""@pl.program
+class Example:
+    @pl.function
+    def main(self, seed: {initial_type}):
+        for i, ({variables}) in pl.range(2, init_values=({seeds})):
+            {yield_line}
+        return x
+"""
+    program = pl.parse_program(source)
+    function = next(iter(program.functions.values()))
+    assert isinstance(function.body, ir.SeqStmts)
+    loop = function.body.stmts[0]
+    assert isinstance(loop, ir.ForStmt)
+    result_descriptor = loop.return_vars[0].type
+    assert isinstance(result_descriptor, ir.TensorType) and result_descriptor.memref is not None
+    assert isinstance(result_descriptor.memref.byte_offset_, ir.ConstInt)
+    assert result_descriptor.memref.byte_offset_.value == 16
+    if multiple:
+        second_type = loop.return_vars[1].type
+        assert isinstance(second_type, ir.TensorType) and second_type.memref is not None
+        assert isinstance(second_type.memref.byte_offset_, ir.ConstInt)
+        assert second_type.memref.byte_offset_.value == 0
+    printed = ir.python_print(program)
+    reparsed = pl.parse_program(printed)
+    ir.assert_structural_equal(program, reparsed)
+    assert ir.structural_hash(program) == ir.structural_hash(reparsed)
+
+
+@pytest.mark.parametrize("types", ["[]", "[pl.FP32]", "pl.FP32"])
+def test_multi_result_dump_yield_rejects_wrong_type_count(types):
+    source = f"""@pl.program
+class Example:
+    @pl.function
+    def main(self, seed: pl.Tensor[[4], pl.FP32]):
+        for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+            x, y = pl._dump.yield_(a, b, types={types})
+        return x
+"""
+    with pytest.raises(ParserSyntaxError, match="types must match the number of results"):
+        pl.parse_program(source)

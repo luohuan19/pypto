@@ -35,7 +35,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.models.paged_attention import (
+from examples.models.paged_attention.basic import (
     build_paged_attention_program,
     build_paged_attention_unaligned_program,
     kernel_online_update,
@@ -330,8 +330,8 @@ class OnlineUpdateTestCase(PTOTestCase):
     """Unified test case for online_update kernel.
 
     is_first and is_last are typed pl.Scalar[pl.BOOL] in the InCore function
-    signature, but read from the config tensor as pl.Scalar[pl.INT64] in the
-    Orchestration function.  The kernel handles all four flag combinations:
+    signature. The Orchestration function converts the INT64 config entries
+    into BOOL values before the call.  The kernel handles all four flag combinations:
 
       - is_first=1, is_last=1: copy mij->mi, lij->li, oi_new->oi; dst=oi_new/lij
       - is_first=1, is_last=0: copy mij->mi, lij->li, oi_new->oi; dst unchanged
@@ -406,8 +406,8 @@ class OnlineUpdateTestCase(PTOTestCase):
                 pl.Tensor[[16, 128], pl.FP32],
             ]:
                 # Read is_first and is_last from config tensor
-                is_first: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
-                is_last: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
+                is_first: pl.Scalar[pl.BOOL] = pl.tensor.read(config, [0]) != 0
+                is_last: pl.Scalar[pl.BOOL] = pl.tensor.read(config, [1]) != 0
                 mi, li, oi, dst = kernel_online_update(mij, lij, oi_new, mi, li, oi, dst, is_first, is_last)
                 return mi, li, oi, dst
 
@@ -464,7 +464,7 @@ class OnlineUpdateTestCase(PTOTestCase):
 class PagedAttentionTestCase(PTOTestCase):
     """Test case for paged attention using build_paged_attention_program.
 
-    Delegates program construction to paged_attention_example.py so that the ST
+    Delegates program construction to examples/models/paged_attention/01_basic.py so that the ST
     always exercises the same program definition as the example.
 
     Tensor layout (all 2D, flattened):
@@ -525,8 +525,8 @@ class PagedAttentionTestCase(PTOTestCase):
             TensorSpec("value_cache", [total_pool_rows, D], DataType.BF16, init_value=torch.randn),
             TensorSpec("block_table", [B * max_blocks], DataType.INT32, init_value=make_block_table),
             TensorSpec("context_lens", [B], DataType.INT32, init_value=context_lens),
-            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
             TensorSpec("config", [7], DataType.INT64, init_value=config),
+            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:
@@ -657,8 +657,8 @@ class UnalignedPagedAttentionTestCase(PTOTestCase):
             TensorSpec("value_cache", [total_pool_rows, D], DataType.BF16, init_value=torch.randn),
             TensorSpec("block_table", [B * max_blocks], DataType.INT32, init_value=make_block_table),
             TensorSpec("context_lens", [B], DataType.INT32, init_value=context_lens),
-            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
             TensorSpec("config", [7], DataType.INT64, init_value=config),
+            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:

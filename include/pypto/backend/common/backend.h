@@ -18,16 +18,23 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <typeindex>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/capability.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/common.h"
 #include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
+#include "pypto/sync/isa_macro_resources.h"
 
 namespace pypto {
 
@@ -36,7 +43,16 @@ namespace codegen {
 class CodegenBase;
 }  // namespace codegen
 
+namespace sync {
+class ResourceCatalog;
+}
+
 namespace ir {
+class PassPipeline;
+class Function;
+using FunctionPtr = std::shared_ptr<const Function>;
+class Stmt;
+using StmtPtr = std::shared_ptr<const Stmt>;
 class Call;
 using CallPtr = std::shared_ptr<const Call>;
 }  // namespace ir
@@ -45,15 +61,7 @@ namespace backend {
 
 // Forward declarations
 class Backend;
-class BackendHandler;
-
-/**
- * @brief Backend type identifier for selecting backend instance
- */
-enum class BackendType {
-  Ascend910B,  ///< 910B backend (PTO assembly codegen)
-  Ascend950    ///< 950 PTO backend
-};
+struct BackendLoweringOptions;
 
 /**
  * @brief Get the singleton backend instance for the given type
@@ -63,14 +71,16 @@ enum class BackendType {
  */
 const Backend* GetBackendInstance(BackendType type);
 
+/// Built-in targets in ascending backend type order.
+[[nodiscard]] const std::vector<const Backend*>& GetBuiltInBackends();
+
 /**
  * @brief Convert BackendType enum to a human-readable string.
  *
- * Used in error messages and logging. Adding a new BackendType requires
- * updating this function so diagnostics stay readable.
+ * Uses the display name registered with the singleton.
  *
  * @param type Backend type
- * @return Display name (e.g. "Ascend910B", "Ascend950")
+ * @return Display name
  */
 std::string BackendTypeToString(BackendType type);
 
@@ -119,6 +129,15 @@ class BackendOpRegistryEntry {
    */
   BackendOpRegistryEntry& f_infer_pipe(BackendPipeInferFunc func);
 
+  /// Register final target validation; omitted callbacks retain legacy checks.
+  BackendOpRegistryEntry& f_validate(BackendOpValidateFunc func);
+
+  BackendOpRegistryEntry& f_check_support(BackendOpSupportFunc func);
+  BackendOpRegistryEntry& f_alias_rule(BackendOpAliasRuleFunc func);
+
+  /// Register a pure query for compiler-created scratch, independent of codegen.
+  BackendOpRegistryEntry& f_plan_scratch(BackendScratchPlanFunc func);
+
   /**
    * @brief Constrain a specific input tile layout for this backend op
    *
@@ -156,6 +175,10 @@ class BackendOpRegistryEntry {
   std::optional<BackendCodegenFunc> codegen_func_;
   std::optional<BackendPipeInferFunc> infer_pipe_func_;
   std::optional<BackendTileLayoutSpec> tile_layout_spec_;
+  std::optional<BackendOpValidateFunc> validate_func_;
+  std::optional<BackendScratchPlanFunc> scratch_plan_func_;
+  std::optional<BackendOpSupportFunc> check_support_func_;
+  std::optional<BackendOpAliasRuleFunc> alias_rule_func_;
 };
 
 // Macro for registering backend operators with fluent interface
@@ -176,12 +199,16 @@ class Backend {
    * @brief Backend operator information
    *
    * Stores backend-specific operator metadata including code generation
-   * function and optional per-call pipe inference function.
+   * function and optional pipe inference, layout, validation, and scratch rules.
    */
   struct BackendOpInfo {
     BackendCodegenFunc codegen_func;
     std::optional<BackendPipeInferFunc> infer_pipe_func;
     std::optional<BackendTileLayoutSpec> tile_layout_spec;
+    std::optional<BackendOpValidateFunc> validate_func;
+    std::optional<BackendScratchPlanFunc> scratch_plan_func;
+    std::optional<BackendOpSupportFunc> check_support_func;
+    std::optional<BackendOpAliasRuleFunc> alias_rule_func;
   };
 
   virtual ~Backend() = default;
@@ -210,10 +237,19 @@ class Backend {
    * @param op_name Operator name
    * @param func Code generation function
    * @param infer_pipe_func Optional per-call pipe inference function
+   * @param tile_layout_spec Optional input/output layout constraints
+   * @param validate_func Optional final target validator
+   * @param scratch_plan_func Optional compiler scratch synthesis query
+   * @param check_support_func Optional call-specific support query
+   * @param alias_rule_func Optional call-specific output alias constraints
    */
   void FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                               std::optional<BackendPipeInferFunc> infer_pipe_func = std::nullopt,
-                              std::optional<BackendTileLayoutSpec> tile_layout_spec = std::nullopt);
+                              std::optional<BackendTileLayoutSpec> tile_layout_spec = std::nullopt,
+                              std::optional<BackendOpValidateFunc> validate_func = std::nullopt,
+                              std::optional<BackendScratchPlanFunc> scratch_plan_func = std::nullopt,
+                              std::optional<BackendOpSupportFunc> check_support_func = std::nullopt,
+                              std::optional<BackendOpAliasRuleFunc> alias_rule_func = std::nullopt);
 
   /**
    * @brief Infer pipeline type for a specific call
@@ -242,6 +278,39 @@ class Backend {
    * @return Pointer to operator info, or nullptr if not registered
    */
   [[nodiscard]] const BackendOpInfo* GetOpInfo(const std::string& op_name) const;
+
+  /// A name queries registration. A call additionally checks the registered operand rule.
+  [[nodiscard]] virtual std::vector<BackendCapability> GetCapabilities() const { return {}; }
+  [[nodiscard]] bool HasCapability(std::string_view capability_id) const;
+  void RegisterOpSupportRule(const std::string& op_name, BackendOpSupportFunc func);
+  [[nodiscard]] virtual OpSupportResult CheckTypeSupport(const ir::TypePtr&, bool) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+  [[nodiscard]] virtual OpSupportResult CheckStmtSupport(const ir::StmtPtr&, bool) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+  [[nodiscard]] virtual OpSupportResult CheckFunctionSupport(const ir::FunctionPtr&) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+
+  [[nodiscard]] OpSupportResult CheckOpSupport(const std::string& op_name) const;
+  [[nodiscard]] OpSupportResult CheckOpSupport(const ir::CallPtr& call) const;
+  [[nodiscard]] std::optional<OpAliasRule> GetOpAliasRule(const ir::CallPtr& call) const;
+
+  /// Query this backend's registered scratch rule without reading global target
+  /// state. An unregistered op is an error; nullopt means a registered op has
+  /// not supplied a rule, never "no scratch required" or "all inputs legal".
+  [[nodiscard]] std::optional<OpScratchPlan> PlanOpScratch(const std::string& op_name,
+                                                           const OpScratchRequest& request) const;
+
+  /// Look up a qualified ISA macro's signal occupancy independently of PyPTO lowering coverage.
+  /// The symbolic claims still require invocation binding. Missing names return nullopt, which does
+  /// not certify unknown external implementations as signal-free.
+  [[nodiscard]] virtual std::optional<sync::IsaMacroResources> FindIsaMacroResources(
+      const std::string& name) const;
+
+  /// Sorted snapshot of registered ISA macros with nonempty signal claims for this target.
+  [[nodiscard]] virtual std::vector<std::string> GetIsaMacroNames() const;
 
   /**
    * @brief List the operators actually registered for this backend, sorted by name.
@@ -302,7 +371,7 @@ class Backend {
    * @brief Total physical core count of a given core type across the whole SoC.
    *
    * Sums the per-cluster core counts of the requested type, weighted by cluster
-   * and die multiplicities (e.g. Ascend910B: 48 VECTOR / 24 CUBE cores).
+   * and die multiplicities.
    *
    * @param core_type Core type to count (VECTOR / CUBE)
    * @return Number of physical cores of that type (0 if none)
@@ -336,24 +405,30 @@ class Backend {
   /**
    * @brief Get backend type name for serialization
    *
-   * @return Backend type name (e.g., "910B", "950")
+   * @return Backend type name
    */
   [[nodiscard]] virtual std::string GetTypeName() const = 0;
 
-  /**
-   * @brief Get the per-backend behaviour dispatch handler.
-   *
-   * Returns the backend-owned BackendHandler singleton that encapsulates every
-   * behavioural difference between backends (codegen target arch, runtime API
-   * names, pass-level workaround toggles, cross-core layout rules...).
-   *
-   * Passes should prefer the convenience accessor
-   * `ir::PassContext::Current()->GetBackendHandler()`.
-   * Codegen objects that already hold a Backend* may call this directly.
-   *
-   * @return Pointer to the handler singleton (never null).
-   */
-  [[nodiscard]] virtual const BackendHandler* GetHandler() const = 0;
+  /// Get the architecture family identifier shared by related backends.
+  [[nodiscard]] virtual std::string GetArchFamily() const = 0;
+
+  /// Return the registered extension of this type, or nullptr if it is absent.
+  template <typename ExtT>
+  [[nodiscard]] const ExtT* GetExtension() const {
+    return static_cast<const ExtT*>(GetExtensionRaw(std::type_index(typeid(ExtT))));
+  }
+
+  /// Return the registered extension of this type, or raise a configuration error.
+  template <typename ExtT>
+  [[nodiscard]] const ExtT& RequireExtension() const {
+    return *static_cast<const ExtT*>(RequireExtensionRaw(std::type_index(typeid(ExtT)), typeid(ExtT).name()));
+  }
+
+  [[nodiscard]] virtual std::string GetTargetName() const { return GetTypeName(); }
+  [[nodiscard]] virtual std::string GetDefaultSimPlatform() const { return ""; }
+  [[nodiscard]] const sync::ResourceCatalog* GetSyncResourceCatalog() const;
+  virtual void PopulateLoweringPasses(ir::PassPipeline& pipeline,
+                                      const BackendLoweringOptions& options) const;
 
   /**
    * @brief Get the SoC structure
@@ -363,6 +438,9 @@ class Backend {
   [[nodiscard]] const SoC& GetSoC() const { return *soc_; }
 
  protected:
+  [[nodiscard]] virtual OpSupportResult CheckLoweredOpSupport(const std::string& op_name,
+                                                              const ir::CallPtr& call) const;
+
   /**
    * @brief Construct backend with SoC
    *
@@ -374,8 +452,23 @@ class Backend {
 
   Backend() = default;
 
+  /// Register during construction. The immutable extension must outlive the backend.
+  template <typename ExtT>
+  void RegisterExtension(const ExtT* ext) {
+    RegisterExtensionRaw(std::type_index(typeid(ExtT)), ext, typeid(ExtT).name());
+  }
+
+  void RegisterExtensionRaw(std::type_index key, const void* ext, const char* type_name);
+  [[nodiscard]] const void* GetExtensionRaw(std::type_index key) const;
+  [[nodiscard]] const void* RequireExtensionRaw(std::type_index key, const char* type_name) const;
+
   const SoC* soc_{nullptr};
   std::unordered_map<std::string, BackendOpInfo> backend_op_registry_{};
+
+ private:
+  OpSupportResult ResolveOpSupport(const std::string& op_name, const ir::CallPtr& call) const;
+  std::unordered_map<std::string, BackendOpSupportFunc> frontend_op_support_registry_;
+  std::unordered_map<std::type_index, const void*> extensions_{};
 };
 
 }  // namespace backend

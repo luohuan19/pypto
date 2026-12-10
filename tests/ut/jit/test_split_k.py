@@ -15,7 +15,7 @@ partial product into one global-memory output via
 in-kernel before the parallel loop. This test compiles the pattern through the
 full pass pipeline and verifies the per-core kernel emits an atomic-add store.
 
-Mirrors ``examples/advanced/01_split_k.py``.
+Mirrors ``examples/kernels/07_split_k.py``.
 """
 
 import re
@@ -48,7 +48,7 @@ _DKS = _DK // _DSPLIT
 @pytest.fixture(autouse=True)
 def _setup_backend():
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     yield
     backend.reset_for_testing()
 

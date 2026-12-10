@@ -56,10 +56,12 @@ def test_parse_pl_at_global_orchestrator():
     """Parse with pl.at(level=GLOBAL, role=Orchestrator)."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -73,10 +75,12 @@ def test_parse_pl_at_level_only():
     """Parse with pl.at(level=CHIP) — no role."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CHIP):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -110,11 +114,13 @@ def test_parse_pl_at_nested():
     """Parse nested pl.at Hierarchy blocks (Orchestrator scopes)."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
             with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                 _ = x
-        return x
+        return pl.assemble(destination, x, [0])
 
     outer = _find_scope_stmt(f.body)
     assert outer is not None
@@ -128,6 +134,31 @@ def test_parse_pl_at_nested():
     inner_scope = cast(_HasLevelRole, inner)
     assert inner_scope.level == ir.Level.HOST
     assert inner_scope.role == ir.Role.Orchestrator
+
+
+@pytest.mark.parametrize("level", ["HOST", "CLUSTER_0"])
+def test_topology_and_window_allocation_follow_inner_orchestration_level(level):
+    pl.parse(f"""
+@pl.function(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator)
+def orch():
+    with pl.at(level=pl.Level.{level}):
+        with pl.at(level=pl.Level.CHIP):
+            pass
+        ranks = pld.world_size()
+        workers = pld.num_workers()
+        buf = pld.alloc_window_buffer(ranks * workers)
+""")
+
+
+@pytest.mark.parametrize("expr", ["pld.world_size()", "pld.num_workers()", "pld.alloc_window_buffer(64)"])
+def test_inner_chip_scope_rejects_orchestration_intrinsics(expr):
+    with pytest.raises(ParserSyntaxError, match=r"Level\.CHIP\b"):
+        pl.parse(f"""
+@pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+def orch():
+    with pl.at(level=pl.Level.CHIP):
+        value = {expr}
+""")
 
 
 # ─── Error cases ──────────────────────────────────────────────────────────
@@ -149,10 +180,12 @@ def test_parse_pl_at_unknown_kwarg():
     with pytest.raises(ParserSyntaxError, match="Unknown keyword"):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.HOST, bogus=42):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 # ─── Backward compatibility ───────────────────────────────────────────────
@@ -162,11 +195,13 @@ def test_backward_compat_cluster():
     """Existing pl.cluster() still works."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.cluster():
             with pl.at(level=pl.Level.CORE_GROUP):
                 y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -198,10 +233,12 @@ def test_parse_pl_at_core_group_incore():
     """pl.at(level=CORE_GROUP) creates InCoreScopeStmt."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -226,10 +263,12 @@ def test_parse_pl_at_core_group_with_split():
     """pl.at(level=CORE_GROUP, optimizations=[pl.split(UP_DOWN)]) creates InCoreScopeStmt with split."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -241,10 +280,12 @@ def test_parse_pl_at_core_group_with_split_left_right():
     """pl.at(CORE_GROUP, optimizations=[pl.split(LEFT_RIGHT)]) creates InCore scope with LEFT_RIGHT."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.LEFT_RIGHT)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None

@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,10 +24,13 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/unroll_loops.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/reg_scope.h"
 
 namespace pypto {
 namespace ir {
@@ -95,6 +97,8 @@ FunctionPtr IRBuilder::EndFunction(const Span& end_span) {
   const auto& stmts = func_ctx->GetStmts();
   StmtPtr body = (stmts.size() == 1) ? stmts[0] : std::make_shared<SeqStmts>(stmts, end_span);
 
+  body = transform_utils::PrepareUnrolledBranchBindings(body);
+
   // Combine begin and end spans
   const Span& begin_span = func_ctx->GetBeginSpan();
   Span combined_span(begin_span.filename_, begin_span.begin_line_, begin_span.begin_column_,
@@ -106,6 +110,8 @@ FunctionPtr IRBuilder::EndFunction(const Span& end_span) {
       body, combined_span, func_ctx->GetFuncType(), func_ctx->GetLevel(), func_ctx->GetRole(),
       func_ctx->GetAttrs(), func_ctx->GetRequiresRuntimeBinding(), func_ctx->GetIRStage());
 
+  CheckRegScopes(func);
+
   // Pop context
   context_stack_.pop_back();
 
@@ -116,14 +122,19 @@ FunctionPtr IRBuilder::EndFunction(const Span& end_span) {
 
 void IRBuilder::BeginForLoop(const VarPtr& loop_var, const ExprPtr& start, const ExprPtr& stop,
                              const ExprPtr& step, const Span& span, ForKind kind,
-                             std::vector<std::pair<std::string, std::any>> attrs) {
+                             std::vector<std::pair<std::string, std::any>> attrs, HardwareLoopPolicy policy) {
+  CheckBeforeStatement(span);
+  CHECK_SPAN(policy == HardwareLoopPolicy::Auto || kind == ForKind::Sequential, span)
+      << "HardwareLoopPolicy.Require requires Sequential ForKind";
   if (context_stack_.empty()) {
     throw pypto::RuntimeError("Cannot begin for loop: not inside a function or another valid context at " +
                               span.to_string());
   }
+  CHECK_SPAN(CurrentContext()->GetType() != BuildContext::Type::PROGRAM, span)
+      << "Cannot begin for loop directly in a program context";
 
   context_stack_.push_back(
-      std::make_unique<ForLoopContext>(loop_var, start, stop, step, span, kind, std::move(attrs)));
+      std::make_unique<ForLoopContext>(loop_var, start, stop, step, span, kind, std::move(attrs), policy));
 }
 
 void IRBuilder::AddIterArg(const IterArgPtr& iter_arg) {
@@ -139,22 +150,11 @@ void IRBuilder::AddReturnVar(const VarPtr& var) {
 StmtPtr IRBuilder::EndForLoop(const Span& end_span) {
   ValidateInLoop("EndForLoop");
 
-  auto* loop_ctx = static_cast<ForLoopContext*>(CurrentContext());
+  auto context = std::move(context_stack_.back());
+  context_stack_.pop_back();
+  auto* loop_ctx = static_cast<ForLoopContext*>(context.get());
 
-  // Validate iter_args and return_vars match
-  if (loop_ctx->GetIterArgs().size() != loop_ctx->GetReturnVars().size()) {
-    // Pop context before throwing to maintain stack consistency
-    context_stack_.pop_back();
-
-    std::ostringstream oss;
-    oss << "For loop has " << loop_ctx->GetIterArgs().size() << " iteration arguments but "
-        << loop_ctx->GetReturnVars().size() << " return variables. They must match.";
-    throw pypto::RuntimeError(oss.str());
-  }
-
-  // Build body from accumulated statements
-  const auto& stmts = loop_ctx->GetStmts();
-  StmtPtr body = (stmts.size() == 1) ? stmts[0] : std::make_shared<SeqStmts>(stmts, end_span);
+  auto body = loop_ctx->yield_.Build(loop_ctx->GetStmts(), end_span);
 
   // Combine begin and end spans
   const Span& begin_span = loop_ctx->GetBeginSpan();
@@ -162,13 +162,10 @@ StmtPtr IRBuilder::EndForLoop(const Span& end_span) {
                      end_span.begin_line_, end_span.begin_column_);
 
   // Create for statement
-  auto for_stmt =
-      std::make_shared<ForStmt>(loop_ctx->GetLoopVar(), loop_ctx->GetStart(), loop_ctx->GetStop(),
-                                loop_ctx->GetStep(), loop_ctx->GetIterArgs(), body, loop_ctx->GetReturnVars(),
-                                combined_span, loop_ctx->GetKind(), loop_ctx->GetAttrs());
-
-  // Pop context
-  context_stack_.pop_back();
+  auto for_stmt = std::make_shared<ForStmt>(
+      loop_ctx->GetLoopVar(), loop_ctx->GetStart(), loop_ctx->GetStop(), loop_ctx->GetStep(),
+      loop_ctx->GetIterArgs(), body, loop_ctx->GetReturnVars(), combined_span, loop_ctx->GetKind(),
+      loop_ctx->GetAttrs(), std::vector<std::string>{}, loop_ctx->GetPolicy());
 
   // Emit to parent context if it exists
   if (!context_stack_.empty()) {
@@ -182,10 +179,13 @@ StmtPtr IRBuilder::EndForLoop(const Span& end_span) {
 // ========== While Loop Building ==========
 
 void IRBuilder::BeginWhileLoop(const ExprPtr& condition, const Span& span) {
+  CheckBeforeStatement(span);
   if (context_stack_.empty()) {
     throw pypto::RuntimeError("Cannot begin while loop: not inside a function or another valid context at " +
                               span.to_string());
   }
+  CHECK_SPAN(CurrentContext()->GetType() != BuildContext::Type::PROGRAM, span)
+      << "Cannot begin while loop directly in a program context";
 
   context_stack_.push_back(std::make_unique<WhileLoopContext>(condition, span));
 }
@@ -208,22 +208,11 @@ void IRBuilder::SetWhileLoopCondition(const ExprPtr& condition) {
 StmtPtr IRBuilder::EndWhileLoop(const Span& end_span) {
   ValidateInWhileLoop("EndWhileLoop");
 
-  auto* loop_ctx = static_cast<WhileLoopContext*>(CurrentContext());
+  auto context = std::move(context_stack_.back());
+  context_stack_.pop_back();
+  auto* loop_ctx = static_cast<WhileLoopContext*>(context.get());
 
-  // Validate iter_args and return_vars match
-  if (loop_ctx->GetIterArgs().size() != loop_ctx->GetReturnVars().size()) {
-    // Pop context before throwing to maintain stack consistency
-    context_stack_.pop_back();
-
-    std::ostringstream oss;
-    oss << "While loop has " << loop_ctx->GetIterArgs().size() << " iteration arguments but "
-        << loop_ctx->GetReturnVars().size() << " return variables. They must match.";
-    throw pypto::RuntimeError(oss.str());
-  }
-
-  // Build body from accumulated statements
-  const auto& stmts = loop_ctx->GetStmts();
-  StmtPtr body = (stmts.size() == 1) ? stmts[0] : std::make_shared<SeqStmts>(stmts, end_span);
+  auto body = loop_ctx->yield_.Build(loop_ctx->GetStmts(), end_span);
 
   // Combine begin and end spans
   const Span& begin_span = loop_ctx->GetBeginSpan();
@@ -233,9 +222,6 @@ StmtPtr IRBuilder::EndWhileLoop(const Span& end_span) {
   // Create while statement
   auto while_stmt = std::make_shared<WhileStmt>(loop_ctx->GetCondition(), loop_ctx->GetIterArgs(), body,
                                                 loop_ctx->GetReturnVars(), combined_span);
-
-  // Pop context
-  context_stack_.pop_back();
 
   // Emit to parent context if it exists
   if (!context_stack_.empty()) {
@@ -249,8 +235,11 @@ StmtPtr IRBuilder::EndWhileLoop(const Span& end_span) {
 // ========== If Statement Building ==========
 
 void IRBuilder::BeginIf(const ExprPtr& condition, const Span& span) {
+  CheckBeforeStatement(span);
   CHECK(!context_stack_.empty())
       << "Cannot begin if statement: not inside a function or another valid context at " << span.to_string();
+  CHECK_SPAN(CurrentContext()->GetType() != BuildContext::Type::PROGRAM, span)
+      << "Cannot begin if statement directly in a program context";
   context_stack_.push_back(std::make_unique<IfStmtContext>(condition, span));
 }
 
@@ -272,21 +261,12 @@ void IRBuilder::AddIfReturnVar(const VarPtr& var) {
 StmtPtr IRBuilder::EndIf(const Span& end_span) {
   ValidateInIf("EndIf");
 
-  auto* if_ctx = static_cast<IfStmtContext*>(CurrentContext());
+  auto context = std::move(context_stack_.back());
+  context_stack_.pop_back();
+  auto* if_ctx = static_cast<IfStmtContext*>(context.get());
 
-  // Build then body
-  const auto& then_stmts = if_ctx->GetStmts();
-  StmtPtr then_body =
-      (then_stmts.size() == 1) ? then_stmts[0] : std::make_shared<SeqStmts>(then_stmts, end_span);
-
-  // Build else body (optional)
-  std::optional<StmtPtr> else_body;
-  if (if_ctx->InElseBranch()) {
-    const auto& else_stmts = if_ctx->GetElseStmts();
-    if (!else_stmts.empty()) {
-      else_body = (else_stmts.size() == 1) ? else_stmts[0] : std::make_shared<SeqStmts>(else_stmts, end_span);
-    }
-  }
+  auto then_body = if_ctx->then_yield_.Build(if_ctx->GetStmts(), end_span);
+  auto else_body = if_ctx->else_yield_.Build(if_ctx->GetElseStmts(), end_span);
 
   // Combine begin and end spans
   const Span& begin_span = if_ctx->GetBeginSpan();
@@ -297,9 +277,6 @@ StmtPtr IRBuilder::EndIf(const Span& end_span) {
   auto if_stmt = std::make_shared<IfStmt>(if_ctx->GetCondition(), then_body, else_body,
                                           if_ctx->GetReturnVars(), combined_span);
 
-  // Pop context
-  context_stack_.pop_back();
-
   // Emit to parent context if it exists
   if (!context_stack_.empty()) {
     ApplyPendingLeadingComments(if_stmt);
@@ -309,14 +286,96 @@ StmtPtr IRBuilder::EndIf(const Span& end_span) {
   return if_stmt;
 }
 
+void IRBuilder::BeginSimtScope(const std::vector<ExprPtr>& block_dims, const Span& span) {
+  CheckBeforeStatement(span);
+  CHECK(!context_stack_.empty()) << "SIMT scope requires an enclosing function";
+  context_stack_.push_back(std::make_unique<SimtScopeContext>(block_dims, span));
+}
+
+StmtPtr IRBuilder::EndSimtScope(const Span& end_span, const std::vector<VarPtr>& private_scalars) {
+  CHECK(!context_stack_.empty() && CurrentContext()->GetType() == BuildContext::Type::SIMT_SCOPE)
+      << "EndSimtScope requires an open SIMT scope";
+  const auto* context = static_cast<SimtScopeContext*>(CurrentContext());
+  const auto& stmts = context->GetStmts();
+  StmtPtr body = stmts.size() == 1 ? stmts[0] : std::make_shared<SeqStmts>(stmts, end_span);
+  const auto& begin = context->GetBeginSpan();
+  Span span(begin.filename_, begin.begin_line_, begin.begin_column_, end_span.begin_line_,
+            end_span.begin_column_);
+  auto scope = std::make_shared<SimtScopeStmt>(context->GetBlockDims(), body, span, private_scalars);
+  context_stack_.pop_back();
+  ApplyPendingLeadingComments(scope);
+  if (!context_stack_.empty()) CurrentContext()->AddStmt(scope);
+  return scope;
+}
+
+void IRBuilder::BeginRegScope(const Span& span, bool auto_sync) {
+  BeginScope(ScopeKind::Reg, span, std::nullopt, std::nullopt, std::nullopt, "", nullptr, std::nullopt,
+             std::nullopt, {{"auto_sync", auto_sync}});
+}
+
+void IRBuilder::EmitRegMemBar(const std::string& kind, const Span& span) {
+  bool inside = false;
+  for (const auto& context : context_stack_) {
+    if (context->GetType() == BuildContext::Type::SCOPE &&
+        static_cast<ScopeContext*>(context.get())->GetScopeKind() == ScopeKind::Reg) {
+      inside = true;
+      break;
+    }
+  }
+  CHECK_SPAN(inside, span) << "EmitRegMemBar requires RegScope";
+  auto call = OpRegistry::GetInstance().Create("reg.mem_bar", {}, {{"kind", kind}}, span);
+  Emit(std::make_shared<EvalStmt>(call, span));
+}
+
+StmtPtr IRBuilder::EndRegScope(const Span& span) {
+  CHECK(!context_stack_.empty() && CurrentContext()->GetType() == BuildContext::Type::SCOPE &&
+        static_cast<ScopeContext*>(CurrentContext())->GetScopeKind() == ScopeKind::Reg)
+      << "EndRegScope requires an open RegScope";
+  return EndScope(span);
+}
+
+VarPtr IRBuilder::EmitReg(const std::string& name, const std::string& op_name,
+                          const std::vector<ExprPtr>& args,
+                          const std::vector<std::pair<std::string, std::any>>& kwargs, const Span& span) {
+  CHECK(op_name.rfind("reg.", 0) == 0) << "EmitReg expects a reg operation";
+  CHECK(!IsOp(OpRegistry::GetInstance().GetOp(op_name), "reg.mem_bar"))
+      << "reg.mem_bar is statement-only; use EmitRegMemBar";
+  bool inside = false;
+  for (const auto& context : context_stack_) {
+    if (context->GetType() == BuildContext::Type::SCOPE &&
+        static_cast<ScopeContext*>(context.get())->GetScopeKind() == ScopeKind::Reg) {
+      inside = true;
+    }
+  }
+  CHECK_SPAN(inside, span) << "EmitReg requires RegScope";
+  // The registry normalizes defaults for both Builder and raw IR calls.
+  auto call = OpRegistry::GetInstance().Create(op_name, args, kwargs, span);
+  auto var = Var(name, call->GetType(), span);
+  Emit(std::make_shared<AssignStmt>(var, call, span));
+  return var;
+}
+
+VarPtr IRBuilder::EmitRegStore(const std::string& name, const ExprPtr& tile, const ExprPtr& offset,
+                               const ExprPtr& value, const ExprPtr& mask, const Span& span,
+                               std::optional<int> block_stride) {
+  std::vector<ExprPtr> args{tile, offset, value};
+  if (mask) args.push_back(mask);
+  std::vector<std::pair<std::string, std::any>> kwargs;
+  if (block_stride) kwargs.emplace_back("block_stride", *block_stride);
+  return EmitReg(name, "reg.store", args, kwargs, span);
+}
+
 // ========== Scope Building ==========
 
 void IRBuilder::BeginScope(ScopeKind scope_kind, const Span& span, std::optional<Level> level,
                            std::optional<Role> role, std::optional<SplitMode> split, std::string name_hint,
                            ExprPtr core_num, std::optional<bool> sync_start, std::optional<bool> manual,
                            std::vector<std::pair<std::string, std::any>> attrs) {
+  CheckBeforeStatement(span);
   CHECK(!context_stack_.empty()) << "Cannot begin scope: not inside a function or another valid context at "
                                  << span.to_string();
+  CHECK_SPAN(CurrentContext()->GetType() != BuildContext::Type::PROGRAM, span)
+      << "Cannot begin scope directly in a program context";
   CHECK(scope_kind != ScopeKind::Hierarchy || level.has_value())
       << "Hierarchy scope requires a level at " << span.to_string();
   CHECK(scope_kind != ScopeKind::Runtime || manual.has_value())
@@ -332,7 +391,8 @@ void IRBuilder::BeginScope(ScopeKind scope_kind, const Span& span, std::optional
 
 StmtPtr IRBuilder::EndScope(const Span& end_span, std::vector<int64_t> devices,
                             std::vector<WindowBufferPtr> slots,
-                            std::vector<std::pair<std::string, std::any>> extra_attrs) {
+                            std::vector<std::pair<std::string, std::any>> extra_attrs,
+                            std::vector<std::string> engines) {
   CHECK(!context_stack_.empty() && CurrentContext()->GetType() == BuildContext::Type::SCOPE)
       << "Cannot end scope: not inside a scope context at " << end_span.to_string();
 
@@ -398,6 +458,10 @@ StmtPtr IRBuilder::EndScope(const Span& end_span, std::vector<int64_t> devices,
       scope_stmt = std::make_shared<const RuntimeScopeStmt>(
           *manual, std::move(name_hint), body, combined_span, std::vector<std::string>{}, std::move(attrs));
       break;
+    case ScopeKind::Reg:
+      scope_stmt = std::make_shared<const RegScopeStmt>(std::move(name_hint), body, combined_span,
+                                                        std::vector<std::string>{}, std::move(attrs));
+      break;
     case ScopeKind::Graph:
       // The region name becomes the outlined Graph function's name, which
       // codegen turns into the emitted symbol and hence the runtime's graph
@@ -408,9 +472,9 @@ StmtPtr IRBuilder::EndScope(const Span& end_span, std::vector<int64_t> devices,
                                                           std::vector<std::string>{}, std::move(attrs));
       break;
     case ScopeKind::CommDomain:
-      scope_stmt = std::make_shared<const CommDomainScopeStmt>(std::move(devices), std::move(slots),
-                                                               std::move(name_hint), body, combined_span,
-                                                               std::vector<std::string>{}, std::move(attrs));
+      scope_stmt = std::make_shared<const CommDomainScopeStmt>(
+          std::move(devices), std::move(slots), std::move(name_hint), body, combined_span,
+          std::vector<std::string>{}, std::move(attrs), std::move(engines));
       break;
   }
   // Safety net: every ScopeKind value above must populate scope_stmt. The switch has
@@ -430,11 +494,9 @@ StmtPtr IRBuilder::EndScope(const Span& end_span, std::vector<int64_t> devices,
 
 // ========== Program Building ==========
 void IRBuilder::BeginProgram(const std::string& name, const Span& span) {
-  if (InProgram()) {
-    throw pypto::RuntimeError("Cannot begin program '" + name + "': already inside program '" +
-                              static_cast<ProgramContext*>(CurrentContext())->GetName() + "' at " +
-                              CurrentContext()->GetBeginSpan().to_string());
-  }
+  // A program owns the outermost context. Reject invalid nesting before
+  // changing the stack so callers can still close the existing context.
+  CHECK_SPAN(context_stack_.empty(), span) << "BeginProgram requires an empty builder context";
 
   context_stack_.push_back(std::make_unique<ProgramContext>(name, span));
 }
@@ -499,10 +561,56 @@ std::vector<TypePtr> IRBuilder::GetFunctionReturnTypes(const GlobalVarPtr& gvar)
 
 // ========== Statement Recording ==========
 
+BodyYield* IRBuilder::EnclosingYield() const {
+  for (auto it = context_stack_.rbegin(); it != context_stack_.rend(); ++it) {
+    auto* context = it->get();
+    switch (context->GetType()) {
+      case BuildContext::Type::IF_STMT: {
+        auto* branch = static_cast<IfStmtContext*>(context);
+        return branch->InElseBranch() ? &branch->else_yield_ : &branch->then_yield_;
+      }
+      case BuildContext::Type::FOR_LOOP:
+        return &(static_cast<ForLoopContext*>(context)->yield_);
+      case BuildContext::Type::WHILE_LOOP:
+        return &(static_cast<WhileLoopContext*>(context)->yield_);
+      case BuildContext::Type::SCOPE: {
+        auto scope = static_cast<ScopeContext*>(context)->GetScopeKind();
+        if (scope == ScopeKind::Runtime || scope == ScopeKind::SplitAiv) continue;
+        return nullptr;
+      }
+      default:
+        return nullptr;
+    }
+  }
+  return nullptr;
+}
+
+void IRBuilder::CheckBeforeStatement(const Span& span) const {
+  auto* yield = EnclosingYield();
+  CHECK_SPAN(!yield || !yield->has_yield_, span)
+      << "A control-flow body cannot contain statements after pl.yield_()";
+}
+
+void IRBuilder::SetYield(std::vector<ExprPtr> values, const Span& span) {
+  auto* yield = EnclosingYield();
+  CHECK_SPAN(yield, span) << "pl.yield_() requires an enclosing if, for or while body";
+  CHECK_SPAN(!yield->has_yield_, span) << "Duplicate pl.yield_() in control-flow body";
+  yield->yield_values_ = std::move(values);
+  yield->yield_span_.emplace(span);
+  yield->has_yield_ = true;
+  // The parser balances its comment push/pop even for a yield. Keep its frame,
+  // discarding the contents so they cannot be attached to the next statement.
+  if (!pending_leading_stack_.empty() && pending_leading_stack_.back().target == CurrentContext()) {
+    (void)PopPendingLeadingComments();
+    PushPendingLeadingComments({});
+  }
+}
+
 void IRBuilder::Emit(const StmtPtr& stmt) {
   if (context_stack_.empty()) {
     throw pypto::RuntimeError("Cannot emit statement: not inside any context");
   }
+  CheckBeforeStatement(stmt->span_);
   ApplyPendingLeadingComments(stmt);
   CurrentContext()->AddStmt(stmt);
 }
@@ -620,6 +728,10 @@ void IRBuilder::ValidateInWhileLoop(const std::string& operation) {
 
 void IRBuilder::ValidateInProgram(const std::string& operation) {
   CHECK(InProgram()) << operation << " can only be called inside a program context";
+  // Program operations downcast the current context, not the enclosing one.
+  // Validate the stack top before accessing it or consuming a pending region.
+  CHECK(CurrentContext()->GetType() == BuildContext::Type::PROGRAM)
+      << operation << " must be called directly in program context, not nested";
 }
 
 // ========== ProgramContext Implementation ==========

@@ -1,10 +1,14 @@
 # Your First Operator
 
+> **Legacy Python API examples:** `platform=` calls on this page are retained for
+> compatibility. They emit `DeprecationWarning`; new code should use
+> `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
+
 Building `c = a + b` four times over, each version closer to how real kernels are written.
 
 > **Prerequisites:** [Types](../language/00-types.md) and
 > [Functions](../language/01-functions.md).
-> **Companion file:** `examples/beginner/02_elementwise.py`.
+> **Companion file:** `examples/basics/02_elementwise.py`.
 
 ## What you are building
 
@@ -39,7 +43,8 @@ def add_tensor(
 a = torch.randn(128, 128)
 b = torch.randn(128, 128)
 out = torch.zeros(128, 128)
-add_tensor(a, b, out, config=RunConfig(platform="a2a3sim"))
+compiled = add_tensor.compile(a, b, out, config=RunConfig(platform="a2a3sim"))
+compiled(a, b, out, config=RunConfig(platform="a2a3sim"))
 assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 ```
 
@@ -150,7 +155,8 @@ torch.manual_seed(0)
 a = torch.randn(512, 128)
 b = torch.randn(512, 128)
 out = torch.zeros(512, 128)
-add_chunked(a, b, out, config=RunConfig(platform="a2a3sim"))
+compiled = add_chunked.compile(a, b, out, config=RunConfig(platform="a2a3sim"))
+compiled(a, b, out, config=RunConfig(platform="a2a3sim"))
 assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 ```
 
@@ -161,7 +167,7 @@ not.
 Run the finished file:
 
 ```bash
-python examples/beginner/02_elementwise.py
+python examples/basics/02_elementwise.py
 ```
 
 ## Edge Cases
@@ -179,9 +185,9 @@ Three companions vary one thing each, and all four run the same way:
 
 | Example | Varies |
 | ------- | ------ |
-| `examples/beginner/03_scalar_ops.py` | A scalar operand instead of a second tile |
-| `examples/beginner/04_activation.py` | `relu` / SiLU in place of `add` |
-| `examples/beginner/06_concat.py` | Two tiles written into disjoint column ranges of one output |
+| `examples/basics/03_scalar_ops.py` | A scalar operand instead of a second tile |
+| `examples/basics/04_activation.py` | `relu` / SiLU in place of `add` |
+| `examples/basics/06_concat.py` | Two tiles written into disjoint column ranges of one output |
 
 ## Next
 

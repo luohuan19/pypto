@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 
 namespace pypto {
@@ -33,6 +34,9 @@ namespace ir {
 // AtomicType selects the device-side combine mode of pld.tensor.put (TPUT):
 // - kNone : plain remote store — overwrite the peer's destination slice.
 // - kAdd  : atomically add the source data into the peer's destination slice.
+//
+// CommEngine selects the implementation of communication operations. Async
+// transfers use URMA; allgather supports its default lowering and CCU.
 //
 // ReduceOp selects the reduction operator of pld.tensor.allreduce (and
 // future collective reductions):
@@ -60,6 +64,29 @@ enum class AtomicType : int {
   kNone = 0,
   kAdd = 1,
 };
+
+inline bool IsAtomicAddDtype(DataType dtype) {
+  return dtype == DataType::FP32 || dtype == DataType::BF16 || dtype == DataType::FP16 ||
+         dtype == DataType::INT32 || dtype == DataType::INT16 || dtype == DataType::INT8;
+}
+
+// Shared PyPTO IR tags. Each operation validates its supported engines.
+enum class CommEngine : int {
+  kDefault = 0,
+  kURMA = 1,
+  kCCU_SCHED = 2,  // Also the stored value of the original direct-HBM CCU engine.
+  kCCU_MS = 3,
+};
+
+inline bool IsCcuEngine(CommEngine engine) {
+  return engine == CommEngine::kCCU_SCHED || engine == CommEngine::kCCU_MS;
+}
+
+enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
+enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
+
+// Lowering records the unique completion mode of each tile transfer after SSA verification.
+inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
 
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
 enum class MgatherCoalesceMode : int {
@@ -102,6 +129,24 @@ inline std::string AtomicTypeToString(AtomicType atomic) {
       return "Add";
     default:
       throw pypto::TypeError("Unknown AtomicType: " + std::to_string(static_cast<int>(atomic)));
+  }
+}
+
+// Convert CommEngine to the matching Python enum member name. Keep this in
+// sync with the `nb::enum_<CommEngine>` binding in
+// `python/bindings/modules/ir.cpp`.
+inline std::string CommEngineToString(CommEngine engine) {
+  switch (engine) {
+    case CommEngine::kDefault:
+      return "Default";
+    case CommEngine::kURMA:
+      return "URMA";
+    case CommEngine::kCCU_SCHED:
+      return "CCU_SCHED";
+    case CommEngine::kCCU_MS:
+      return "CCU_MS";
+    default:
+      throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }
 }
 

@@ -15,6 +15,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +35,18 @@
 
 namespace pypto::ir::transform_utils {
 
+/// True when @p arg carries a tensor-like or tuple type.
+///
+/// ``AsTensorTypeLike`` matches a ``DistributedTensorType`` window as well as a
+/// plain ``TensorType``: at this layer a window is this rank's local GM data.
+/// Tuples count because call arguments are often packed tuples of tensors.
+inline bool IsTensorTypedArg(const ExprPtr& arg) {
+  if (!arg) return false;
+  TypePtr type = arg->GetType();
+  if (!type) return false;
+  return AsTensorTypeLike(type) || As<TupleType>(type);
+}
+
 /// Substitute variable references in an expression by pointer identity.
 ///
 /// Recursively traverses Call, MakeTuple, BinaryExpr, UnaryExpr, and
@@ -47,41 +60,38 @@ ExprPtr Substitute(const ExprPtr& expr, const std::unordered_map<const Var*, Exp
 /// Walks the IR subtree via IRMutator and replaces each Var whose raw pointer
 /// appears in @p var_map with the mapped replacement.
 StmtPtr Substitute(const StmtPtr& body, const std::unordered_map<const Var*, VarPtr>& var_map);
+ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, VarPtr>& var_map);
 StmtPtr Substitute(const StmtPtr& body, const std::unordered_map<const Var*, ExprPtr>& var_map);
+ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, ExprPtr>& var_map);
 
-/// Find the first YieldStmt inside a statement body (searches through SeqStmts).
-inline YieldStmtPtr FindYieldStmt(const StmtPtr& body) {
-  if (auto yield = As<YieldStmt>(body)) return yield;
-  if (auto seq = As<SeqStmts>(body)) {
-    for (const auto& child : seq->stmts_) {
-      auto result = FindYieldStmt(child);
-      if (result) return result;
-    }
-  }
-  return nullptr;
-}
-
-/// Find the trailing YieldStmt in a statement body (checks only the last element).
+/// Rebuild a registered, type-deducible operator from the caller's final args.
 ///
-/// Unlike FindYieldStmt which searches for the first yield anywhere in the tree,
-/// this function only looks at the back of SeqStmts containers, finding
-/// the yield that acts as the loop-exit value producer.
-inline YieldStmtPtr GetLastYieldStmt(const StmtPtr& body) {
-  if (auto seq = As<SeqStmts>(body)) {
-    if (seq->stmts_.empty()) return nullptr;
-    return GetLastYieldStmt(seq->stmts_.back());
-  }
-  // RuntimeScopeStmt and SplitAivScopeStmt are transparent to SSA. A valid
-  // control-flow yield may therefore be the trailing statement inside either
-  // scope, so use the same traversal as SSAVerifier::GetLastStmt.
-  if (auto scope = As<RuntimeScopeStmt>(body)) {
-    return GetLastYieldStmt(scope->body_);
-  }
-  if (auto scope = As<SplitAivScopeStmt>(body)) {
-    return GetLastYieldStmt(scope->body_);
-  }
-  return As<YieldStmt>(body);
+/// The caller owns SSA/geometry rewriting and supplies @p remap_expr for live
+/// expressions in kwargs/attrs. A Substitute-based callback must treat generated
+/// replacements as terminal references, rather than walking an IterArg's seed
+/// back into its own replacement chain. Re-deduce from the new args/kwargs, then
+/// preserve updated attrs and the original span. Never inherit the old result
+/// type/MemRef: aliases, windows and copy placement remain caller/op policy.
+CallPtr RebuildRegisteredCall(const CallPtr& original, const std::vector<ExprPtr>& rewritten_args,
+                              const std::function<ExprPtr(const ExprPtr&)>& remap_expr);
+
+/// Retain result operands in the same order as a rewritten owner's result slots.
+inline ControlFlowBodyPtr SelectYieldSlots(const ControlFlowBodyPtr& body,
+                                           const std::vector<size_t>& indices) {
+  std::vector<ExprPtr> values;
+  values.reserve(indices.size());
+  for (size_t index : indices) values.push_back(body->yield_values_.at(index));
+  return body->WithYieldValues(std::move(values));
 }
+
+/// Insert generated transfers or views into the innermost trailing runtime or split scope.
+ControlFlowBodyPtr AppendInTrailingScope(const ControlFlowBodyPtr& body, const std::vector<StmtPtr>& stmts);
+
+/// Conservatively identify expressions whose evaluation must not be duplicated
+/// or deleted. Includes nested Call and Submit nodes; no purity is assumed.
+bool ExprContainsCallLike(const ExprPtr& expr);
 
 /// Unwrap a StmtPtr into a flat vector of statements.
 ///
@@ -285,8 +295,8 @@ inline std::optional<int64_t> EvalConstTripCount(const ForStmtPtr& for_stmt) {
 ///
 /// ``MaterializeRuntimeScopes`` wraps the orchestration function body and each
 /// ForStmt / IfStmt branch body in an AUTO ``RuntimeScopeStmt`` so codegen emits
-/// ``SIMPLER_SCOPE()`` 1:1 from the IR. ``GetLastYieldStmt`` / ``FlattenToStmts``
-/// do not descend through a scope node, so callers unwrap first. User
+/// ``SIMPLER_SCOPE()`` 1:1 from the IR. ``FlattenToStmts``
+/// does not descend through a scope node, so callers unwrap first. User
 /// ``pl.manual_scope`` scopes stay opaque — they were never auto-wrapped —
 /// except for compiler-synthesised manual scopes, which carry
 /// ``kAttrCompilerAutoManualScopeCandidate``.

@@ -17,13 +17,13 @@ from collections.abc import Sequence
 from typing import TypeGuard
 
 from pypto.ir.op.distributed import tile_ops as _ir_tile
-from pypto.language.typing import IntLike, Tile
-from pypto.language.typing.tensor import Tensor
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
+from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AtomicType, Call, Expr
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
-from ._utils import _normalize_intlike, _unwrap
+from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
 
 
 def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
@@ -39,6 +39,71 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
     here; staging tiles never are.
     """
     return isinstance(x, (list, tuple))
+
+
+def put_async(
+    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
+) -> tuple[DistributedTensor, AsyncEvent]:
+    """Build a single-peer PUT from a dense local GM view to a remote window.
+
+    This form exposes an event and requires a backend emitter for ``pld.tile.put_async``.
+    Use ``pl.capabilities.is_supported("pld.tile.put_async", backend)`` to query availability.
+
+    src may be ordinary device GM or a locally readable window in any communication domain.
+    The session is created from the destination window's communication context.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA session created by pld.system.make_session.
+
+    Returns:
+        The destination alias and its completion event. Pass the event to a supported completion operation.
+    """
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
+    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))
+    return _wrap_async_transfer_result(dst, call)
+
+
+def get_async(
+    dst: TensorT,
+    peer: IntLike,
+    src: DistributedTensor,
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+) -> tuple[TensorT, AsyncEvent]:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    dst may be ordinary device memory or a window in any communication domain.
+    The full src range must lie in the peer's registered memory region for this session.
+
+    Args:
+        dst: Local GM destination with the same shape and dtype as src.
+        peer: Rank supplying the data.
+        src: Window-bound source on the remote rank.
+        session: AIV-local URMA session created by pld.system.make_session.
+        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: Native queue publication policy. Wait does not publish deferred work.
+        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
+
+    Returns:
+        The destination alias and event. Wait on a covering Final before using NoCqe results.
+    """
+    (src_expr,) = _unwrap_distributed_tensors("pld.tile.get_async", src=src)
+    call = _ir_tile.get_async(
+        _unwrap(dst),
+        _unwrap(peer),
+        src_expr,
+        _unwrap(session),
+        cqe_policy=cqe_policy,
+        submit_mode=submit_mode,
+        batch_size=batch_size,
+    )
+    return _wrap_async_transfer_result(dst, call)
 
 
 def remote_load(
@@ -182,7 +247,7 @@ def remote_store(
         atomic: :class:`pld.AtomicType` selecting plain-store
             (``AtomicType.None_``, the default) vs atomic-add combine semantics
             on the peer's region (keyword-only). ``AtomicType.Add`` into a bf16
-            window requires the Ascend910B (A2/A3) profile, the same restriction
+            window requires the Ascend910 (A2/A3) profile, the same restriction
             :func:`pl.tile.store` carries.
 
     Returns:
@@ -314,4 +379,4 @@ def get(
     return _ir_tile.get(dst_expr, _unwrap(peer), src_expr, stage_expr, stage2=stage2_expr)
 
 
-__all__ = ["get", "remote_load", "remote_store", "put"]
+__all__ = ["get", "get_async", "put_async", "remote_load", "remote_store", "put"]

@@ -9,14 +9,15 @@
 
 """Unit tests for UnrollLoops pass.
 
-Tests use the Before/Expected pattern with @pl.program decorator.
-Unrolled IR is piped through convert_to_ssa() so that structural
-equality (assert_structural_equal) can be used for all comparisons.
+Tests compare unrolled programs with hand-expanded equivalents. Checks on the
+pre-SSA IR cover shared bindings, and convert_to_ssa() exposes their versions.
 """
 
 import pypto.language as pl
 import pytest
 from pypto import InternalError, ir, passes
+from pypto.arith import Analyzer
+from pypto.backend import BackendType
 from pypto.ir.printer import python_print
 from pypto.language.parser.diagnostics import ParserSyntaxError
 
@@ -26,8 +27,271 @@ def _unroll_and_ssa(program):
     return passes.convert_to_ssa()(passes.unroll_loops()(program))
 
 
+def _declared_slot(stmt: ir.Stmt) -> int:
+    assert isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType)
+    memref = stmt.var.type.memref
+    assert memref is not None and memref.slot_index_ is not None
+    slot = Analyzer().simplify(memref.slot_index_)
+    assert isinstance(slot, ir.ConstInt)
+    return slot.value
+
+
 class TestBasicUnroll:
     """Tests for basic loop unrolling."""
+
+    def test_unroll_specializes_declared_tile_slots(self, tmp_path):
+        """A two-row copy uses both slots of one allocation and threads the output through both stores."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, x: pl.Tensor[[2, 64], pl.FP32], y: pl.Out[pl.Tensor[[2, 64], pl.FP32]]
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                for i in pl.unroll(2):
+                    v: pl.Tile[[1, 64], pl.FP32, pl.MemRef("buf", slots=2)[i], pl.Mem.Vec] = pl.load(
+                        x, [i, 0], [1, 64]
+                    )
+                    y = pl.store(v, [i, 0], y)
+                return y
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, x: pl.Tensor[[2, 64], pl.FP32], y: pl.Out[pl.Tensor[[2, 64], pl.FP32]]
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                v0: pl.Tile[[1, 64], pl.FP32, pl.MemRef("buf", slots=2)[0], pl.Mem.Vec] = pl.load(
+                    x, [pl.const(0, pl.INDEX), 0], [1, 64]
+                )
+                y = pl.store(v0, [pl.const(0, pl.INDEX), 0], y)
+                v1: pl.Tile[[1, 64], pl.FP32, pl.MemRef("buf", slots=2)[1], pl.Mem.Vec] = pl.load(
+                    x, [pl.const(1, pl.INDEX), 0], [1, 64]
+                )
+                y = pl.store(v1, [pl.const(1, pl.INDEX), 0], y)
+                return y
+
+        after = passes.unroll_loops()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.convert_to_ssa()(after), passes.convert_to_ssa()(Expected))
+        ir.compile(Before, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True)
+        assert any((tmp_path / "kernels").rglob("*.pto"))
+
+    def test_unroll_uses_last_declared_tile_after_loop(self):
+        """A use outside nested loops reads the tile selected by their final iterations."""
+        buf = pl.MemRef("buf", slots=4)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, x: pl.Tensor[[2, 64], pl.FP32], y: pl.Out[pl.Tensor[[2, 64], pl.FP32]]
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                for i in pl.unroll(2):
+                    for j in pl.unroll(1, -1, -1):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[2 * i + j], pl.Mem.Vec] = pl.load(x, [i, 0], [1, 64])
+                return pl.store(v, [0, 0], y)
+
+        # The leaked tile's input annotation still refers to loop-local i and j.
+        # Check its scope after UnrollLoops has replaced both indices.
+        with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.AFTER)]):
+            func = passes.unroll_loops()(Before).get_function("main")
+        assert func is not None
+        *loads, ret = ir.flatten_to_stmts(func.body)
+        assert isinstance(ret, ir.ReturnStmt) and isinstance(ret.value[0], ir.Call)
+        assert isinstance(loads[-1], ir.AssignStmt)
+        assert ret.value[0].args[0] is loads[-1].var
+        assert [_declared_slot(load) for load in loads] == [1, 0, 3, 2]
+
+    def test_fixed_then_slot_with_unrolled_else_bindings(self):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                y: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if flag > 0:
+                    v: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    alias: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = v
+                else:
+                    for i in pl.unroll(1):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[i], pl.Mem.Vec] = pl.load(x, [i, 0], [1, 64])
+                        alias: pl.Tile[[1, 64], pl.FP32, buf[i], pl.Mem.Vec] = v
+                return pl.store(alias, [0, 0], y)
+
+        func = _unroll_and_ssa(Before).get_function("main")
+        assert func is not None
+        branch = ir.flatten_to_stmts(func.body)[0]
+        assert isinstance(branch, ir.IfStmt) and branch.has_else()
+        for arm, slot in ((branch.then_body, 1), (branch.else_body, 0)):
+            load, *aliases = arm.stmts.stmts
+            assert _declared_slot(load) == slot
+            assert aliases and all(_declared_slot(alias) == slot for alias in aliases)
+            assert isinstance(aliases[-1], ir.AssignStmt)
+            assert any(value is aliases[-1].var for value in arm.yield_values)
+
+    def test_unrolled_branches_yield_their_own_last_tile(self):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                flag: pl.Scalar[pl.INT32],
+                y: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if flag > 0:
+                    for i in pl.unroll(2):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[i], pl.Mem.Vec] = pl.load(x, [i, 0], [1, 64])
+                else:
+                    v: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    for j in pl.unroll(1, -1, -1):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[j], pl.Mem.Vec] = pl.load(x, [j, 0], [1, 64])
+                return pl.store(v, [0, 0], y)
+
+        func = _unroll_and_ssa(Before).get_function("main")
+        assert func is not None
+        branch, ret = ir.flatten_to_stmts(func.body)
+        assert isinstance(branch, ir.IfStmt) and branch.has_else()
+        for arm, slots in ((branch.then_body, [0, 1]), (branch.else_body, [0, 1, 0])):
+            loads = arm.stmts.stmts
+            assert [_declared_slot(load) for load in loads] == slots
+            last = loads[-1]
+            assert isinstance(last, ir.AssignStmt)
+            assert arm.yield_values[0] is last.var
+        assert isinstance(ret, ir.ReturnStmt) and isinstance(ret.value[0], ir.Call)
+        assert ret.value[0].args[0] is branch.return_vars[0]
+
+    def test_reassignment_across_runtime_loop_keeps_declared_slot(self, tmp_path):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                steps: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                for k in pl.range(2):
+                    for i in pl.unroll(2):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[i], pl.Mem.Vec] = pl.load(x, [i, 0], [1, 64])
+                        out = pl.store(v, [i, 0], out)
+                keep: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                v: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                out = pl.store(v, [0, 0], out)
+                out = pl.store(keep, [1, 0], out)
+                while steps > 0:
+                    w: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    out = pl.store(w, [1, 0], out)
+                    steps = steps - pl.const(1, pl.INT32)
+                for j in pl.unroll(2):
+                    w: pl.Tile[[1, 64], pl.FP32, buf[j], pl.Mem.Vec] = pl.load(x, [j, 0], [1, 64])
+                    out = pl.store(w, [j, 0], out)
+                return out
+
+        func = _unroll_and_ssa(Before).get_function("main")
+        assert func is not None
+        # Top-level loads are keep, the reassigned v, and the two versions of w.
+        assert [
+            _declared_slot(stmt)
+            for stmt in ir.flatten_to_stmts(func.body)
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType)
+        ] == [1, 0, 0, 1]
+        ir.compile(Before, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True)
+
+    def test_unroll_preserves_fixed_slot_accumulator(self):
+        """Reassigning a tile with a fixed slot still updates its original binding before SSA."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, x: pl.Tensor[[1, 64], pl.FP32]) -> pl.Tile[[1, 64], pl.FP32]:
+                acc: pl.Tile[[1, 64], pl.FP32, pl.MemRef("buf", slots=2)[0], pl.Mem.Vec] = pl.load(
+                    x, [0, 0], [1, 64]
+                )
+                for _ in pl.unroll(2):
+                    acc = pl.add(acc, 1.0)
+                return acc
+
+        after = passes.unroll_loops()(Before).get_function("main")
+        assert after is not None
+        init, first, second, ret = ir.flatten_to_stmts(after.body)
+        assert isinstance(init, ir.AssignStmt)
+        for update in (first, second):
+            assert isinstance(update, ir.AssignStmt) and isinstance(update.value, ir.Call)
+            assert update.var is update.value.args[0] is init.var
+        assert isinstance(ret, ir.ReturnStmt) and ret.value[0] is init.var
+
+    def test_unroll_preserves_enclosing_iter_arg(self):
+        """The clone_def_vars=false path must also preserve external loop state."""
+
+        @pl.program
+        class Before:
+            @pl.function(strict_ssa=True)
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    for chunk in pl.unroll(2):
+                        _value: pl.Scalar[pl.INDEX] = old + chunk
+                    _result = pl.yield_(old + 16)
+                return pl.assemble(destination, x, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for step, (old,) in pl.range(3, init_values=(0,)):
+                    _value: pl.Scalar[pl.INDEX] = old + pl.const(0, pl.INDEX)
+                    _value_1: pl.Scalar[pl.INDEX] = old + pl.const(1, pl.INDEX)
+                    _result = pl.yield_(old + 16)
+                return pl.assemble(destination, x, [0])
+
+        ir.assert_structural_equal(_unroll_and_ssa(Before), Expected)
+
+    def test_unroll_clones_owned_iter_args(self):
+        """Keeping assignment Vars must not share nested loop definitions between clones."""
+
+        @pl.program
+        class Before:
+            @pl.function(strict_ssa=True)
+            def main(self):
+                for chunk in pl.unroll(2):
+                    for (state,) in pl.while_(init_values=(chunk,)):
+                        pl.cond(state < 3)
+                        _result = pl.yield_(state + 1)
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self):
+                for (state,) in pl.while_(init_values=(pl.const(0, pl.INDEX),)):
+                    pl.cond(state < 3)
+                    _result = pl.yield_(state + 1)
+                for (state_1,) in pl.while_(init_values=(pl.const(1, pl.INDEX),)):
+                    pl.cond(state_1 < 3)
+                    _result_1 = pl.yield_(state_1 + 1)
+
+        # Unroll deliberately shares ordinary return Vars until ConvertToSSA.
+        # Check the final SSA form; printing/reparsing the intermediate shared
+        # loop return definitions cannot preserve their pointer identity.
+        with passes.PassContext([]):
+            after = _unroll_and_ssa(Before)
+        ir.assert_structural_equal(after, Expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SSAForm)
+        assert not passes.PropertyVerifierRegistry.verify(props, after)
 
     def test_simple_unroll(self):
         """Unroll a simple loop with 3 iterations."""
@@ -35,19 +299,23 @@ class TestBasicUnroll:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(3):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 x_0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 x_1: pl.Tensor[[64], pl.FP32] = pl.add(x_0, 1.0)
                 x_2: pl.Tensor[[64], pl.FP32] = pl.add(x_1, 1.0)
-                return x_2
+                return pl.assemble(destination, x_2, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -58,19 +326,23 @@ class TestBasicUnroll:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(0, 6, 2):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 x_0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 x_1: pl.Tensor[[64], pl.FP32] = pl.add(x_0, 1.0)
                 x_2: pl.Tensor[[64], pl.FP32] = pl.add(x_1, 1.0)
-                return x_2
+                return pl.assemble(destination, x_2, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -81,21 +353,25 @@ class TestBasicUnroll:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(3):
                     # ``i`` is an INDEX loop var; a tile/tensor scalar operand may
                     # not carry ``index``, so cast it (see _normalize_scalar_operand).
                     x = pl.add(x, pl.cast(i, pl.INT32))
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 x_0: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(pl.const(0, pl.INDEX), pl.INT32))
                 x_1: pl.Tensor[[64], pl.FP32] = pl.add(x_0, pl.cast(pl.const(1, pl.INDEX), pl.INT32))
                 x_2: pl.Tensor[[64], pl.FP32] = pl.add(x_1, pl.cast(pl.const(2, pl.INDEX), pl.INT32))
-                return x_2
+                return pl.assemble(destination, x_2, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -106,17 +382,21 @@ class TestBasicUnroll:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(1):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 x_0: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return x_0
+                return pl.assemble(destination, x_0, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -135,20 +415,24 @@ class TestBasicUnroll:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(6, 0, -2):
                     # ``i`` is an INDEX loop var; cast before use as a scalar operand.
                     x = pl.add(x, pl.cast(i, pl.INT32))
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 x_0: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(pl.const(6, pl.INDEX), pl.INT32))
                 x_1: pl.Tensor[[64], pl.FP32] = pl.add(x_0, pl.cast(pl.const(4, pl.INDEX), pl.INT32))
                 x_2: pl.Tensor[[64], pl.FP32] = pl.add(x_1, pl.cast(pl.const(2, pl.INDEX), pl.INT32))
-                return x_2
+                return pl.assemble(destination, x_2, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -163,21 +447,31 @@ class TestNestedLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for j in pl.range(n):
                     for i in pl.unroll(2):
                         x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for j, (x_iter,) in pl.range(n, init_values=(x,)):
                     x_0: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, 1.0)
                     x_1: pl.Tensor[[64], pl.FP32] = pl.add(x_0, 1.0)
                     x_rv = pl.yield_(x_1)
-                return x_rv
+                return pl.assemble(destination, x_rv, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -188,10 +482,12 @@ class TestNestedLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(10):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.unroll_loops()(Before)
         ir.assert_structural_equal(After, Before)
@@ -206,16 +502,20 @@ class TestZeroTripLoop:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(0, 0, 1):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(destination, x, [0])
 
         After = _unroll_and_ssa(Before)
         ir.assert_structural_equal(After, Expected)
@@ -253,11 +553,13 @@ class TestParserValidation:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (acc,) in pl.unroll(3, init_values=(x,)):
                     updated = pl.add(acc, 1.0)
                     result = pl.yield_(updated)
-                return result
+                return pl.assemble(destination, result, [0])
 
         restored = pl.parse_program(python_print(Before, format=False))
         ir.assert_structural_equal(Before, restored)
@@ -327,10 +629,12 @@ class Invalid:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(3):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         printed = python_print(Prog)
         assert "pl.unroll(" in printed
@@ -395,10 +699,12 @@ class TestPipelineFallback:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.unroll(3):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         # Run SSA and verifier without UnrollLoops — this validates pipeline
         # robustness before backend codegen.

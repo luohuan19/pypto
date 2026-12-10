@@ -16,6 +16,7 @@ from enum import Enum, unique
 from pathlib import Path
 
 from pypto.compile_profiling import CompileProfiler
+from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as core_ir
 from pypto.pypto_core import passes
 
@@ -158,17 +159,18 @@ class PassManager:
     """
 
     @staticmethod
-    def _get_pass_factories(
+    def _get_frontend_pass_factories(
         strategy: OptimizationStrategy,
-        *,
-        analyze_auto_scopes_for_deps: bool,
     ) -> tuple[PassFactory, ...]:
         """Build the immutable pass-factory recipe for an optimization strategy."""
         if strategy != OptimizationStrategy.Default:
             raise ValueError(f"Unsupported optimization strategy: {strategy!r}")
         tensor_prefix_passes: tuple[PassFactory, ...] = (
+            passes.lower_graph_for_runtime,
+            passes.outline_simt_scopes,
+            passes.outline_reg_scopes,
             # Eliminate FunctionType.Inline functions by splicing their bodies at
-            # every call site. Runs FIRST so no downstream pass observes Inline
+            # every call site after SIMT region semantics are made explicit. No later pass observes Inline
             # functions or Calls to them.
             passes.inline_functions,
             passes.unroll_loops,
@@ -186,137 +188,11 @@ class PassManager:
             passes.outline_graph_scopes,
             passes.outline_incore_scopes,
             passes.outline_cluster_scopes,
+            passes.deduplicate_outlined_kernels,
             passes.convert_tensor_to_tile_ops,
             passes.optimize_orch_tensors,
         )
-        tile_pto_passes: tuple[PassFactory, ...] = (
-            passes.lower_composite_ops,
-            passes.flatten_tile_nd_to_2d,
-            # Rewrite `pl.NZ` tensors into pto-isa's blocked rank-5 form and
-            # retarget their tile.load coordinates. Runs immediately after
-            # FlattenTileNdTo2D so the destination tile is already the logical 2D
-            # operand: blocking a still-ND-rank tile would leave a tile.load whose
-            # annotation and argument ranks cannot both be printed. Flatten skips
-            # its ND2NZ window collapse for NZ sources so the logical window is
-            # still intact here.
-            passes.block_nz_tensor_views,
-            # Physicalize logical MX_A_ZZ / MX_B_NN scale tensors and their
-            # tile.load windows into A5's packed rank-5 SFractal form. This is
-            # independent from NZ blocking and owns its own offset proofs.
-            passes.block_mx_scale_tensor_views,
-            # Expand non-native tile.cast (src,dst) pairs into shortest native
-            # cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
-            # AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
-            passes.legalize_tile_cast,
-            passes.auto_tile_matmul_l0,
-            passes.canonicalize_tile_slice,
-            passes.infer_tile_memory_space,
-            passes.insert_mx_scale_addr,
-            passes.resolve_backend_op_layouts,
-            # RFC #1300: convert AUTO pl.split mixed InCore functions into the explicit
-            # split_aiv form (aiv_shard/aic_gather + halved vector sub-region) so
-            # ExpandMixedKernel folds them into split-stamped tpush/tpop uniformly. This
-            # is the live auto-split lowering path; after it runs every split function
-            # reaches SplitVectorKernel already split_aiv-marked, so SplitVectorKernel
-            # only stamps attrs. Runs immediately before ExpandMixedKernel.
-            passes.lower_auto_vector_split,
-            passes.expand_mixed_kernel,
-            passes.inject_gm_pipe_buffer,
-            passes.split_vector_kernel,
-            # Copy each cross-core tpop's split/pipe-id onto its matching tfree op so
-            # codegen reads them from the op (no codegen-side tpop lookup table). Runs
-            # right after SplitVectorKernel finalizes split on tpops and before
-            # SkewCrossCorePipeline clones tpop/tfree pairs (so clones carry split).
-            passes.stamp_tfree_split,
-            passes.normalize_return_order,
-            passes.skew_cross_core_pipeline,
-            # LowerPipelineToSlots multi-buffers what it can via MemRef slots (one
-            # body, one N-slot allocation) and demotes those loops; every loop it
-            # declines stays ForKind.Pipeline for LowerPipelineLoops to replicate.
-            # It is self-gated on memory_planner=PTOAS, so the default path is
-            # unchanged — hence both passes run, rather than one replacing the other.
-            passes.lower_pipeline_to_slots,
-            passes.lower_pipeline_loops,
-            passes.canonicalize_io_order,
-            # MaterializeTensorStrides fills empty stride slots on every
-            # TensorView with packed canonical strides (RFC #1300 §2.4).
-            passes.materialize_tensor_strides,
-            passes.init_mem_ref,
-            # MaterializeSemanticAliases forces loop-carried / in-place buffers to
-            # share one MemRef (semantics-required aliasing). It always runs; only
-            # legacy opportunistic coalescing is skipped when DSA_RP or PTOAS owns
-            # lifetime reuse.
-            passes.materialize_semantic_aliases,
-            # MemoryReuse coalesces independent tile buffers by lifetime; on
-            # Ascend910B split-AIV it also avoids the load + tpop_from_aic in-place
-            # hazard so a separate legalisation pass is no longer needed.
-            passes.memory_reuse,
-            passes.allocate_memory_addr,
-            passes.fold_no_op_reshape,
-            passes.fuse_create_assemble_to_slice,
-            # Rewrite a managed collective written in a CHIP/L2 orchestration
-            # body into one local builtin AIV task. It runs here,
-            # before DeriveCallDirections, because the emitted call must get its
-            # argument directions and TensorMap task edges derived like any
-            # other kernel call — that is what orders compute -> collective ->
-            # consume inside a single per-rank pipeline. HOST orchestrators are
-            # untouched; they keep the per-device fan-out rail below.
-            passes.lower_l2_tensor_collectives,
-            # Guard dynamic launches before deriving directions and dependencies
-            # so both branches participate in storage/task lineage analysis.
-            passes.legalize_spmd_launches,
-            passes.derive_call_directions,
-            lambda: passes.auto_derive_task_dependencies(analyze_auto_scopes=analyze_auto_scopes_for_deps),
-            passes.expand_manual_phase_fence,
-            # First normalize host allreduce calls that omit signal into the
-            # explicit internal allreduce(data, signal, op=...) form. Then
-            # trace pld.tensor.alloc_window_buffer -> pld.tensor.window ->
-            # dispatch(device=r) / allreduce in each host_orch, materialize
-            # WindowBuffer back-references on every DistributedTensorType view,
-            # and wrap the host_orch body in nested CommDomainScopeStmts.
-            # This sequence runs late, immediately before
-            # LowerHostTensorCollectives, because host_orch is never
-            # tile-lowered and the alloc/window/dispatch/allreduce chain is
-            # still discoverable.
-            passes.synthesize_allreduce_signals,
-            passes.materialize_comm_domain_scopes,
-            passes.lower_host_tensor_collectives,
-            passes.materialize_dist_tensor_ctx,
-            passes.simplify,
-            # Hoist each boundary scalar a Graph body derives out to its call
-            # sites, and reject the graphs the host_build_graph runtime could not
-            # record. Runs here because argument directions and cross-task edges
-            # are already known, while scopes are not yet materialised around the
-            # statements it moves.
-            passes.legalize_graph_boundary,
-            # Insert explicit AUTO RuntimeScopeStmt nodes (function body + for/if
-            # bodies) into Orchestration functions so codegen emits SIMPLER_SCOPE
-            # 1:1 from the IR. Runs after the final Simplify and after every
-            # rewriting transform, so none of them has to reason about the
-            # inserted scope wrappers.
-            passes.materialize_runtime_scopes,
-            # Classify each Orchestration ForStmt iter_arg as a trivial alias or a
-            # materialised rebind carry (and size manual-scope TaskId array
-            # carries), stamping the plan onto ForStmt.attrs. Runs after
-            # MaterializeRuntimeScopes so the classified IR is exactly the IR
-            # orchestration codegen lowers.
-            passes.classify_iter_arg_carry,
-            # Insert a whole-tensor system.cacheinvalid + GM system.fence between
-            # each publishing write and the pld.system.notify that releases it
-            # (data-before-signal, required by the latest PTOAS). Runs dead last,
-            # after every statement-reordering pass, so the inserted ops stay
-            # adjacent to their notify through codegen; additive InCore-only
-            # insertion that touches no property.
-            passes.insert_comm_fence,
-            # Give every device-kernel valid_shape symbol that the kernel cannot
-            # bind (not a physical tensor dim, not a scalar param) a leading
-            # Scalar[INDEX] parameter, fed from the caller's actual valid extent.
-            # Runs dead last: it only extends signatures and call arg lists, and
-            # by here both are final, so no later pass has to account for the
-            # appended parameter.
-            passes.materialize_valid_shape_symbols,
-        )
-        return tensor_prefix_passes + tensor_only_passes + tile_pto_passes
+        return tensor_prefix_passes + tensor_only_passes
 
     @classmethod
     def get_strategy(
@@ -324,11 +200,15 @@ class PassManager:
         strategy: OptimizationStrategy = OptimizationStrategy.Default,
         *,
         analyze_auto_scopes_for_deps: bool = False,
+        backend: _backend_core.Backend | None = None,
+        verify_backend_capabilities: bool = False,
     ) -> "PassManager":
         """Get a PassManager configured for the specified strategy.
 
         Args:
             strategy: The optimization strategy to use (default: Default)
+            backend: Backend that supplies the lowering passes. Defaults to the active target.
+            verify_backend_capabilities: Check the simplified frontend IR against the active target.
             analyze_auto_scopes_for_deps: If True, enable compiler-derived task
                 dependency analysis for AUTO runtime scopes. The default stays
                 False so runtime AUTO tracking remains the only AUTO-scope
@@ -341,6 +221,8 @@ class PassManager:
         """
         return cls(
             strategy,
+            backend=backend,
+            verify_backend_capabilities=verify_backend_capabilities,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
 
@@ -349,11 +231,15 @@ class PassManager:
         strategy: OptimizationStrategy,
         *,
         analyze_auto_scopes_for_deps: bool = False,
+        backend: _backend_core.Backend | None = None,
+        verify_backend_capabilities: bool = False,
     ):
         """Initialize PassManager with a specific strategy.
 
         Args:
             strategy: The optimization strategy to use
+            backend: Backend that supplies the lowering passes. Defaults to the active target.
+            verify_backend_capabilities: Check the simplified frontend IR against the active target.
             analyze_auto_scopes_for_deps: If True, enable compiler-derived task
                 dependency analysis for AUTO runtime scopes.
         """
@@ -372,44 +258,35 @@ class PassManager:
         ctx = passes.PassContext.current()
         # The construction-time planner fixes the pass list: DSA_RP drops
         # MemoryReuse, while PTOAS drops MemoryReuse + AllocateMemoryAddr.
-        # Planner-gated pass behaviour
-        # (AutoTileMatmulL0's dbC=2) reads the planner again at execution time, so
-        # run_passes re-asserts the run-time planner still matches this one — otherwise a
-        # PassManager built outside PTOAS but run inside a PTOAS context would keep
-        # MemoryReuse yet still select dbC=2, coalescing the two co-live L0C accumulators
-        # into one shrunk single-buffer tile (see _check_planner_consistency).
+        # Storage planning and lowering read the planner at execution time, so
+        # run_passes requires it to match the planner that selected this recipe.
+        # Otherwise, the pass list could retain legacy planning passes while
+        # execution requests a different allocation route. AutoTile also uses
+        # the active planner to retain automatic dbC only for PTOAS.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
-        skipped_mem_planning_passes: tuple[str, ...]
-        if self._construction_planner == passes.MemoryPlanner.PTOAS:
-            skipped_mem_planning_passes = ("MemoryReuse", "AllocateMemoryAddr")
-        elif self._construction_planner == passes.MemoryPlanner.DSA_RP:
-            skipped_mem_planning_passes = ("MemoryReuse",)
-        else:
-            skipped_mem_planning_passes = ()
-
-        # The C++ pipeline is the single source of truth for both pass objects
-        # and names. Strategy recipes contain factories only; names always come
-        # from the constructed Pass instances.
+        if backend is None and ctx is not None:
+            backend = ctx.try_get_backend()
+        if backend is None:
+            # Standalone pipeline inspection must leave global target selection untouched.
+            backend = (
+                _backend_core.get_backend()
+                if _backend_core.is_backend_configured()
+                else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
+            )
         self._pipeline = passes.PassPipeline()
-        pass_factories = self._get_pass_factories(
-            strategy,
-            analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
-        )
-        for pass_factory in pass_factories:
-            pass_obj = pass_factory()
-            if self._construction_buffer_ir and pass_obj.get_name() == "MaterializeSemanticAliases":
-                self._pipeline.add_pass(passes.select_buffer_ir_functions())
-            if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
-                self._pipeline.add_pass(passes.verify_tile_storage())
-            if pass_obj.get_name() in skipped_mem_planning_passes:
-                continue
-            self._pipeline.add_pass(pass_obj)
-            if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
-                self._pipeline.add_pass(passes.verify_tile_storage(allocated=True))
+        for factory in self._get_frontend_pass_factories(strategy):
+            self._pipeline.add_pass(factory())
+            if verify_backend_capabilities and factory is passes.simplify:
+                # Simplify drops dead branches before we check frontend ops that lowering may erase.
+                self._pipeline.add_pass(passes.verify_backend_capabilities(backend))
 
-        if self._construction_buffer_ir:
-            self._pipeline.add_pass(passes.lower_tile_to_buffer())
+        backend.populate_lowering_passes(
+            self._pipeline,
+            _backend_core.BackendLoweringOptions(
+                self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
+            ),
+        )
 
     @property
     def passes(self) -> tuple[passes.Pass, ...]:
@@ -425,9 +302,8 @@ class PassManager:
         """Reject memory-planner or Buffer IR mode changes after construction.
 
         The pass list is fixed at construction: DSA_RP drops ``MemoryReuse`` and
-        PTOAS also drops ``AllocateMemoryAddr``. Planner-gated pass behaviour,
-        including ``AutoTileMatmulL0``'s dbC=2 selection, reads
-        ``GetMemoryPlanner()`` at execution time. Constructing under one planner
+        PTOAS also drops ``AllocateMemoryAddr``. Storage planning and lowering
+        read ``GetMemoryPlanner()`` at execution time. Constructing under one planner
         and running under another would therefore combine the wrong pass list
         with the chosen lowering. ``compile()`` builds and runs under one
         context, so this guard only catches direct PassManager misuse. The Buffer
@@ -571,15 +447,16 @@ class PassManager:
         # so callers' diagnostic intent isn't reset.
         outer_instruments = list(ctx.get_instruments()) if ctx else []
         level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Propagate the outer memory planner AND the legacy-PYPTO dbC=2 opt-in: a nested
-        # PassContext otherwise resets them to the binding defaults, which silently
-        # disables planner-gated pass behaviour (AutoTileMatmulL0's dbC=2 tile
-        # selection reads GetMemoryPlanner() + GetEnablePyptoL0cDoubleBuffer()
-        # *during* pass execution) whenever the pipeline dumps IR.
+        # Preserve the caller's planner and legacy compatibility flag in the
+        # nested dump context. The planner must match the fixed pass list, and
+        # dumping IR must not reset caller-visible context state. The flag no
+        # longer enables automatic dbC, but remains stored and forwarded.
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
+        sync = ctx.get_sync_strategy() if ctx else passes.AutoSyncStrategy.EVENT
         outer_phase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if outer_phase == passes.DiagnosticPhase.POST_PASS:
             inner_phase = passes.DiagnosticPhase.PRE_PIPELINE
@@ -595,6 +472,8 @@ class PassManager:
             dbc_flag,
             runtime,
             buffer_ir,
+            software_pipeline,
+            sync_strategy=sync,
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -626,13 +505,15 @@ class PassManager:
         ctx = passes.PassContext.current()
         outer_instruments = list(ctx.get_instruments()) if ctx else []
         level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Propagate the outer memory planner, the legacy-PYPTO dbC=2 opt-in and the
-        # runtime ABI (see run_passes) so profiling doesn't silently reset them and
-        # disable planner- or runtime-gated behaviour.
+        # Preserve the planner, runtime ABI, and stored legacy compatibility
+        # flag just as the dump path does. Profiling must not change planning
+        # or reset context state; the flag no longer enables automatic dbC.
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
+        sync = ctx.get_sync_strategy() if ctx else passes.AutoSyncStrategy.EVENT
         dphase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if ctx:
             disabled = ctx.get_disabled_diagnostics()
@@ -649,6 +530,8 @@ class PassManager:
             dbc_flag,
             runtime,
             buffer_ir,
+            software_pipeline,
+            sync_strategy=sync,
         ):
             try:
                 return self._pipeline.run(input_ir)

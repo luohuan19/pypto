@@ -29,6 +29,94 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
   `tput/tget/tnotify/twait` does not count as ST coverage for
   `tbroadcast/tgather/tscatter/treduce`.
 
+## Planner View Compilation Guard
+
+The `system-tests-a5sim` CI job runs the `fillpad_inplace` planner/view regressions
+with its pinned PTOAS installation, before installing the device runtime:
+
+```bash
+python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -v
+```
+
+`--require-ptoas` fails test setup when PTOAS is missing, cannot run, or is older
+than the supported version, so native compilation cannot silently skip for a
+missing compiler. The tests cover PTOAS-owned memory planning and the PYPTO/DSA_RP
+comparison paths on both backends. This guard checks MLIR and compilation to C++;
+it does not replace device numerical tests or exhaustively validate the planner.
+
+For an allocation-backed input, the padded result uses a dynamic-valid reshape
+alias initialized to the full tile extent. This preserves subsequent
+`set_validshape` updates, including runtime bounds and uses of the original padded
+handle. This includes allocations declared at function entry for `if/else` results.
+Slice and other non-mutable view inputs retain the static-valid lowering;
+the existing restrictions on updating their validity still apply.
+
+The shared `EnsureTileViewSsa` helper handles typed alias creation and explicit
+runtime-validity initialization. Callers supply the initial extents in physical
+tile coordinates; choosing the full extent remains part of fillpad's semantics.
+An initialized mutable alias always receives a fresh handle, even if its type
+matches the source: their current runtime extents can differ. Existing static
+view callers keep their original behavior. Fillpad uses this helper only on the
+PTOAS planner path; PYPTO and DSA_RP retain their address-backed lowering.
+
+To extend this guard, add `@pytest.mark.ptoas_compile` to a regression test under
+`tests/ut/codegen/`. The test must assert the relevant generated-code semantics
+and actually invoke PTOAS compilation; the marker only selects tests. CI discovers
+marked tests across this directory, so new operators or test files need no workflow
+change. Keep `--require-ptoas` in CI to reject an unavailable compiler.
+
+After installing the runtime, the same CI job also runs the existing
+`fillpad_inplace` numerical tests with PTOAS memory planning on both simulators:
+
+```bash
+python -m pytest tests/st/runtime/ops/test_fillpad_inplace.py --memory-planner=ptoas --platform=a2a3sim,a5sim --forked -v
+```
+
+The six basic cases compare the full `[64, 64]` output against a reference: the first
+48 rows retain the input, and the last 16 rows contain zero, positive infinity,
+or negative infinity. Six more cases cover padding followed by static/runtime
+validity updates and another fill through the original padded alias. Four additional
+cases exercise both paths of an `if/else` result before padding and narrowing.
+Two further cases repeat the same padding mode after narrowing, checking that
+equal source/destination types still retain independent valid extents. This
+complements the compilation guard with simulator numerical coverage; it does not
+establish on-device correctness for every view
+composition covered by the compilation tests.
+
+## Cast Scratch Planning
+
+On A2/A3, non-saturating FP32 -> INT16 and FP16 -> INT16/INT8/UINT8 casts
+need scratch storage. PyPTO and DSA-RP materialize it in `InitMemRef` for PTOAS
+level 3. With the PTOAS planner, level 2 owns that allocation: codegen supplies
+static-valid source/destination reshape views while keeping the one-input
+`pto.tcvt` form. These views alias the existing buffers and preserve the actual
+valid shape, including partial tiles.
+The cast rule registered with `f_plan_scratch` in `pto_ops_cast.cpp` owns scratch
+selection, sizing, and dtype. InitMemRef and codegen query it through
+`Backend::PlanOpScratch("tile.cast", request)`. InitMemRef materializes only a
+`Required` specification; incomplete geometry returns `Unknown` and is diagnosed
+at the call site, rather than being treated as no scratch.
+An explicitly supplied `tmp` bypasses this synthesis rule and keeps its own type
+and capacity. Rank-one sources with explicit scratch remain supported: codegen
+maps their shape and static validity from `[N]` to `[1, N]`.
+
+A2/A3 narrowing casts use disjoint source and destination storage, following
+the shared allocation and codegen safety rule described in
+[MemoryReuse](passes/40-memory_reuse.md). Static-valid views preserve each
+operand's existing storage; they do not make the cast source and destination alias.
+
+Only scratch-backed casts (or an explicit tmp on A2/A3) require static validity.
+Native saturating casts, other native conversions, and A5 casts retain their
+existing dynamic-validity behavior. Runtime validity on an A2/A3 scratch-backed
+cast remains unsupported and is diagnosed before invoking PTOAS.
+
+`tests/ut/codegen/test_ptoas_planner_views.py` checks all four conversion pairs,
+both saturation modes, both backends, all three planners, and full/partial tiles;
+it also invokes native PTOAS compilation when installed. CI runs
+`tests/st/runtime/ops/test_cast_saturation.py` on the A2/A3 simulator to compare
+exact numerical results across planners and verify that partial stores preserve
+output elements outside the valid rectangle.
+
 ## Legend
 
 - **Level**: PyPTO registration/generation level (tile / tensor / tile+tensor / comm /
@@ -60,8 +148,8 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 | pto.subview | — | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.set_validshape | .SetValidShape | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Buffer IDs (2)** |  |  |  |  |  |  |  |  |
-| pto.get_buf | get_buf | internal | ✅ | — | — | — | — | compile-time/allocation helper; no standalone ST |
-| pto.rls_buf | rls_buf | internal | ✅ | — | — | — | — | compile-time/allocation helper; no standalone ST |
+| pto.get_buf | get_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.get_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
+| pto.rls_buf | rls_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.rls_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
 | **DMA Data Movement (10)** |  |  |  |  |  |  |  |  |
 | pto.tload | TLOAD | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tprefetch | TPREFETCH | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
@@ -74,18 +162,18 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 | pto.tmov | TMOV / TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.ttrans | TTRANS | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Matrix Computation (12)** |  |  |  |  |  |  |  |  |
-| pto.tmatmul | TMATMUL | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tmatmul.acc | TMATMUL_ACC | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tmatmul.mx | TMATMUL_MX | tile | ✅ | ✅ | ✅ | ✅ | — | A5 MXFP8 host-prequant frontend+codegen+ST; FP4 input is limited to FP4×FP8 with an explicit lhs FP4→FP8 cast; native FP4×FP4 is deferred; see [operators MX constraints](ir/05-operators.md#mx--ascend950-pto-isa-constraints) |
-| pto.tmatmul.mx.acc | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 frontend+codegen+ST (`tile.matmul_mx_acc`) |
-| pto.tmatmul.mx.bias | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen (`tile.matmul_mx_bias`); ST pending |
-| pto.tgemv | TGEMV | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed; A5 hardware validation is pending |
-| pto.tgemv.acc | TGEMV_ACC | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed; A5 hardware validation is pending |
-| pto.tgemv.bias | TGEMV_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed; A5 hardware validation is pending |
-| pto.tgemv.mx | TGEMV_MX | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
-| pto.tgemv.mx.acc | TGEMV_MX (overload) | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
-| pto.tgemv.mx.bias | TGEMV_MX (overload) | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
+| pto.tmatmul | TMATMUL | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 also accepts mixed FP8 operand pairs (E4M3FN x E5M2 in either order), E5M2 x E5M2 and HF8 x HF8; see [Cube operand dtype pairs](ir/05-operators.md#cube-operand-dtype-pairs) |
+| pto.tmatmul.acc | TMATMUL_ACC | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Same A5 operand pairs as `pto.tmatmul`; acc_in stays FP32 |
+| pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | Same pairs as `pto.tmatmul`, with FP32 bias for floating-point operands and INT32 for INT8. The existing interface accepts `acc_phase` and checks the matching final store. |
+| pto.tmatmul.mx | TMATMUL_MX | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 host-prequant frontend+codegen+ST for all four E4M3FN/E5M2 pairs; native FP4×FP4 tiles use PTOAS v0.72 logical Cube dimensions; mixed FP4/FP8 requires an explicit cast; see [operators MX constraints](ir/05-operators.md#mx--ascend950-pto-isa-constraints) A5 task-submit ST covers `AccPhase.Partial` for E4M3FN × E5M2. |
+| pto.tmatmul.mx.acc | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 frontend+codegen+ST for all four E4M3FN/E5M2 pairs (`tile.matmul_mx_acc`) A5 task-submit ST covers `AccPhase.Final` for E4M3FN × E5M2. |
+| pto.tmatmul.mx.bias | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 frontend+codegen+ST for all four E4M3FN/E5M2 pairs (`tile.matmul_mx_bias`) A5 task-submit ST covers `AccPhase.Final` for E4M3FN × E5M2. |
+| pto.tgemv | TGEMV | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed. Shares `pto.tmatmul`'s operand-pair table, so A5 also accepts the four FP8 pairs (E4M3FN / E5M2, either order) and HF8 x HF8; see [Cube operand dtype pairs](ir/05-operators.md#cube-operand-dtype-pairs). A5 ST covers every dtype (the static-valid Acc bridge is what makes a5 GEMV assemble at all) |
+| pto.tgemv.acc | TGEMV_ACC | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed. Same A5 operand pairs as `pto.tgemv`; acc_in stays FP32. A5 ST covers every dtype, split-K and `init_cond` |
+| pto.tgemv.bias | TGEMV_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed. Same A5 operand pairs as `pto.tgemv`; bias stays FP32. A5 ST covers every dtype |
+| pto.tgemv.mx | TGEMV_MX | tile | ✅ | ✅ | ❌ | ✅ | — | A5 task-submit ST covers E4M3FN × E5M2 `AccPhase.Partial`. Explicit `acc_phase` and packed MXFP4 are supported. |
+| pto.tgemv.mx.acc | TGEMV_MX (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 task-submit ST covers E4M3FN × E5M2 `AccPhase.Final`. Explicit `acc_phase` and packed MXFP4 are supported. |
+| pto.tgemv.mx.bias | TGEMV_MX (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 task-submit ST covers E4M3FN × E5M2 bias. Explicit `acc_phase` and packed MXFP4 are supported. |
 | **Vector Arithmetic and Math (42)** |  |  |  |  |  |  |  |  |
 | pto.tadd | TADD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tsub | TSUB | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -187,13 +275,13 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | tensor flat-element Vec interface via `pl.gather(src, index=idx)` when src remains in GM; canonical tile Vec/Mat overloads with row/elem coalesce; expanded Vec/Mat matrix pending |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ❌ | ❌ | ✅ | — | emitted by `tile.assemble` / automatic matmul lowering |
-| pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — |  |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` and automatic matmul lowering emit TINSERT. Acc-to-Mat windows on A2/A3 and A5 accept a numeric scale, runtime FP32 multiplier or INT64/UINT64 control word. |
+| pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | Includes A5 `tile.extract_into` with an explicit dense L0 destination (CPU codegen/BiSheng validation) |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | the current codegen emits `pto.tfillpad` |
-| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
-| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
+| pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | emits `pto.tfillpad`; PTOAS planning preserves the destination pad/full validity with a `pto.treshape` alias; allocation-backed results retain runtime validity updates |
+| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
+| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | On A2/A3 and A5, `tile.assemble(..., pre_quant=controls)` emits the `fp` operand of `pto.tinsert` for packed per-column controls in `Mem.Scaling`. Device ST checks ReLU, a nonzero row offset and preservation outside the valid window. |
 | **Sorting (2)** |  |  |  |  |  |  |  |  |
 | pto.tsort32 | TSORT32 | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tmrgsort | TMRGSORT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -205,12 +293,11 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 | pto.tgetval | .GetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.read` |
 | pto.tsetval | .SetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.write` |
 | **MX Quantization (6)** |  |  |  |  |  |  |  |  |
-| pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen; Mat→scale `tmov` emitted in source order, PTOAS `PTOA5NormalizeTMovPass` reorders bind-before-fill; see [operators MX constraints](ir/05-operators.md#mx--ascend950-ptoas-constraints) |
-| pto.tmov.fp | TMOV_FP | tile | ✅ | ❌ | ❌ | ❌ | — | backend hook exists; IR/Python frontend and ST are missing |
-| pto.tquant | TQUANT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
-| pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 MXFP8-only standalone quantization frontend+codegen+hardware ST (`group_axis` A/B); MXFP4 quant deferred |
-| pto.tstore_fp | TSTORE_FP | tile | ✅ | ❌ | ❌ | ❌ | — | the current backend emits `pto.tstore.fp` |
-| pto.tdequant | TDEQUANT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
+| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 support packed per-column controls and Partial/Final store phases. A5 also supports ND/DN Mat output. |
+| pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
+| pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
+| pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | The per-column form is `pto.tstore ins(%acc ... fp %scale ...)`. Both frontends select it with `pre_quant=scale`. |
+| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | `pl.dequant` converts signed INT8 or INT16 to FP32 on Ascend910 and Ascend950 using per-row FP32 scales and offsets. |
 | **Synchronization (8)** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.barrier_sync | barrier lowering | internal | ✅ | — | — | — | — | internal synchronization/scheduling primitive; no standalone ST |
@@ -230,7 +317,7 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 | pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

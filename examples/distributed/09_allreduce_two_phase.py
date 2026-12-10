@@ -28,6 +28,10 @@ slices, compared with a tolerance. Run at P>=4 to see the traffic difference
 from mesh (P=2 collapses the two algorithms into the same exchange).
 
 Run + walkthrough: see docs/en/user/distributed/14-allreduce_two_phase.md
+
+Legacy Python API example: platform= calls below are retained for compatibility
+and emit DeprecationWarning. New Python code should use backend_type and
+execution_mode; see docs/en/dev/08-entry-points.md#legacy-platform-examples.
 """
 
 import argparse
@@ -63,11 +67,11 @@ def build_two_phase_allreduce(nr: int):
         def reduce_step(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             result: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, nr], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Chip kernel: stage, barrier, reduce-scatter, barrier, all-gather."""
             ctx = pld.get_comm_ctx(data)
             my_rank = pld.rank(ctx)
@@ -139,19 +143,17 @@ def build_two_phase_allreduce(nr: int):
                 )
                 y = pl.store(recv, [0, c * chunk], y)
 
-            return y
-
         @pl.function(type=pl.FunctionType.Orchestration)
         def per_rank(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             result: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, nr], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: one incore call, on this device."""
-            return self.reduce_step(x, y, data, result, signal)
+            self.reduce_step(x, data, result, signal, y)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def two_phase_allreduce(
@@ -167,7 +169,7 @@ def build_two_phase_allreduce(nr: int):
                 data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
                 result = pld.window(result_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [2, nr], dtype=pl.INT32)
-                self.per_rank(x[r], y[r], data, result, signal, device=r)
+                self.per_rank(x[r], data, result, signal, y[r], device=r)
             return y
 
     return TwoPhaseAllreduce

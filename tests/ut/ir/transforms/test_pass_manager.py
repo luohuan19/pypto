@@ -10,20 +10,26 @@
 """Unit tests for PassManager and Pass classes."""
 
 import os
+from typing import cast
 
 import pytest
 from pypto import DataType, ir, passes
+from pypto.pypto_core.backend import Backend
 
 TENSOR_ONLY_PASSES = [
     "OutlineHierarchyScopes",
     "OutlineGraphScopes",
     "OutlineIncoreScopes",
     "OutlineClusterScopes",
+    "DeduplicateOutlinedKernels",
     "ConvertTensorToTileOps",
     "OptimizeOrchTensors",
 ]
 
 TENSOR_OPTIMIZATION_PASSES = [
+    "LowerGraphForRuntime",
+    "OutlineSimtScopes",
+    "OutlineRegScopes",
     "InlineFunctions",
     "UnrollLoops",
     "CtrlFlowTransform",
@@ -35,7 +41,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "LowerCompositeOps",
     "FlattenTileNdTo2D",
     "BlockNzTensorViews",
-    "BlockMxScaleTensorViews",
+    "LegalizeMxScaleTensorViews",
     "LegalizeTileCast",
     "AutoTileMatmulL0",
     "CanonicalizeTileSlice",
@@ -53,9 +59,12 @@ TENSOR_OPTIMIZATION_PASSES = [
     "LowerPipelineLoops",
     "CanonicalizeIOOrder",
     "MaterializeTensorStrides",
+    "MaterializeSimtOutputs",
+    "SpecializeSimtHelpers",
     "InitMemRef",
     "SelectBufferIRFunctions",
     "MaterializeSemanticAliases",
+    "IRVerifier",
     "MemoryReuse",
     "VerifyTileStorage",
     "AllocateMemoryAddr",
@@ -77,6 +86,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "ClassifyIterArgCarry",
     "InsertCommFence",
     "MaterializeValidShapeSymbols",
+    "IRVerifier",
     "LowerTileToBuffer",
 ]
 
@@ -106,24 +116,18 @@ class TestPassManagerBasics:
             # rules out, so exercising it requires stepping outside the annotation.
             ir.PassManager.get_strategy("NotAStrategy")  # type: ignore[arg-type]
 
-    def test_auto_scope_deps_switch_forwarded_to_pass_factory(self, monkeypatch):
-        """PassManager forwards the high-level AUTO-scope deps switch."""
-        import pypto.ir.pass_manager as pass_manager_mod  # noqa: PLC0415
+    def test_explicit_backend_owns_lowering_and_receives_options(self):
+        captured = []
 
-        captured: list[bool] = []
+        class CustomBackend:
+            def populate_lowering_passes(self, pipeline, options):
+                captured.append(options.analyze_auto_scopes_for_deps)
+                pipeline.add_pass(passes.simplify())
 
-        def fake_auto_deps(*, analyze_auto_scopes=False):
-            captured.append(analyze_auto_scopes)
-            return passes.simplify()
-
-        monkeypatch.setattr(pass_manager_mod.passes, "auto_derive_task_dependencies", fake_auto_deps)
-
-        ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
-        ir.PassManager.get_strategy(
-            ir.OptimizationStrategy.Default,
-            analyze_auto_scopes_for_deps=True,
-        )
-
+        custom = cast(Backend, CustomBackend())
+        for analyze in (False, True):
+            pm = ir.PassManager.get_strategy(backend=custom, analyze_auto_scopes_for_deps=analyze)
+            assert pm.pass_names == [*TENSOR_OPTIMIZATION_PASSES[:17], "Simplify"]
         assert captured == [False, True]
 
     def test_pipeline_is_single_source_of_passes_and_names(self):
@@ -158,7 +162,7 @@ class TestPassManagerExecution:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         pm = ir.PassManager.get_strategy()
         program = ir.Program([func], "test_run_with_implicit_default_strategy", ir.Span.unknown())
         result = pm.run_passes(program)
@@ -198,13 +202,13 @@ class TestPassManagerWithProgram:
         x1 = ir.Var("x", ir.ScalarType(dtype), span)
         z1 = ir.Var("z", ir.ScalarType(dtype), span)
         assign1 = ir.AssignStmt(z1, x1, span)
-        func1 = ir.Function("func1", [x1], [ir.ScalarType(dtype)], assign1, span)
+        func1 = ir.Function("func1", [x1], [], assign1, span)
 
         # Create second function
         x2 = ir.Var("x", ir.ScalarType(dtype), span)
         z2 = ir.Var("z", ir.ScalarType(dtype), span)
         assign2 = ir.AssignStmt(z2, x2, span)
-        func2 = ir.Function("func2", [x2], [ir.ScalarType(dtype)], assign2, span)
+        func2 = ir.Function("func2", [x2], [], assign2, span)
 
         # Create program with both functions
         program = ir.Program([func1, func2], "test_program", span)
@@ -230,7 +234,7 @@ class TestPassManagerWithProgram:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("single_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("single_func", [x], [], assign, span)
 
         # Create program with single function
         program = ir.Program([func], "single_func_program", span)
@@ -247,14 +251,12 @@ class TestPassManagerWithProgram:
 
 
 class TestPassManagerPlannerGate:
-    """The dbC=2 planner gate.
+    """Keep the construction-time pass list consistent with execution-time planning.
 
-    The pass LIST is fixed at construction (``MemoryReuse`` / ``AllocateMemoryAddr``
-    are dropped only when the construction-time context selects PTOAS), while dbC=2 is
-    selected from the *run-time* planner inside ``AutoTileMatmulL0``. If the two
-    disagree, a pipeline that still contains ``MemoryReuse`` would run while the chooser
-    picks dbC=2 -> the two co-live L0C accumulators get coalesced. ``run_passes`` must
-    fail loud instead.
+    DSA_RP omits ``MemoryReuse``; PTOAS also omits ``AllocateMemoryAddr``. The
+    run-time context must match the planner that chose those passes, rather
+    than combine one planner's recipe with another planner's storage lowering.
+    The planner also controls whether AutoTile may enumerate automatic dbC.
     """
 
     @staticmethod
@@ -263,7 +265,7 @@ class TestPassManagerPlannerGate:
         dt = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dt), span)
         z = ir.Var("z", ir.ScalarType(dt), span)
-        func = ir.Function("f", [x], [ir.ScalarType(dt)], ir.AssignStmt(z, x, span), span)
+        func = ir.Function("f", [x], [], ir.AssignStmt(z, x, span), span)
         return ir.Program([func], "p", span)
 
     def test_construct_pypto_run_ptoas_raises(self):
@@ -319,7 +321,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
@@ -345,7 +347,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
@@ -359,7 +361,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         log: list[str] = []
@@ -393,8 +395,8 @@ class TestPassManagerDumpIR:
         acc = ir.TileType(dims, DataType.FP32, None, None, ir.MemorySpace.Acc)
         t = ir.Var("t", acc, span)
         z = ir.Var("z", acc, span)
-        body = ir.SeqStmts([ir.AssignStmt(z, t, span), ir.ReturnStmt([z], span)], span)
-        func = ir.Function("main", [t], [acc], body, span)
+        body = ir.SeqStmts([ir.AssignStmt(z, t, span), ir.ReturnStmt(span)], span)
+        func = ir.Function("main", [t], [], body, span)
         return ir.Program([func], "acc_dump_test", span)
 
     @pytest.mark.parametrize("dump_arg", [True, ir.PassDumpLevel.CONCISE])

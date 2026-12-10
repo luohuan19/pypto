@@ -16,7 +16,7 @@ from pl.at().
 """
 
 import warnings
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 import pypto.language as pl
 import pytest
@@ -50,10 +50,12 @@ def test_parse_optimizations_split_only_up_down():
     """optimizations=[pl.split(UP_DOWN)] → InCore with split=UP_DOWN."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -65,10 +67,12 @@ def test_parse_optimizations_split_only_left_right():
     """optimizations=[pl.split(LEFT_RIGHT)] → InCore with split=LEFT_RIGHT."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.LEFT_RIGHT)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -80,10 +84,12 @@ def test_parse_optimizations_empty_list_is_plain_incore():
     """optimizations=[] → InCore with no split."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -100,10 +106,12 @@ def test_new_optimizations_kwarg_emits_no_warning():
         warnings.simplefilter("error", DeprecationWarning)
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 # ─── Validation errors on optimizations= entries ──────────────────────────────
@@ -114,13 +122,15 @@ def test_optimizations_must_be_list():
     with pytest.raises(ParserSyntaxError, match="must be a list literal"):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(
                 level=pl.Level.CORE_GROUP,
                 optimizations=pl.split(pl.SplitMode.UP_DOWN),  # type: ignore[arg-type]
             ):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 def test_duplicate_split_errors():
@@ -157,10 +167,12 @@ def test_split_none_in_list_is_accepted_as_nosplit():
     """
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.NONE)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -231,13 +243,15 @@ def test_fully_qualified_split():
     """pl.optimizations.split(...) also works."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(
             level=pl.Level.CORE_GROUP,
             optimizations=[pl.optimizations.split(pl.SplitMode.UP_DOWN)],
         ):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -249,13 +263,15 @@ def test_fully_qualified_cross_core_slot():
     """pl.optimizations.cross_core_slot(...) also works."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(
             level=pl.Level.CORE_GROUP,
             optimizations=[pl.optimizations.cross_core_slot(slot_num=4)],
         ):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -273,10 +289,12 @@ def test_parse_optimizations_cross_core_slot_only():
     """
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.cross_core_slot(slot_num=4)]):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -289,13 +307,15 @@ def test_parse_optimizations_split_and_cross_core_slot():
     """The two entries are orthogonal and combine in one list."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(
             level=pl.Level.CORE_GROUP,
             optimizations=[pl.split(pl.SplitMode.UP_DOWN), pl.cross_core_slot(slot_num=16)],
         ):
             y = pl.add(x, x)
-        return y
+        return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -323,7 +343,9 @@ def test_cross_core_slot_conflicts_with_deprecated_split_slot_num():
     with pytest.raises(ParserSyntaxError, match="sets the cross-core slot count twice"):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(
                 level=pl.Level.CORE_GROUP,
                 optimizations=[
@@ -332,7 +354,7 @@ def test_cross_core_slot_conflicts_with_deprecated_split_slot_num():
                 ],
             ):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 def test_cross_core_slot_conflict_detected_in_either_order():
@@ -340,7 +362,9 @@ def test_cross_core_slot_conflict_detected_in_either_order():
     with pytest.raises(ParserSyntaxError, match="sets the cross-core slot count twice"):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(
                 level=pl.Level.CORE_GROUP,
                 optimizations=[
@@ -349,7 +373,7 @@ def test_cross_core_slot_conflict_detected_in_either_order():
                 ],
             ):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 def test_cross_core_slot_requires_slot_num_keyword():
@@ -357,10 +381,12 @@ def test_cross_core_slot_requires_slot_num_keyword():
     with pytest.raises(ParserSyntaxError, match="requires the slot_num="):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.cross_core_slot()]):  # type: ignore[call-arg]
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
 
 def test_cross_core_slot_rejects_positional_arg():
@@ -453,13 +479,15 @@ def test_split_slot_num_emits_deprecation_warning():
     with pytest.warns(DeprecationWarning, match="pl.cross_core_slot"):
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(
                 level=pl.Level.CORE_GROUP,
                 optimizations=[pl.split(pl.SplitMode.UP_DOWN, slot_num=4)],
             ):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
     scope = _find_scope_stmt(f.body)
     assert scope is not None
@@ -480,10 +508,71 @@ def test_split_without_slot_num_emits_no_warning():
         warnings.simplefilter("error", DeprecationWarning)
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def f(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
+
+
+@pytest.mark.parametrize("scope", ["at", "for_spmd", "with_spmd", "with_spmd_id"])
+@pytest.mark.parametrize("split", [False, True])
+def test_local_slot_num_scope_roundtrip(scope, split):
+    """Both depths survive every scope spelling, with and without splitting."""
+    entries = "pl.cross_core_slot(slot_num=4, local_slot_num=1)"
+    if split:
+        entries = "pl.split(pl.SplitMode.UP_DOWN), " + entries
+    headers = {
+        "at": f"with pl.at(level=pl.Level.CORE_GROUP, optimizations=[{entries}]):",
+        "for_spmd": f"for i in pl.spmd(4, optimizations=[{entries}]):",
+        "with_spmd": f"with pl.spmd(4, optimizations=[{entries}]):",
+        "with_spmd_id": f"with pl.spmd(4, optimizations=[{entries}]) as i:",
+    }
+    before = parse_program(
+        "@pl.program\nclass Program:\n"
+        "    @pl.function(type=pl.FunctionType.Orchestration)\n"
+        "    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:\n"
+        f"        {headers[scope]}\n"
+        "            block = pl.tile.get_block_idx()\n"
+        "            y = pl.add(x, x)\n"
+        "        return y\n"
+    )
+    printed = str(before)
+    assert "pl.cross_core_slot(slot_num=4, local_slot_num=1)" in printed
+    ir.assert_structural_equal(before, parse_program(printed))
+    outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    incore = [f for f in outlined.functions.values() if f.func_type == ir.FunctionType.InCore]
+    assert len(incore) == 1
+    assert incore[0].attrs["slot_num"] == 4
+    assert incore[0].attrs["local_slot_num"] == 1
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "True", "1.5", "5"])
+def test_local_slot_num_parser_rejects_invalid_depth(value):
+    source = (
+        "@pl.program\nclass Program:\n"
+        "    @pl.function\n"
+        "    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:\n"
+        "        with pl.at(level=pl.Level.CORE_GROUP, "
+        f"optimizations=[pl.cross_core_slot(slot_num=4, local_slot_num={value})]):\n"
+        "            y = pl.add(x, x)\n"
+        "        return y\n"
+    )
+    with pytest.raises(ParserSyntaxError, match="local_slot_num"):
+        parse_program(source)
+
+
+def test_local_slot_num_factory_defaults_and_validation():
+    assert pl.cross_core_slot(slot_num=4).local_slot_num is None
+    assert pl.cross_core_slot(slot_num=4, local_slot_num=1).local_slot_num == 1
+    assert pl.cross_core_slot(slot_num=4, local_slot_num=4).local_slot_num == 4
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, 5])
+def test_local_slot_num_factory_rejects_invalid_depth(value: Any):
+    with pytest.raises(ValueError, match="local_slot_num"):
+        pl.cross_core_slot(slot_num=4, local_slot_num=value)
 
 
 if __name__ == "__main__":

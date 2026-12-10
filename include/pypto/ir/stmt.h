@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,17 +61,20 @@ enum class ForKind : uint8_t {
 };
 
 /**
- * @brief Distinguishes different scope kinds
+ * @brief Hardware-loop intent, independent of scheduling kind
  */
-enum class ScopeKind : uint8_t {
-  InCore = 0,      ///< InCore scope for AICore sub-graphs
-  Cluster = 2,     ///< Cluster scope for co-scheduled AIC + AIV groups
-  Hierarchy = 3,   ///< Distributed hierarchy scope (uses level_/role_ on ScopeStmt)
-  Spmd = 4,        ///< SPMD dispatch scope (core_num/sync_start on ScopeStmt)
-  Runtime = 5,     ///< Runtime orchestration scope (SIMPLER_SCOPE wrapper, manual on/off)
-  CommDomain = 6,  ///< CommDomain scope (with orch.allocate_domain(...) wrapper)
-  SplitAiv = 7,    ///< Explicit AIV-split region (pl.split_aiv, nestable in loops/conditionals)
-  Graph = 8        ///< Recordable orchestration region (pl.graph, outlined into a Graph function)
+enum class HardwareLoopPolicy : uint8_t { Auto = 0, Require = 1 };
+
+enum class ScopeKind : uint8_t {  // Lexical/execution scope classification.
+  InCore = 0,                     ///< InCore scope for AICore sub-graphs
+  Cluster = 2,                    ///< Cluster scope for co-scheduled AIC + AIV groups
+  Hierarchy = 3,                  ///< Distributed hierarchy scope (uses level_/role_ on ScopeStmt)
+  Spmd = 4,                       ///< SPMD dispatch scope (core_num/sync_start on ScopeStmt)
+  Runtime = 5,                    ///< Runtime orchestration scope (SIMPLER_SCOPE wrapper, manual on/off)
+  CommDomain = 6,                 ///< CommDomain scope (with orch.allocate_domain(...) wrapper)
+  SplitAiv = 7,  ///< Explicit AIV-split region (pl.split_aiv, nestable in loops/conditionals)
+  Graph = 8,     ///< Recordable orchestration region (pl.graph, outlined into a Graph function)
+  Reg = 9        ///< Lexical region for register values; no captures/results fields.
 };
 
 /**
@@ -265,6 +269,8 @@ inline std::string ScopeKindToString(ScopeKind kind) {
       return "SplitAiv";
     case ScopeKind::Graph:
       return "Graph";
+    case ScopeKind::Reg:
+      return "Reg";
   }
   throw pypto::TypeError("Unknown ScopeKind");
 }
@@ -353,29 +359,252 @@ class AssignStmt : public Stmt {
 using AssignStmtPtr = std::shared_ptr<const AssignStmt>;
 
 /**
+ * @brief Launch a void SIMT helper and define its logical storage updates.
+ *
+ * Dimensions and arguments are uses; results are definitions, in writable
+ * parameter order. The mapping does not require physical aliasing: a live old
+ * Tile version must be preserved before the helper updates selected storage.
+ * Tensor results retain reference semantics. Signature and execution-context
+ * checks require a Program and are performed by SIMT verification.
+ */
+class SimtLaunchStmt : public Stmt {
+ public:
+  GlobalVarPtr callee_;
+  std::vector<ExprPtr> block_dims_;
+  std::vector<ExprPtr> args_;
+  std::vector<VarPtr> results_;
+  std::vector<int> result_param_indices_;
+
+  SimtLaunchStmt(GlobalVarPtr callee, std::vector<ExprPtr> block_dims, std::vector<ExprPtr> args,
+                 std::vector<VarPtr> results, std::vector<int> result_param_indices, Span span,
+                 std::vector<std::string> leading_comments = {});
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::SimtLaunchStmt; }
+  [[nodiscard]] std::string TypeName() const override { return "SimtLaunchStmt"; }
+
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(Stmt::GetFieldDescriptors(),
+                          std::make_tuple(reflection::UsualField(&SimtLaunchStmt::callee_, "callee"),
+                                          reflection::UsualField(&SimtLaunchStmt::block_dims_, "block_dims"),
+                                          reflection::UsualField(&SimtLaunchStmt::args_, "args"),
+                                          reflection::DefField(&SimtLaunchStmt::results_, "results"),
+                                          reflection::UsualField(&SimtLaunchStmt::result_param_indices_,
+                                                                 "result_param_indices")));
+  }
+};
+
+using SimtLaunchStmtPtr = std::shared_ptr<const SimtLaunchStmt>;
+
+/// A transient per-thread region, eliminated by OutlineSimtScopes before SSA.
+/// This is deliberately not a ScopeStmt: flattening an execute-once scope must
+/// never move these thread-private computations into the enclosing AIV body.
+/// Captures are free binding identities in body_; stores implicitly redefine
+/// their captured storage in the caller once outlining creates launch results.
+class SimtScopeStmt : public Stmt {
+ public:
+  std::vector<ExprPtr> block_dims_;
+  StmtPtr body_;
+  // Outer scalar bindings reassigned privately by this execution domain. The
+  // metadata preserves capture identity through pre-SSA cloning and round trips.
+  std::vector<VarPtr> private_scalars_;
+
+  SimtScopeStmt(std::vector<ExprPtr> block_dims, StmtPtr body, Span span,
+                std::vector<VarPtr> private_scalars = {}, std::vector<std::string> leading_comments = {});
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::SimtScopeStmt; }
+  [[nodiscard]] std::string TypeName() const override { return "SimtScopeStmt"; }
+
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(
+        Stmt::GetFieldDescriptors(),
+        std::make_tuple(reflection::UsualField(&SimtScopeStmt::block_dims_, "block_dims"),
+                        reflection::UsualField(&SimtScopeStmt::body_, "body"),
+                        reflection::UsualField(&SimtScopeStmt::private_scalars_, "private_scalars")));
+  }
+};
+
+using SimtScopeStmtPtr = std::shared_ptr<const SimtScopeStmt>;
+
+/**
+ * @brief Sequence of statements
+ *
+ * Represents a sequence of statements: stmt1; stmt2; ... stmtN
+ * where stmts is a list of statements.
+ */
+class SeqStmts : public Stmt {
+ public:
+  /**
+   * @brief Create a sequence of statements
+   *
+   * @param stmts List of statements
+   * @param span Source location
+   */
+  SeqStmts(std::vector<StmtPtr> stmts, Span span, std::vector<std::string> leading_comments = {})
+      : Stmt(std::move(span), std::move(leading_comments)), stmts_(std::move(stmts)) {
+    INTERNAL_CHECK(leading_comments_.empty())
+        << "SeqStmts is a transparent container and must not carry leading comments; "
+           "attach to an inner (non-Seq) stmt instead";
+  }
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::SeqStmts; }
+  [[nodiscard]] std::string TypeName() const override { return "SeqStmts"; }
+
+  /**
+   * @brief Get field descriptors for reflection-based visitation
+   *
+   * @return Tuple of field descriptors (stmts as USUAL field)
+   */
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(Stmt::GetFieldDescriptors(),
+                          std::make_tuple(reflection::UsualField(&SeqStmts::stmts_, "stmts")));
+  }
+
+  /**
+   * @brief Create a normalized statement from a list of statements
+   *
+   * Flattens nested SeqStmts and unwraps single-child sequences:
+   * - Flatten({a, SeqStmts({b, c}), d}, span) → SeqStmts({a, b, c, d})
+   * - Flatten({a}, span) → a
+   * - Flatten({}, span) → SeqStmts({})
+   */
+  static StmtPtr Flatten(std::vector<StmtPtr> stmts, Span span) {
+    std::vector<StmtPtr> flat;
+    for (auto& s : stmts) {
+      if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(s)) {
+        // Recursively flatten nested SeqStmts
+        for (const auto& inner : seq->stmts_) {
+          if (auto inner_seq = std::dynamic_pointer_cast<const SeqStmts>(inner)) {
+            flat.insert(flat.end(), inner_seq->stmts_.begin(), inner_seq->stmts_.end());
+          } else {
+            flat.push_back(inner);
+          }
+        }
+      } else {
+        flat.push_back(std::move(s));
+      }
+    }
+    if (flat.size() == 1) {
+      return flat[0];
+    }
+    return std::make_shared<SeqStmts>(std::move(flat), std::move(span));
+  }
+
+ public:
+  std::vector<StmtPtr> stmts_;  // List of statements
+};
+
+using SeqStmtsPtr = std::shared_ptr<const SeqStmts>;
+
+/// Normalize statement nesting without unwrapping singleton control-flow bodies.
+SeqStmtsPtr EnsureFlatSeqStmts(const StmtPtr& stmt, const SeqStmtsPtr& original = nullptr);
+
+class ControlFlowBody;
+using ControlFlowBodyPtr = std::shared_ptr<const ControlFlowBody>;
+
+/// Branch or loop region. Its result operands are evaluated after all statements.
+class ControlFlowBody : public IRNode {
+ public:
+  SeqStmtsPtr stmts_;
+  std::vector<ExprPtr> yield_values_;
+  Span yield_span_;
+
+  ControlFlowBody(const SeqStmtsPtr& stmts, std::vector<ExprPtr> values, Span span,
+                  Span yield_span = Span::unknown());
+  ControlFlowBody(std::vector<StmtPtr> stmts, std::vector<ExprPtr> values, const Span& span,
+                  Span yield_span = Span::unknown());
+  explicit ControlFlowBody(const Span& span);
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::ControlFlowBody; }
+  [[nodiscard]] std::string TypeName() const override { return "ControlFlowBody"; }
+  [[nodiscard]] bool IsEmpty() const { return stmts_->stmts_.empty() && yield_values_.empty(); }
+  [[nodiscard]] ControlFlowBodyPtr AppendStmt(StmtPtr stmt) const;
+  [[nodiscard]] ControlFlowBodyPtr PrependStmt(StmtPtr stmt) const;
+  [[nodiscard]] ControlFlowBodyPtr WithStmts(const SeqStmtsPtr& stmts) const;
+  [[nodiscard]] ControlFlowBodyPtr WithStmts(std::vector<StmtPtr> stmts) const;
+  [[nodiscard]] ControlFlowBodyPtr WithYieldValues(std::vector<ExprPtr> values,
+                                                   const std::optional<Span>& span = std::nullopt) const;
+
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(
+        IRNode::GetFieldDescriptors(),
+        std::make_tuple(reflection::UsualField(&ControlFlowBody::stmts_, "stmts"),
+                        reflection::UsualField(&ControlFlowBody::yield_values_, "yield_values"),
+                        reflection::IgnoreField(&ControlFlowBody::yield_span_, "yield_span")));
+  }
+};
+
+/// C++ base for statements that bind results from one or more control-flow bodies.
+class ControlFlowStmt : public Stmt {
+ public:
+  ControlFlowStmt(std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
+      : Stmt(std::move(span), std::move(leading_comments)), return_vars_(std::move(return_vars)) {}
+
+  [[nodiscard]] std::string TypeName() const override { return "ControlFlowStmt"; }
+
+  /// Visit bodies in source order, skipping an omitted else branch.
+  virtual void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const = 0;
+
+  /// Copy the statement with mapped bodies, preserving the concrete kind and its other fields.
+  [[nodiscard]] virtual StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const = 0;
+
+  std::vector<VarPtr> return_vars_;
+};
+
+using ControlFlowStmtPtr = std::shared_ptr<const ControlFlowStmt>;
+
+/// C++ base for loops with one body and corresponding carry, yield and result slots.
+class LoopStmt : public ControlFlowStmt {
+ public:
+  LoopStmt(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body, std::vector<VarPtr> return_vars,
+           Span span, std::vector<std::string> leading_comments = {});
+
+  [[nodiscard]] std::string TypeName() const override { return "LoopStmt"; }
+
+  void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const override { fn(body_); }
+  [[nodiscard]] StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const override {
+    return WithBody(fn(body_));
+  }
+
+  [[nodiscard]] virtual StmtPtr WithBody(ControlFlowBodyPtr new_body) const = 0;
+  [[nodiscard]] virtual StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                              std::vector<VarPtr> return_vars) const = 0;
+
+  std::vector<IterArgPtr> iter_args_;
+  ControlFlowBodyPtr body_;
+};
+
+using LoopStmtPtr = std::shared_ptr<const LoopStmt>;
+
+/**
  * @brief Conditional statement
  *
  * Represents an if-else statement: if condition then then_body else else_body
  * where condition is an expression and then_body/else_body is statement.
  */
-class IfStmt : public Stmt {
+class IfStmt : public ControlFlowStmt {
  public:
   /**
    * @brief Create a conditional statement with then and else branches
    *
    * @param condition Condition expression
    * @param then_body Then branch statement
-   * @param else_body Else branch statement (can be optional)
+   * @param else_body Else branch (empty for an omitted else)
    * @param return_vars Return variables (can be empty)
    * @param span Source location
    */
-  IfStmt(ExprPtr condition, StmtPtr then_body, std::optional<StmtPtr> else_body,
+  IfStmt(ExprPtr condition, ControlFlowBodyPtr then_body, ControlFlowBodyPtr else_body,
          std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)),
+      : ControlFlowStmt(std::move(return_vars), std::move(span), std::move(leading_comments)),
         condition_(std::move(condition)),
         then_body_(std::move(then_body)),
-        else_body_(std::move(else_body)),
-        return_vars_(std::move(return_vars)) {
+        else_body_(std::move(else_body)) {
+    CHECK_SPAN(then_body_ && else_body_, span_) << "IfStmt requires both branch bodies";
+    CHECK_SPAN(then_body_->yield_values_.size() == return_vars_.size() &&
+                   else_body_->yield_values_.size() == return_vars_.size(),
+               span_)
+        << "IfStmt branch yield counts must match return variables";
     detail::CheckValueOperand(condition_, span_, "IfStmt condition");
   }
 
@@ -396,59 +625,17 @@ class IfStmt : public Stmt {
   }
 
  public:
-  ExprPtr condition_;                 // Condition expression
-  StmtPtr then_body_;                 // Then branch statement
-  std::optional<StmtPtr> else_body_;  // Else branch statement (optional)
-  std::vector<VarPtr> return_vars_;   // Return variables (can be empty)
+  [[nodiscard]] bool HasElse() const { return !else_body_->IsEmpty(); }
+  void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const override;
+  [[nodiscard]] StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const override;
+
+  ExprPtr condition_;             // Condition expression
+  ControlFlowBodyPtr then_body_;  // Then branch statement
+  ControlFlowBodyPtr else_body_;  // Empty for an omitted else
 };
 
 using IfStmtPtr = std::shared_ptr<const IfStmt>;
-
-/**
- * @brief Yield statement
- *
- * Represents a yield operation: yield value
- * where value is a list of variables to yield.
- */
-class YieldStmt : public Stmt {
- public:
-  /**
-   * @brief Create a yield statement
-   *
-   * @param value List of variables to yield (can be empty)
-   * @param span Source location
-   */
-  YieldStmt(std::vector<ExprPtr> value, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)), value_(std::move(value)) {
-    detail::CheckValueOperands(value_, span_, "YieldStmt value");
-  }
-
-  /**
-   * @brief Create a yield statement without values
-   *
-   * @param span Source location
-   */
-  explicit YieldStmt(Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)), value_() {}
-
-  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::YieldStmt; }
-  [[nodiscard]] std::string TypeName() const override { return "YieldStmt"; }
-
-  /**
-   * @brief Get field descriptors for reflection-based visitation
-   *
-   * @return Tuple of field descriptors (value as USUAL field)
-   */
-  static constexpr auto GetFieldDescriptors() {
-    return std::tuple_cat(Stmt::GetFieldDescriptors(),
-                          std::make_tuple(reflection::UsualField(&YieldStmt::value_, "value")));
-  }
-
- public:
-  std::vector<ExprPtr> value_;  // List of expressions to yield
-};
-
-using YieldStmtPtr = std::shared_ptr<const YieldStmt>;
 
 /**
  * @brief Return statement
@@ -516,7 +703,7 @@ using ReturnStmtPtr = std::shared_ptr<const ReturnStmt>;
  * - Number of yielded values must equal number of iter_args
  * - IterArgs cannot be directly accessed outside the loop; use return_vars instead
  */
-class ForStmt : public Stmt {
+class ForStmt : public LoopStmt {
  public:
   /**
    * @brief Create a for loop statement
@@ -533,19 +720,25 @@ class ForStmt : public Stmt {
    * @param attrs Loop-level attributes (key-value metadata, default: empty)
    */
   ForStmt(VarPtr loop_var, ExprPtr start, ExprPtr stop, ExprPtr step, std::vector<IterArgPtr> iter_args,
-          StmtPtr body, std::vector<VarPtr> return_vars, Span span, ForKind kind = ForKind::Sequential,
-          std::vector<std::pair<std::string, std::any>> attrs = {},
-          std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)),
+          ControlFlowBodyPtr body, std::vector<VarPtr> return_vars, Span span,
+          ForKind kind = ForKind::Sequential, std::vector<std::pair<std::string, std::any>> attrs = {},
+          std::vector<std::string> leading_comments = {},
+          HardwareLoopPolicy hardware_loop_policy = HardwareLoopPolicy::Auto)
+      : LoopStmt(std::move(iter_args), std::move(body), std::move(return_vars), std::move(span),
+                 std::move(leading_comments)),
         loop_var_(std::move(loop_var)),
         start_(std::move(start)),
         stop_(std::move(stop)),
         step_(std::move(step)),
-        iter_args_(std::move(iter_args)),
-        body_(std::move(body)),
-        return_vars_(std::move(return_vars)),
         kind_(kind),
-        attrs_(std::move(attrs)) {
+        attrs_(std::move(attrs)),
+        hardware_loop_policy_(hardware_loop_policy) {
+    CHECK_SPAN(hardware_loop_policy == HardwareLoopPolicy::Auto ||
+                   hardware_loop_policy == HardwareLoopPolicy::Require,
+               span_)
+        << "Unknown hardware_loop_policy";
+    CHECK_SPAN(hardware_loop_policy == HardwareLoopPolicy::Auto || kind == ForKind::Sequential, span_)
+        << "HardwareLoopPolicy.Require requires Sequential ForKind";
     detail::CheckValueOperand(start_, span_, "ForStmt start");
     detail::CheckValueOperand(stop_, span_, "ForStmt stop");
     detail::CheckValueOperand(step_, span_, "ForStmt step");
@@ -554,34 +747,41 @@ class ForStmt : public Stmt {
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::ForStmt; }
   [[nodiscard]] std::string TypeName() const override { return "ForStmt"; }
 
+  [[nodiscard]] StmtPtr WithBody(ControlFlowBodyPtr new_body) const override;
+  [[nodiscard]] StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                      std::vector<VarPtr> return_vars) const override;
+
   /**
    * @brief Get field descriptors for reflection-based visitation
    *
    * @return Tuple of field descriptors (loop_var as DEF field, others as USUAL fields)
    */
   static constexpr auto GetFieldDescriptors() {
-    return std::tuple_cat(Stmt::GetFieldDescriptors(),
-                          std::make_tuple(reflection::DefField(&ForStmt::loop_var_, "loop_var"),
-                                          reflection::UsualField(&ForStmt::start_, "start"),
-                                          reflection::UsualField(&ForStmt::stop_, "stop"),
-                                          reflection::UsualField(&ForStmt::step_, "step"),
-                                          reflection::DefField(&ForStmt::iter_args_, "iter_args"),
-                                          reflection::UsualField(&ForStmt::body_, "body"),
-                                          reflection::DefField(&ForStmt::return_vars_, "return_vars"),
-                                          reflection::UsualField(&ForStmt::kind_, "kind"),
-                                          reflection::UsualField(&ForStmt::attrs_, "attrs")));
+    return std::tuple_cat(
+        Stmt::GetFieldDescriptors(),
+        std::make_tuple(reflection::DefField(&ForStmt::loop_var_, "loop_var"),
+                        reflection::UsualField(&ForStmt::start_, "start"),
+                        reflection::UsualField(&ForStmt::stop_, "stop"),
+                        reflection::UsualField(&ForStmt::step_, "step"),
+                        reflection::DefField(&ForStmt::iter_args_, "iter_args"),
+                        reflection::UsualField(&ForStmt::body_, "body"),
+                        reflection::DefField(&ForStmt::return_vars_, "return_vars"),
+                        reflection::UsualField(&ForStmt::kind_, "kind"),
+                        reflection::UsualField(&ForStmt::attrs_, "attrs"),
+                        reflection::UsualField(&ForStmt::hardware_loop_policy_, "hardware_loop_policy")));
   }
 
  public:
-  VarPtr loop_var_;                    // Loop variable (e.g., i in "for i in range(...)")
-  ExprPtr start_;                      // Start value expression
-  ExprPtr stop_;                       // Stop value expression
-  ExprPtr step_;                       // Step value expression
-  std::vector<IterArgPtr> iter_args_;  // Loop-carried values (scoped to loop body)
-  StmtPtr body_;                       // Loop body statement (must yield if iter_args non-empty)
-  std::vector<VarPtr> return_vars_;    // Variables capturing final iteration values (accessible after loop)
-  ForKind kind_;                       // Loop kind (Sequential, Parallel, or Unroll)
+  VarPtr loop_var_;                                      // Loop variable (e.g., i in "for i in range(...)")
+  ExprPtr start_;                                        // Start value expression
+  ExprPtr stop_;                                         // Stop value expression
+  ExprPtr step_;                                         // Step value expression
+  ForKind kind_;                                         // Loop kind (Sequential, Parallel, or Unroll)
   std::vector<std::pair<std::string, std::any>> attrs_;  // Loop-level attributes (key-value metadata)
+
+  HardwareLoopPolicy hardware_loop_policy_;  ///< Persistent hardware-loop intent, separate from ForKind.
+
+  [[nodiscard]] HardwareLoopPolicy GetHardwareLoopPolicy() const { return hardware_loop_policy_; }
 
   /// Get a typed attribute value (returns default_value if key not found)
   template <typename T>
@@ -627,7 +827,7 @@ using ForStmtPtr = std::shared_ptr<const ForStmt>;
  * **Semantics:**
  * - Each iteration: evaluate condition using current iter_arg values (via pl.cond)
  * - If condition is true, execute body
- * - Body ends with YieldStmt feeding next iteration
+ * - Body yield values feed the next iteration
  * - When condition is false, return_vars get final iter_arg values
  *
  * **Key Relationships:**
@@ -637,7 +837,7 @@ using ForStmtPtr = std::shared_ptr<const ForStmt>;
  * - Number of iter_args must equal number of return_vars
  * - Number of yielded values must equal number of iter_args
  */
-class WhileStmt : public Stmt {
+class WhileStmt : public LoopStmt {
  public:
   /**
    * @brief Create a while loop statement
@@ -648,18 +848,20 @@ class WhileStmt : public Stmt {
    * @param return_vars Return variables (capture final values, accessible after loop)
    * @param span Source location
    */
-  WhileStmt(ExprPtr condition, std::vector<IterArgPtr> iter_args, StmtPtr body,
+  WhileStmt(ExprPtr condition, std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
             std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)),
-        condition_(std::move(condition)),
-        iter_args_(std::move(iter_args)),
-        body_(std::move(body)),
-        return_vars_(std::move(return_vars)) {
+      : LoopStmt(std::move(iter_args), std::move(body), std::move(return_vars), std::move(span),
+                 std::move(leading_comments)),
+        condition_(std::move(condition)) {
     detail::CheckValueOperand(condition_, span_, "WhileStmt condition");
   }
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::WhileStmt; }
   [[nodiscard]] std::string TypeName() const override { return "WhileStmt"; }
+
+  [[nodiscard]] StmtPtr WithBody(ControlFlowBodyPtr new_body) const override;
+  [[nodiscard]] StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                      std::vector<VarPtr> return_vars) const override;
 
   /**
    * @brief Get field descriptors for reflection-based visitation
@@ -676,10 +878,7 @@ class WhileStmt : public Stmt {
   }
 
  public:
-  ExprPtr condition_;                  // Condition expression (evaluated each iteration)
-  std::vector<IterArgPtr> iter_args_;  // Loop-carried values (scoped to loop body)
-  StmtPtr body_;                       // Loop body statement (must yield if iter_args non-empty)
-  std::vector<VarPtr> return_vars_;    // Variables capturing final iteration values (accessible after loop)
+  ExprPtr condition_;  // Condition expression (evaluated each iteration)
 };
 
 using WhileStmtPtr = std::shared_ptr<const WhileStmt>;
@@ -836,6 +1035,48 @@ class ClusterScopeStmt : public ScopeStmt {
 };
 
 using ClusterScopeStmtPtr = std::shared_ptr<const ClusterScopeStmt>;
+
+/// Register lexical scope; all metadata and body fields belong to ScopeStmt.
+class RegScopeStmt : public ScopeStmt {
+ public:
+  RegScopeStmt(std::string name_hint, StmtPtr body, Span span, std::vector<std::string> leading_comments = {},
+               std::vector<std::pair<std::string, std::any>> attrs = {})
+      : ScopeStmt(std::move(name_hint), std::move(body), std::move(span), std::move(leading_comments),
+                  NormalizeAttrs(std::move(attrs))) {}
+
+  // Absent policy is the canonical default, including legacy serialized IR.
+  [[nodiscard]] bool AutoSync() const {
+    for (const auto& [key, value] : attrs_) {
+      if (key == "auto_sync") return std::any_cast<bool>(value);
+    }
+    return true;
+  }
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::RegScopeStmt; }
+  [[nodiscard]] ScopeKind GetScopeKind() const override { return ScopeKind::Reg; }
+  [[nodiscard]] std::string TypeName() const override { return "RegScopeStmt"; }
+
+  static constexpr auto GetFieldDescriptors() { return ScopeStmt::GetFieldDescriptors(); }
+
+ private:
+  static std::vector<std::pair<std::string, std::any>> NormalizeAttrs(
+      std::vector<std::pair<std::string, std::any>> attrs) {
+    bool seen = false;
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                               [&seen](const auto& attr) {
+                                 if (attr.first != "auto_sync") return false;
+                                 CHECK(!seen) << "Duplicate auto_sync attribute";
+                                 seen = true;
+                                 const auto* value = std::any_cast<bool>(&attr.second);
+                                 CHECK(value) << "RegScope auto_sync must be a bool";
+                                 return *value;
+                               }),
+                attrs.end());
+    return attrs;
+  }
+};
+
+using RegScopeStmtPtr = std::shared_ptr<const RegScopeStmt>;
 
 /**
  * @brief Graph scope: a recordable orchestration region.
@@ -1077,13 +1318,17 @@ class CommDomainScopeStmt : public ScopeStmt {
   std::vector<int64_t> devices_;        ///< Covered worker indices (ascending); empty = all devices
   std::vector<WindowBufferPtr> slots_;  ///< Allocation slots in this scope (alloc-order)
 
+  std::vector<std::string> engines_;  ///< Required async workspace engines
+
   CommDomainScopeStmt(std::vector<int64_t> devices, std::vector<WindowBufferPtr> slots, std::string name_hint,
                       StmtPtr body, Span span, std::vector<std::string> leading_comments = {},
-                      std::vector<std::pair<std::string, std::any>> attrs = {})
+                      std::vector<std::pair<std::string, std::any>> attrs = {},
+                      std::vector<std::string> engines = {})
       : ScopeStmt(std::move(name_hint), std::move(body), std::move(span), std::move(leading_comments),
                   std::move(attrs)),
         devices_(std::move(devices)),
-        slots_(std::move(slots)) {}
+        slots_(std::move(slots)),
+        engines_(std::move(engines)) {}
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::CommDomainScopeStmt; }
   [[nodiscard]] ScopeKind GetScopeKind() const override { return ScopeKind::CommDomain; }
@@ -1092,81 +1337,12 @@ class CommDomainScopeStmt : public ScopeStmt {
   static constexpr auto GetFieldDescriptors() {
     return std::tuple_cat(ScopeStmt::GetFieldDescriptors(),
                           std::make_tuple(reflection::UsualField(&CommDomainScopeStmt::devices_, "devices"),
-                                          reflection::UsualField(&CommDomainScopeStmt::slots_, "slots")));
+                                          reflection::UsualField(&CommDomainScopeStmt::slots_, "slots"),
+                                          reflection::UsualField(&CommDomainScopeStmt::engines_, "engines")));
   }
 };
 
 using CommDomainScopeStmtPtr = std::shared_ptr<const CommDomainScopeStmt>;
-
-/**
- * @brief Sequence of statements
- *
- * Represents a sequence of statements: stmt1; stmt2; ... stmtN
- * where stmts is a list of statements.
- */
-class SeqStmts : public Stmt {
- public:
-  /**
-   * @brief Create a sequence of statements
-   *
-   * @param stmts List of statements
-   * @param span Source location
-   */
-  SeqStmts(std::vector<StmtPtr> stmts, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)), stmts_(std::move(stmts)) {
-    INTERNAL_CHECK(leading_comments_.empty())
-        << "SeqStmts is a transparent container and must not carry leading comments; "
-           "attach to an inner (non-Seq) stmt instead";
-  }
-
-  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::SeqStmts; }
-  [[nodiscard]] std::string TypeName() const override { return "SeqStmts"; }
-
-  /**
-   * @brief Get field descriptors for reflection-based visitation
-   *
-   * @return Tuple of field descriptors (stmts as USUAL field)
-   */
-  static constexpr auto GetFieldDescriptors() {
-    return std::tuple_cat(Stmt::GetFieldDescriptors(),
-                          std::make_tuple(reflection::UsualField(&SeqStmts::stmts_, "stmts")));
-  }
-
-  /**
-   * @brief Create a normalized statement from a list of statements
-   *
-   * Flattens nested SeqStmts and unwraps single-child sequences:
-   * - Flatten({a, SeqStmts({b, c}), d}, span) → SeqStmts({a, b, c, d})
-   * - Flatten({a}, span) → a
-   * - Flatten({}, span) → SeqStmts({})
-   */
-  static StmtPtr Flatten(std::vector<StmtPtr> stmts, Span span) {
-    std::vector<StmtPtr> flat;
-    for (auto& s : stmts) {
-      if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(s)) {
-        // Recursively flatten nested SeqStmts
-        for (const auto& inner : seq->stmts_) {
-          if (auto inner_seq = std::dynamic_pointer_cast<const SeqStmts>(inner)) {
-            flat.insert(flat.end(), inner_seq->stmts_.begin(), inner_seq->stmts_.end());
-          } else {
-            flat.push_back(inner);
-          }
-        }
-      } else {
-        flat.push_back(std::move(s));
-      }
-    }
-    if (flat.size() == 1) {
-      return flat[0];
-    }
-    return std::make_shared<SeqStmts>(std::move(flat), std::move(span));
-  }
-
- public:
-  std::vector<StmtPtr> stmts_;  // List of statements
-};
-
-using SeqStmtsPtr = std::shared_ptr<const SeqStmts>;
 
 /**
  * @brief Evaluation statement

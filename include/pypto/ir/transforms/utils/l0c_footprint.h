@@ -18,12 +18,15 @@
 #include <optional>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/storage_size.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::utils {
@@ -57,14 +60,10 @@ inline std::optional<uint64_t> L0cPhysicalBytes(int64_t m, int64_t n, uint64_t e
   return *elements * element_bytes;
 }
 
-/// Static physical allocation bytes for a shaped value in ``space``.
-///
-/// Non-L0C spaces use their logical element count. L0C aligns the logical M
-/// dimension (the penultimate dimension; leading dimensions are batch axes)
-/// according to the active backend. Dynamic/non-positive shapes and overflow
-/// return nullopt.
-inline std::optional<uint64_t> StaticPhysicalAllocationBytes(const ShapedTypePtr& type, MemorySpace space,
-                                                             const backend::BackendHandler* handler) {
+namespace detail {
+
+inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type, MemorySpace space,
+                                                       std::optional<int> l0c_alignment) {
   if (!type) return std::nullopt;
   std::vector<uint64_t> extents;
   extents.reserve(type->shape_.size());
@@ -74,16 +73,31 @@ inline std::optional<uint64_t> StaticPhysicalAllocationBytes(const ShapedTypePtr
     extents.push_back(static_cast<uint64_t>(value->value_));
   }
 
+  if (auto tile = As<TileType>(type);
+      tile && tile->tile_view_ && tile->tile_view_->compact == CompactMode::row_plus_one) {
+    // The public RowPlusOne shape has complete 16-row NZ blocks. Each column
+    // panel adds a 32-byte row without changing the logical tile dimensions.
+    if (space != MemorySpace::Vec || extents.size() != 2 || extents[0] % 16 != 0) {
+      return std::nullopt;
+    }
+    ++extents[0];
+  }
+
+  if (const auto tile = As<TileType>(type); tile && space == MemorySpace::Vec) {
+    if (const auto pitch = tile_view_semantics::DenseVectorPitch(*tile)) {
+      return storage_size::StaticStorageBytes(static_cast<uint64_t>(*pitch), tile->dtype_);
+    }
+  }
   if (space == MemorySpace::Acc) {
     // L0C is matrix storage. Do not guess a linear footprint for an invalid or
     // not-yet-lowered rank; all supported cube accumulators are at least 2D.
     if (extents.size() < 2) return std::nullopt;
     // Bare pass tests historically support allocation without configuring a
     // backend. Use the strictest alignment among the current backends rather
-    // than guessing low: Ascend910B INT32 accumulators occupy 32 physical M
+    // than guessing low: Ascend910 INT32 accumulators occupy 32 physical M
     // rows, while every other currently supported combination uses 16.
     const int64_t fallback_alignment = type->dtype_ == DataType::INT32 ? 32 : 16;
-    const int64_t alignment = handler ? handler->GetL0cMAlignment(type->dtype_) : fallback_alignment;
+    const int64_t alignment = l0c_alignment.value_or(fallback_alignment);
     const uint64_t m = extents[extents.size() - 2];
     const uint64_t n = extents.back();
     if (m > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -107,6 +121,32 @@ inline std::optional<uint64_t> StaticPhysicalAllocationBytes(const ShapedTypePtr
     elements *= extent;
   }
   return storage_size::StaticStorageBytes(elements, type->dtype_);
+}
+
+}  // namespace detail
+
+/// Static physical allocation bytes for a shaped value in ``space``.
+///
+/// Vec NZ RowPlusOne reserves one extra row per panel. L0C aligns the logical M
+/// dimension (the penultimate dimension; leading dimensions are batch axes)
+/// according to the active backend. Dynamic/non-positive shapes and overflow
+/// return nullopt.
+[[nodiscard]] inline std::optional<uint64_t> StaticPhysicalAllocationBytes(const ShapedTypePtr& type,
+                                                                           MemorySpace space,
+                                                                           const backend::Backend& backend) {
+  std::optional<int> alignment;
+  if (space == MemorySpace::Acc && type) {
+    if (const auto* l0 = backend.GetExtension<backend::AscendL0Spec>()) {
+      alignment = l0->GetL0cMAlignment(type->dtype_);
+    }
+  }
+  return detail::PhysicalAllocationBytes(type, space, alignment);
+}
+
+[[nodiscard]] inline std::optional<uint64_t> StaticPhysicalAllocationBytes(
+    const ShapedTypePtr& type, MemorySpace space, const backend::Backend* backend = nullptr) {
+  return backend ? StaticPhysicalAllocationBytes(type, space, *backend)
+                 : detail::PhysicalAllocationBytes(type, space, std::nullopt);
 }
 
 }  // namespace pypto::ir::utils

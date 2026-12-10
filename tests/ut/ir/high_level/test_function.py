@@ -653,8 +653,8 @@ class TestParamDirectionDSL:
         """Default parameter direction is In."""
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         assert isinstance(f, ir.Function)
         assert len(f.params) == 1
@@ -691,8 +691,8 @@ class TestParamDirectionDSL:
             output: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
             result: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             scale: pl.Scalar[pl.FP32],
-        ) -> pl.Tensor[[16, 128], pl.FP32]:
-            return qi
+        ):
+            pass
 
         assert len(kernel.params) == 4
         assert kernel.param_directions[0] == ir.ParamDirection.In
@@ -745,12 +745,12 @@ class TestParamDirectionDSL:
         """DSL functions with different directions are not structurally equal."""
 
         @pl.function
-        def f1(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f1(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         @pl.function
-        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+            pass
 
         assert not ir.structural_equal(f1, f2)
 
@@ -758,12 +758,12 @@ class TestParamDirectionDSL:
         """DSL functions with different directions produce different hashes."""
 
         @pl.function
-        def f1(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f1(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         @pl.function
-        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+            pass
 
         assert ir.structural_hash(f1) != ir.structural_hash(f2)
 
@@ -775,8 +775,8 @@ class TestParamDirectionPrinting:
         """In direction prints without wrapper."""
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         printed = str(f)
         assert "x: pl.Tensor[[64], pl.FP32]" in printed
@@ -811,8 +811,8 @@ class TestParamDirectionRoundTrip:
         """Parse -> print -> parse preserves default In direction."""
 
         @pl.function
-        def original(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def original(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         printed = str(original)
         reparsed = pl.parse(printed)
@@ -848,12 +848,36 @@ class TestParamDirectionRoundTrip:
             a: pl.Tensor[[64], pl.FP32],
             b: pl.InOut[pl.Tensor[[64], pl.FP32]],
             c: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            return a
+        ):
+            pass
 
         printed = str(original)
         reparsed = pl.parse(printed)
         ir.assert_structural_equal(original, reparsed)
+
+
+@pytest.mark.parametrize("is_submit", [False, True])
+@pytest.mark.parametrize("shape", ["void", "single", "multiple", "nested"])
+def test_call_result_type_preserves_declared_positions(shape, is_submit):
+    """A tuple-valued result must remain one slot when TaskId is appended."""
+    tensor = ir.TensorType([16], DataType.FP32)
+    scalar = ir.ScalarType(DataType.INT32)
+    nested = ir.TupleType([tensor, scalar])
+    declared = {"void": [], "single": [tensor], "multiple": [tensor, scalar], "nested": [nested]}[shape]
+    result = ir.make_call_result_type(declared, is_submit=is_submit)
+    if is_submit:
+        assert isinstance(result, ir.TupleType)
+        assert len(result.types) == len(declared) + 1
+        task_id_type = result.types[-1]
+        assert isinstance(task_id_type, ir.ScalarType)
+        assert task_id_type.dtype == DataType.TASK_ID
+        for actual, expected in zip(result.types[:-1], declared, strict=True):
+            ir.assert_structural_equal(actual, expected)
+    elif not declared:
+        assert isinstance(result, ir.UnknownType)
+    else:
+        ir.assert_structural_equal(result, declared[0] if len(declared) == 1 else ir.TupleType(declared))
+    assert len(declared) == {"void": 0, "single": 1, "multiple": 2, "nested": 1}[shape]
 
 
 if __name__ == "__main__":

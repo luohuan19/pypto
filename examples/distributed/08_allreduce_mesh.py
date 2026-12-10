@@ -26,15 +26,16 @@ Concepts introduced:
     the host body, so one source serves any P — picked at run time with ``-d``,
     with no rank-count factory. This mirrors
     ``tests/st/distributed/collectives/test_l3_allreduce.py`` exactly.
-  - why this step leaves the ``@pl.jit`` family of steps 01-07: ``signal`` is a
-    window whose shape is the runtime expression ``[pld.world_size(), 1]``, and
-    ``@pl.jit`` must infer a static shape/dtype for every parameter it passes
-    to a dep — it rejects this one with "missing inferred tensor metadata for
-    parameter 'signal'". The ``@pl.program`` class form has no such
-    requirement, so the switch is forced by the *dynamic* signal shape, not by
-    a compile-time one. Steps 09 and 10 go further and do need a genuine
-    compile-time rank count, because their chunk size ``SIZE // nr`` is a
-    **tile shape**; a signal row count is not.
+  - why this step uses the ``@pl.program`` class form rather than the
+    ``@pl.jit`` family of steps 01-07, even though it doesn't have to:
+    ``signal`` is a window whose shape is the runtime expression
+    ``[pld.world_size(), 1]``. ``@pl.jit`` handles this fine — an unresolved
+    dim becomes a synthesized ``DynDim``, structurally the same ``NR`` the
+    class form writes by hand. The class form is used here purely because it
+    makes that shape explicit next to the system test it mirrors, not because
+    it's required. Steps 09 and 10 switch for a reason that *is* binding:
+    their chunk size ``SIZE // nr`` is a **tile shape**, and tile shapes must
+    be known when the kernel is written, unlike a signal row count.
 
 This is the simplest of the three all-reduces (steps 08-10): one barrier, then
 every rank reads every peer. Its O(P) traffic is why the two-phase and ring
@@ -42,6 +43,10 @@ variants exist. The golden is the element-wise sum over all rank slices, per
 rank, compared with a tolerance — reduction order differs from torch.
 
 Run + walkthrough: see docs/en/user/distributed/13-allreduce_mesh.md
+
+Legacy Python API example: platform= calls below are retained for compatibility
+and emit DeprecationWarning. New Python code should use backend_type and
+execution_mode; see docs/en/dev/08-entry-points.md#legacy-platform-examples.
 """
 
 import argparse
@@ -62,10 +67,10 @@ class MeshAllreduce:
     def reduce_step(
         self,
         x: pl.Tensor[[1, SIZE], pl.FP32],
-        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Chip kernel: four-phase mesh allreduce — stage, barrier, accumulate, stage-out."""
         ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
@@ -105,18 +110,18 @@ class MeshAllreduce:
                 acc = pl.add(acc, recv)
 
         # Phase 4 — stage-out: the accumulated result is this rank's output.
-        return pl.store(acc, [0, 0], y)
+        pl.store(acc, [0, 0], y)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def per_rank(
         self,
         x: pl.Tensor[[1, SIZE], pl.FP32],
-        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Per-device orchestration: one incore call, on this device."""
-        return self.reduce_step(x, y, data, signal)
+        self.reduce_step(x, data, signal, y)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def mesh_allreduce(
@@ -130,7 +135,7 @@ class MeshAllreduce:
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
-            self.per_rank(x[r], y[r], data, signal, device=r)
+            self.per_rank(x[r], data, signal, y[r], device=r)
         return y
 
 

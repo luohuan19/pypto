@@ -1,5 +1,9 @@
 # Tuning the InCore Function
 
+> **Legacy Python API examples:** `platform=` calls on this page are retained for
+> compatibility. They emit `DeprecationWarning`; new code should use
+> `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
+
 Making the bar itself shorter: overlapping transfer with compute, changing the algorithm,
 respecting the hardware's granularity, and — when nothing else wins — not writing the
 kernel in PyPTO at all.
@@ -24,7 +28,8 @@ A = (indices % 3 - 1).to(torch.float32).reshape(ROWS, TC)
 
 def check(kernel):
     out = torch.zeros(ROWS, TC, dtype=torch.float32)
-    kernel(A, out, config=CFG)
+    compiled = kernel.compile(A, out, config=CFG)
+    compiled(A, out, config=CFG)
     torch.testing.assert_close(out, torch.exp(A), rtol=1e-3, atol=1e-4)
 ```
 
@@ -117,16 +122,15 @@ such a variable is not in scope.
 | Planner | Slot lowering | Two slots co-live in one iteration |
 | ------- | ------------- | ---------------------------------- |
 | `PYPTO` (default) | Baked addresses (`alloc_tile`) | Supported |
-| `PTOAS` | One `alloc_multi_tile` region + a `multi_tile_get` per use | **Rejected at codegen** |
+| `PTOAS` | One `alloc_multi_tile` region + a `multi_tile_get` per use | Supported for the rotating pair described below |
 
-The PTOAS refusal is deliberate and worth understanding before you design around it: ptoas
-has mis-synchronized two co-live slots in a loop. Older releases left the second slot's load
-unguarded against the next iteration's write, measured wrong on device. The pinned release
-still gets one form of the shape wrong, a slot filled an iteration ahead of its read, which
-produces wrong data or a device hang
-([PTOAS#1519](https://github.com/hw-native-sys/PTOAS/issues/1519): fixed in ptoas 0.63, broken again since 0.64).
-**One slot live per iteration** is the shape the region form exists for, and it is the
-shape to write if you may switch planners.
+In a non-nested counted loop, use `i % 2` and `(i + 1) % 2` to select the two slots.
+On every iteration, each slot must receive exactly one unconditional full-tile write
+from a load or a fresh matmul result. Read both results in that same iteration.
+
+PyPTO rejects cross-iteration prefetch under PTOAS. For example, filling `(i + 1) % 2`
+for the next iteration while reading the previous iteration's data from `i % 2` can produce
+incorrect results or hang the device. See [PTOAS#1519](https://github.com/hw-native-sys/PTOAS/issues/1519).
 
 ## Seeing the on-chip budget
 
@@ -165,7 +169,7 @@ for ks in pl.parallel(SPLITS):
     ...   # each split reduces its slice of K; the partials are combined after
 ```
 
-`examples/advanced/01_split_k.py` is the worked version, and
+`examples/kernels/07_split_k.py` is the worked version, and
 [the matmul tutorial](../tutorials/02-matmul.md) covers when it pays.
 
 **Cost:** split-K accumulates in a different order, and with atomics the order is not even
@@ -222,7 +226,7 @@ on a2a3 that is the **512 B L2 cache line**:
 [perf_hint PH001] TileInnermostDimGranularity: tile.load has innermost dim = 64B
 (tile fp32[16], target_memory=Mat); moves 1024B as 16 x 64B rows; recommended >= 512B
 for backend a2a3 (L2 cache line = 512B). Consider increasing tile shape on the
-innermost axis. at examples/intermediate/05_assemble.py:70:5
+innermost axis. at examples/kernels/05_assemble.py:70:5
 ```
 
 Two things make this hint usable rather than noise:

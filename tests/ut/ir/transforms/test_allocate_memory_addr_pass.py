@@ -22,17 +22,19 @@ from pypto.backend import (
     set_backend_type,
 )
 
+from .storage_test_utils import without_call_memrefs
+
 
 def test_allocate_memory_addr_simple():
     """Simple function: Vec tiles get 32-byte aligned addresses at offsets 0 and 16384."""
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -41,11 +43,11 @@ def test_allocate_memory_addr_simple():
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -62,7 +64,7 @@ def test_allocate_memory_addr_simple():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_multiple_tiles():
@@ -70,11 +72,11 @@ def test_allocate_memory_addr_multiple_tiles():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -84,11 +86,11 @@ def test_allocate_memory_addr_multiple_tiles():
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -109,7 +111,7 @@ def test_allocate_memory_addr_multiple_tiles():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
@@ -121,7 +123,7 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             _ = pl.reserve_buffer(name="c2v_slot_buffer", size=4096)
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -135,7 +137,7 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -153,7 +155,7 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_rejects_overlapping_reserve_buffer_ranges():
@@ -254,7 +256,7 @@ def test_allocate_memory_addr_reuses_right_buffer_when_moves_sink_to_consumer():
     After = passes.init_mem_ref()(After)
     After = passes.memory_reuse()(After)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_empty_function():
@@ -262,18 +264,18 @@ def test_allocate_memory_addr_empty_function():
 
     @pl.program
     class Before:
-        @pl.function
-        def main(self, output: pl.Tensor[[64, 64], pl.FP32]) -> pl.Tensor[[64, 64], pl.FP32]:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
             return output
 
     @pl.program
     class Expected:
-        @pl.function
-        def main(self, output: pl.Tensor[[64, 64], pl.FP32]) -> pl.Tensor[[64, 64], pl.FP32]:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
             return output
 
     After = passes.allocate_memory_addr()(Before)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_dsa_rp_accepts_singleton_return_body():
@@ -282,7 +284,7 @@ def test_allocate_memory_addr_dsa_rp_accepts_singleton_return_body():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
-        def main(self, output: pl.Tensor[[64, 64], pl.FP32]) -> pl.Tensor[[64, 64], pl.FP32]:
+        def main(self, output: pl.Out[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
             return output
 
     initialized = passes.init_mem_ref()(Before)
@@ -300,11 +302,11 @@ def test_allocate_memory_addr_allocs_are_prepended_to_body():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -313,11 +315,11 @@ def test_allocate_memory_addr_allocs_are_prepended_to_body():
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             # Allocs are prepended before all tile ops.
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -335,7 +337,7 @@ def test_allocate_memory_addr_allocs_are_prepended_to_body():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_raw_pointer_uniqueness():
@@ -343,11 +345,11 @@ def test_allocate_memory_addr_raw_pointer_uniqueness():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -357,11 +359,11 @@ def test_allocate_memory_addr_raw_pointer_uniqueness():
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             # Three distinct allocs for three distinct MemRefs, at three distinct offsets.
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -383,7 +385,7 @@ def test_allocate_memory_addr_raw_pointer_uniqueness():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocated_memory_addr_verifier_passes_after_add_alloc():
@@ -391,11 +393,11 @@ def test_allocated_memory_addr_verifier_passes_after_add_alloc():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -404,11 +406,11 @@ def test_allocated_memory_addr_verifier_passes_after_add_alloc():
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             # Non-DDR memrefs are allocated at non-negative byte offsets (0, 16384).
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -426,7 +428,7 @@ def test_allocated_memory_addr_verifier_passes_after_add_alloc():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_memrefs_before_allocate_have_unallocated_addr():
@@ -440,11 +442,11 @@ def test_memrefs_before_allocate_have_unallocated_addr():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -480,11 +482,11 @@ def test_allocated_memory_addr_verifier_via_pipeline():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)
@@ -503,7 +505,7 @@ def test_allocated_memory_addr_verifier_via_pipeline():
 def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
     """A Vec footprint above the safe UB cap must be rejected (pto-isa#170).
 
-    The 910B Vec UB physical size is 192KB, but only ~184KB is usable: PTO-ISA
+    The 910 Vec UB physical size is 192KB, but only ~184KB is usable: PTO-ISA
     reserves the top ~8KB and silently corrupts any tile placed there (pto-isa#170).
     soc.cpp therefore caps the *safe* Vec UB at 184KB (188416 bytes), so the
     AllocatedMemoryAddr verifier (which compares the Vec high-water against
@@ -522,15 +524,15 @@ def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
     if was_configured:
         reset_for_testing()
     try:
-        set_backend_type(BackendType.Ascend910B)
+        set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class Before:
-            @pl.function
+            @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
                 input_a: pl.Tensor[[64, 752], pl.FP32],
-                output: pl.Tensor[[64, 752], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 752], pl.FP32]],
             ) -> pl.Tensor[[64, 752], pl.FP32]:
                 # One live Vec tile of 192512 bytes -> Vec high-water exceeds the
                 # 184KB safe cap (but not the 192KB physical size).
@@ -544,7 +546,9 @@ def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
         pipeline = passes.PassPipeline()
         pipeline.add_pass(passes.allocate_memory_addr())
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.AFTER)]):
-            with pytest.raises(pypto.Error, match=r"Vec buffer usage .* exceeds platform limit"):
+            with pytest.raises(
+                (pypto.Error, ValueError), match=r"Vec buffer usage .* exceeds platform limit"
+            ):
                 pipeline.run(program)
     finally:
         reset_for_testing()
@@ -697,11 +701,11 @@ def test_allocate_memory_addr_uses_default_policy_without_backend():
 
         @pl.program
         class Before:
-            @pl.function
+            @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
                 input_a: pl.Tensor[[64, 64], pl.FP32],
-                output: pl.Tensor[[64, 64], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(
                     input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec
@@ -713,11 +717,11 @@ def test_allocate_memory_addr_uses_default_policy_without_backend():
 
         @pl.program
         class Expected:
-            @pl.function
+            @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
                 input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-                output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+                output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -742,7 +746,7 @@ def test_allocate_memory_addr_uses_default_policy_without_backend():
 
         After = passes.init_mem_ref()(Before)
         After = passes.allocate_memory_addr()(After)
-        ir.assert_structural_equal(After, Expected)
+        ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
     finally:
         if was_configured:
             reset_for_testing()
@@ -769,13 +773,13 @@ def test_allocate_memory_addr_preserves_sibling_slice_offsets():
 
     @pl.program
     class Before:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[8, 16], pl.FP32],
             out0: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
             out1: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
-        ) -> pl.Tensor[[16, 1], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 1], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
             tile_a: pl.Tile[[8, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                 input_a, [0, 0], [8, 16], target_memory=pl.Mem.Vec
             )
@@ -786,17 +790,17 @@ def test_allocate_memory_addr_preserves_sibling_slice_offsets():
             c1: pl.Tile[[16, 1], pl.FP32, pl.MemorySpace.Vec] = pl.tile.reshape(s1, [16, 1])
             r0: pl.Tensor[[16, 1], pl.FP32] = pl.store(c0, [0, 0], out0)
             _r1: pl.Tensor[[16, 1], pl.FP32] = pl.store(c1, [0, 0], out1)
-            return r0
+            return r0, _r1
 
     @pl.program
     class Expected:
-        @pl.function
+        @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             input_a: pl.Tensor[[8, 16], pl.FP32, pl.MemRef("mem_ddr_0", 0, 512)],
             out0: pl.Out[pl.Tensor[[16, 1], pl.FP32, pl.MemRef("mem_ddr_1", 0, 64)]],
             out1: pl.Out[pl.Tensor[[16, 1], pl.FP32, pl.MemRef("mem_ddr_2", 0, 64)]],
-        ) -> pl.Tensor[[16, 1], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 1], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 512)
             # Root sits at the slot base 0, sized to the full 512-byte alloc.
             tile_a: pl.Tile[[8, 16], pl.FP32, pl.MemRef(mem_vec_3, 0, 512), pl.Mem.Vec] = pl.tile.load(
@@ -818,11 +822,11 @@ def test_allocate_memory_addr_preserves_sibling_slice_offsets():
             )
             r0: pl.Tensor[[16, 1], pl.FP32, pl.MemRef("mem_ddr_1", 0, 64)] = pl.tile.store(c0, [0, 0], out0)
             _r1: pl.Tensor[[16, 1], pl.FP32, pl.MemRef("mem_ddr_2", 0, 64)] = pl.tile.store(c1, [0, 0], out1)
-            return r0
+            return r0, _r1
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def _tile_memrefs_by_name(program: ir.Program) -> dict[str, ir.MemRef]:
@@ -846,9 +850,7 @@ def test_allocate_memory_addr_keeps_symbolic_view_offset(planner):
     The view's offset ``row * 16 * 4`` cannot fold, so the address stays an
     expression. It must not collapse onto the buffer base: ``c`` reshapes the slice,
     and codegen addresses a reshape only through its own ``pto.alloc_tile addr``, so a
-    dropped offset makes ``c`` read row 0 whatever ``row`` is. The same symbolic
-    offset arises for a constant row under an ``if``, where Simplify does not
-    substitute it.
+    dropped offset makes ``c`` read row 0 whatever ``row`` is.
 
     Checked on the MemRefs directly: ``assert_structural_equal`` binds a MemRef as a
     Var and does not compare its offset.
@@ -895,12 +897,9 @@ def test_allocate_memory_addr_keeps_symbolic_view_offset(planner):
 def test_allocate_memory_addr_folds_constant_scalar_view_offset(planner):
     """A slice view whose row is a scalar bound to a constant gets a constant address.
 
-    ``r0 = 1`` stays a Var in the view's offset ``r0 * 16 * 4`` whenever Simplify
-    did not substitute it (a binding inside an ``if``, loop, or ``pl.spmd`` body).
-    The address must fold to ``base + 64`` here: a symbolic address would name ``r0``,
-    and once the body is outlined the final Simplify substitutes the constant into the
-    statements and deletes the binding without remapping MemRef offsets, leaving an
-    address that names an undefined Var.
+    InitMemRef normalizes ``r0 = 1`` before creating the slice's MemRef, so both
+    the slice and its reshape already carry relative offset 64. Address assignment
+    must retain that displacement when adding the allocation base on either planner.
     """
 
     @pl.program
@@ -921,7 +920,11 @@ def test_allocate_memory_addr_folds_constant_scalar_view_offset(planner):
             return r
 
     initialized = passes.init_mem_ref()(Before)
-    assert not isinstance(_tile_memrefs_by_name(initialized)["c"].byte_offset_, ir.ConstInt)
+    relative = _tile_memrefs_by_name(initialized)
+    for view in ("s", "c"):
+        offset = relative[view].byte_offset_
+        assert isinstance(offset, ir.ConstInt)
+        assert offset.value == 16 * 4
     with passes.PassContext([], memory_planner=planner):
         placed = _tile_memrefs_by_name(
             passes.allocate_memory_addr()(passes.materialize_semantic_aliases()(initialized))
@@ -1007,7 +1010,7 @@ def test_allocate_memory_addr_resolves_aic_reserve_buffer_in_mat_space():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
@@ -1029,7 +1032,7 @@ def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             _ = pl.reserve_buffer(name="explicit_slot_buffer", size=4096, base=8192)
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -1043,7 +1046,7 @@ def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
-            output: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
@@ -1064,7 +1067,7 @@ def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
 
     After = passes.init_mem_ref()(Before)
     After = passes.allocate_memory_addr()(After)
-    ir.assert_structural_equal(After, Expected)
+    ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
 def test_allocate_memory_addr_skips_non_incore_function():
@@ -1087,7 +1090,7 @@ def test_allocate_memory_addr_skips_non_incore_function():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.add(tile_a, tile_a)

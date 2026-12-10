@@ -1,5 +1,9 @@
 # Tuning the Schedule
 
+> **Legacy Python API examples:** `platform=` calls on this page are retained for
+> compatibility. They emit `DeprecationWarning`; new code should use
+> `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
+
 Finding out what the runtime did with your graph, and changing it on evidence.
 
 > **Prerequisites:** [Shaping the task graph](04-task-graph.md).
@@ -30,7 +34,8 @@ next one assumes.
 ```python
 from pypto.runtime import RunConfig
 
-kernel(a, b, out, config=RunConfig(platform="a2a3sim", enable_dep_gen=True))
+compiled = kernel.compile(a, b, out, config=RunConfig(platform="a2a3sim", enable_dep_gen=True))
+compiled(a, b, out, config=RunConfig(platform="a2a3sim", enable_dep_gen=True))
 ```
 
 Then render it:
@@ -54,7 +59,8 @@ readings worth having:
 A parallel graph does not guarantee parallel execution. The swimlane shows per-task timing:
 
 ```python
-kernel(a, b, out, config=RunConfig(platform="a2a3sim", enable_chip_swimlane=True))
+compiled = kernel.compile(a, b, out, config=RunConfig(platform="a2a3sim", enable_chip_swimlane=True))
+compiled(a, b, out, config=RunConfig(platform="a2a3sim", enable_chip_swimlane=True))
 ```
 
 > **Simulator caveat:** on `*sim` platforms this is single-pass and emits only
@@ -72,7 +78,8 @@ The runtime holds in-flight tasks in rings. If one is saturating, adding paralle
 graph buys nothing:
 
 ```python
-kernel(a, b, out, config=RunConfig(platform="a2a3sim", enable_scope_stats=True))
+compiled = kernel.compile(a, b, out, config=RunConfig(platform="a2a3sim", enable_scope_stats=True))
+compiled(a, b, out, config=RunConfig(platform="a2a3sim", enable_scope_stats=True))
 ```
 
 ```bash
@@ -136,7 +143,8 @@ Two flags in the same family, for correctness rather than speed:
 - **`enable_dump_args=1`** dumps only the tensors you marked with `pl.dump_tag(t)` (or
   `pl.submit(..., dumps=[...])`), into `<work_dir>/dfx_outputs/args_dump/`. Inspect with
   `python -m simpler_setup.tools.dump_viewer`.
-- **`enable_dump_args=2`** dumps every task's inputs and outputs.
+- **`enable_dump_args=2`** also records metadata for every task argument.
+- **`enable_dump_args=3`** dumps every task's inputs and outputs.
 
 > **Fatal pitfall:** a full dump on a large workload can saturate the host-side collector
 > (~42 MB/s drain) and get the AICPU killed by a STARS op-execute timeout. Prefer level 1

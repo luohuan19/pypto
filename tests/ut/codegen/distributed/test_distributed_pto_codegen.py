@@ -39,14 +39,17 @@ Covers the InCore PTO codegen for ``pld.tile.remote_load``,
   ``cmp = #pto<wait_cmp …>``).
 """
 
+import os
 import re
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from _pto_loc_common import strip_loc
-from pypto import DataType, backend, codegen, ir, passes
+from pypto import DataType, Error, backend, codegen, ir, passes
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import generate
 from pypto.ir.builder import IRBuilder
 from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.op import tile as tile_ops
@@ -59,7 +62,7 @@ from pypto.pypto_core import passes as _core_passes
 @pytest.fixture(autouse=True)
 def _setup_backend():
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     yield
     backend.reset_for_testing()
 
@@ -68,6 +71,17 @@ def _generate_mlir(program_cls) -> str:
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program_cls)
     return codegen.PTOCodegen().generate(optimized)
+
+
+def _generate_mlir_a5(program_cls) -> str:
+    """Generate PTO MLIR with the A5 backend, the only target with URMA."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    try:
+        return _generate_mlir(program_cls)
+    finally:
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
 
 
 def _generate_outlined_waiter_mlir(program_cls) -> str:
@@ -1189,11 +1203,8 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert "#pto<notify_op atomic_add>" in mlir_add
 
 
-def test_remote_store_cacheinvalid_fence_before_releasing_notify():
-    """A remote_store followed by a notify lowers to a peer-region
-    ``pto.cmo.cacheinvalid`` + GM ``pto.fence.barrier_all`` (emitted by the
-    remote_store codegen at the peer address), in that order, before the
-    ``pto.comm.tnotify`` that releases it (data-before-signal)."""
+def test_remote_store_release_and_wait_acquire():
+    """Order the direct peer store before notify and acquire after wait."""
 
     @pl.program
     class P:
@@ -1208,21 +1219,25 @@ def test_remote_store_cacheinvalid_fence_before_releasing_notify():
             local = pl.load(inp, [0, 0], [1, 32])
             pld.tile.remote_store(local, target=dst, peer=peer, offsets=[0, 0])
             pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
+            pld.system.wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
 
     mlir = _generate_mlir(P)
     lines = mlir.splitlines()
-    store_idx = next(i for i, line in enumerate(lines) if "pto.tstore" in line)
-    cinv_idx = next(i for i, line in enumerate(lines) if "pto.cmo.cacheinvalid" in line)
+    stores = [i for i, line in enumerate(lines) if "pto.tstore" in line]
+    assert len(stores) == 1
+    (store_idx,) = stores
+    assert "pto.comm.tput" not in mlir
+    assert "!pto.partition_tensor_view<1x32xf32>" in lines[store_idx]
     fence_idx = next(i for i, line in enumerate(lines) if "pto.fence.barrier_all" in line)
     tnotify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
-    # Order: publishing store -> cacheinvalid -> GM fence -> tnotify.
-    assert store_idx < cinv_idx < fence_idx < tnotify_idx, (
-        f"expected store({store_idx}) < cacheinvalid({cinv_idx}) < fence({fence_idx}) "
-        f"< tnotify({tnotify_idx})"
-    )
+    assert store_idx < fence_idx < tnotify_idx
     assert "#pto.fence_scope<gm>" in lines[fence_idx], lines[fence_idx]
-    # Whole-tensor cacheinvalid: the region form addresses the dst via a partition view.
-    assert "single_cache_line" in lines[cinv_idx], lines[cinv_idx]
+    between = "\n".join(lines[store_idx + 1 : fence_idx])
+    assert "pto.barrier <PIPE_ALL>" not in between, between
+    assert "single_cache_line" not in mlir, mlir
+    wait_idx = next(i for i, line in enumerate(lines) if "pto.comm.twait(" in line)
+    acquire_idx = next(i for i, line in enumerate(lines) if "{pto.comm_acquire}" in line)
+    assert tnotify_idx < wait_idx < acquire_idx
 
 
 def test_wait_emits_comm_twait_with_attr():
@@ -1471,7 +1486,7 @@ def test_rank_emits_pto_load_at_slot_2_plus_trunci():
     kWindowSlotStride = 16/8) then truncates to signless ``i32`` for PTOAS.
 
     Asserts that the emitted MLIR contains ``pto.load %argN[%cK] :
-    !pto.ptr<i64> -> i64`` and ``arith.trunci`` — no ``arith.shrui`` (that
+    !pto.ptr<i64>, index -> i64`` and ``arith.trunci`` — no ``arith.shrui`` (that
     is the nranks path).
     """
 
@@ -1486,7 +1501,7 @@ def test_rank_emits_pto_load_at_slot_2_plus_trunci():
     mlir = _generate_mlir(P)
     body = mlir.split("func.func @kernel", 1)[1]
     # rank lowering line.
-    assert "pto.load " in body and "!pto.ptr<i64> -> i64" in body, body
+    assert "pto.load " in body and "!pto.ptr<i64>, index -> i64" in body, body
     assert "arith.trunci" in body and "to i32" in body, body
     assert "to ui32" not in body, body
     # rank does not shrui — only nranks does.
@@ -1513,7 +1528,7 @@ def test_nranks_emits_pto_load_plus_shrui_32_plus_trunci():
     mlir = _generate_mlir(P)
     body = mlir.split("func.func @kernel", 1)[1]
     # nranks lowering: pto.load + arith.shrui + arith.trunci.
-    assert "pto.load " in body and "!pto.ptr<i64> -> i64" in body, body
+    assert "pto.load " in body and "!pto.ptr<i64>, index -> i64" in body, body
     assert "arith.shrui" in body, body
     assert "arith.trunci" in body and "to i32" in body, body
     assert "to ui32" not in body, body
@@ -1631,15 +1646,10 @@ def test_put_chunk_shrinks_staging_tile_keeping_full_partition_view():
     assert "rows=4" in stage_alloc_line and "cols=32" in stage_alloc_line, (
         f"staging tile must be the [4, 32] chunk, got: {stage_alloc_line}"
     )
-    # After the tput: a tail `pto.barrier <PIPE_ALL>` to drain the DMA pipe (the GM
-    # fence does not drain the MTE pipe — without this, atomic/subregion put flakes
-    # on device), then the peer-region `pto.cmo.cacheinvalid` + GM
-    # `pto.fence.barrier_all` (data-before-signal at the peer address).
     lines = mlir.splitlines()
     tput_idx = next(i for i, line in enumerate(lines) if "pto.comm.tput(" in line)
-    assert "pto.barrier <PIPE_ALL>" in lines[tput_idx + 1], lines[tput_idx + 1]
-    assert "pto.cmo.cacheinvalid" in lines[tput_idx + 2], lines[tput_idx + 2]
-    assert "pto.fence.barrier_all #pto.fence_scope<gm>" in lines[tput_idx + 3], lines[tput_idx + 3]
+    assert "pto.barrier <PIPE_ALL>" in lines[tput_idx - 1]
+    assert "pto.fence.barrier_all #pto.fence_scope<gm>" in lines[tput_idx + 1]
 
 
 def test_put_pipeline_emits_two_staging_buffers_in_one_buf_group():
@@ -1764,13 +1774,13 @@ def test_put_atomic_add_variant():
     assert "!pto.partition_tensor_view<128xf32>" in mlir_add
 
 
-def test_put_atomic_add_bf16_on_ascend910b():
+def test_put_atomic_add_bf16_on_ascend910():
     """A bf16 remote atomic-add is legal on A2/A3 (pto-isa set_atomic_bf16).
 
     TPUT lands its chunks through the same store pipe as ``tile.store``, so the
-    bf16 gate is the shared ``BackendHandler::SupportsBf16AtomicAdd``. The
+    bf16 gate is the shared ``Backend::CheckOpSupport``. The
     Ascend950 rejection lives in the ``AtomicAddDtypeValid`` verifier — see
-    ``tests/ut/ir/verifier/test_atomic_add_dtype.py``; here the 910B fixture
+    ``tests/ut/ir/verifier/test_atomic_add_dtype.py``; here the 910 fixture
     backend must let the put through and emit the combine attr.
     """
 
@@ -1859,6 +1869,34 @@ def test_get_emits_comm_tget_with_staging_tile():
     assert "_peer_pview" in mlir
     assert "_local_pview" in mlir
     assert "pto.barrier <PIPE_ALL>" in mlir
+
+
+def test_sync_put_get_keep_their_synchronous_lowering():
+    """V1 guardrail: the async URMA path must not change the sync put/get lowering.
+
+    The sync ops keep their PTOAS ``pto.comm.tput`` / ``pto.comm.tget`` calls
+    and never emit the URMA external helper. If a future change routes the sync
+    path through the async helper, or makes the async helper the default, this
+    test fails.
+    """
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP16],
+            src: pld.DistributedTensor[[16, 64], pl.FP16],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put(dst, peer=peer, src=src)
+            pld.tensor.get(dst, peer=peer, src=src)
+
+    mlir = _generate_mlir_a5(P)
+    assert "pto.comm.tput(" in mlir, mlir
+    assert "pto.comm.tget(" in mlir, mlir
+    assert "pypto_urma_put_async" not in mlir, mlir
+    assert "pypto_urma_get_async" not in mlir, mlir
 
 
 def test_get_subregion_uses_offset_partition_views():
@@ -1951,9 +1989,9 @@ def test_mixed_cube_vector_kernel_emits_no_module_level_offset_helper():
             self,
             a: pl.Tensor[[16, 256], pl.BF16],
             w: pl.Tensor[[256, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             acc = pl.matmul(a, w, b_trans=True, out_dtype=pl.FP32)
@@ -2030,9 +2068,9 @@ def test_split_aiv_region_keeps_notify_off_the_cube_lane():
             self,
             a: pl.Tensor[[16, 64], pl.BF16],
             w: pl.Tensor[[64, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             with pl.at(level=pl.Level.CORE_GROUP):
@@ -2145,6 +2183,1035 @@ def test_remote_load_fp16_tail_padding_widens_the_peer_view_not_its_strides():
     # Row stride stays the logical width — widening the declared extent must
     # not relocate row 1.
     assert "strides = [%c17_index, %c1_index]" in peer_view, peer_view
+
+
+# ---------------------------------------------------------------------------
+# V1 asynchronous URMA transfer: pld.tensor.put_async / get_async
+# ---------------------------------------------------------------------------
+
+
+def test_put_async_emits_urma_helper_call():
+    """PUT lowers to one external helper call, with no staging tile.
+
+    V1 deliberately does not lower the async op through
+    ``ConvertTensorToTileOps``: the transfer must not allocate UB or emit a
+    native ``pto.comm.tput``. The whole lowering is a private ``func.call``
+    whose body the Python backend generates per dtype, carrying the base
+    pointers, byte offsets, byte count and peer index.
+    """
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP16],
+            src: pl.Tensor[[16, 64], pl.FP16],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(dst, peer, src)
+
+    mlir = _generate_mlir_a5(P)
+
+    # Declared once per module, and called once per op.
+    declaration = next(
+        line for line in mlir.splitlines() if "func.func private @pypto_urma_put_async_f16" in line
+    )
+    assert "(!pto.ptr<i64>, !pto.ptr<i64>, !pto.ptr<f16>, !pto.ptr<f16>" in declaration, declaration
+    assert "i64, i64, i64, i64, i64, i64)" in declaration, declaration
+
+    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
+    assert call.count(",") >= 9, call
+    signature = (
+        ") : (!pto.ptr<i64>, !pto.ptr<i64>, !pto.ptr<f16>, !pto.ptr<f16>, i64, i64, i64, i64, i64, i64) -> ()"
+    )
+    assert signature in call, call
+
+    # The full-slice byte count is rows x cols x element bytes = 16 * 64 * 2.
+    assert "arith.constant 2048 : i64" in mlir, mlir
+
+    # Async means no native transfer and no staging: the V1 contract forbids
+    # both, and either would silently reintroduce synchronous completion.
+    assert "pto.comm.tput" not in mlir, mlir
+    assert "pto.alloc_tile" not in mlir, mlir
+
+
+def test_get_async_uses_the_get_symbol_and_element_bytes():
+    """GET shares the emitter but must select the get helper and its own dtype."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[8, 32], pl.FP32],
+            src: pld.DistributedTensor[[8, 32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.get_async(dst, peer, src)
+
+    mlir = _generate_mlir_a5(P)
+
+    assert "func.func private @pypto_urma_get_async_f32" in mlir, mlir
+    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line)
+    assert "!pto.ptr<f32>" in call, call
+    # 8 * 32 * 4 bytes.
+    assert "arith.constant 1024 : i64" in mlir, mlir
+    assert "pto.comm.tget" not in mlir, mlir
+
+
+def test_get_async_plain_tensor_result_preserves_base_pointer():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[8, 32], pl.FP32],
+            src: pld.DistributedTensor[[8, 32], pl.FP32],
+        ):
+            result = pld.tensor.get_async(dst, 1, src)
+            pld.tensor.get_async(result, 1, src)
+
+    mlir = _generate_mlir_a5(P)
+    calls = [line.strip() for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line]
+    assert len(calls) == 2, mlir
+    # Reusing the result must retain both dst's pointer and src's communication context.
+    for call in calls:
+        args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
+        assert args[:4] == ["%__pypto_deferred_raw_args", "%arg2", "%arg0", "%arg1"], mlir
+
+
+def test_put_async_subregion_offsets_are_bytes_not_elements():
+    """Subregion coordinates become byte offsets through the logical strides.
+
+    Row offset 2 of a ``[16, 64]`` f16 window is element 128, i.e. 256 bytes —
+    the helper divides by ``sizeof(T)`` itself, so codegen must send bytes.
+    The transfer itself is 4 rows x 64 columns = 512 bytes.
+    """
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP16],
+            src: pl.Tensor[[16, 64], pl.FP16],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(
+                dst,
+                peer,
+                src,
+                dst_offsets=[2, 0],
+                src_offsets=[6, 0],
+                shape=[4, 64],
+            )
+
+    mlir = _generate_mlir_a5(P)
+
+    assert "arith.constant 256 : i64" in mlir, mlir  # dst: 2 rows x 64 x 2 B
+    assert "arith.constant 768 : i64" in mlir, mlir  # src: 6 rows x 64 x 2 B
+    assert "arith.constant 512 : i64" in mlir, mlir  # transfer: 4 * 64 * 2 B
+
+    # The adapter bounds the subregion against each endpoint's full span, so
+    # the call also carries 16 * 64 * 2 = 2048 bytes for both tensors.
+    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
+    assert "i64, i64, i64, i64, i64, i64) -> ()" in call, call
+    # Both extents are the 2048-byte span of a full [16, 64] f16 tensor.
+    assert call.count("%c2048_i64"), call
+
+    # Static coordinates are already IR-verified; the runtime per-dimension
+    # guard is emitted for the general dynamic case.
+    assert "arith.cmpi sge" in mlir, mlir
+    assert "arith.cmpi sle" in mlir, mlir
+
+
+def test_put_async_dynamic_subregion_guards_each_dimension():
+    """A dynamic coordinate must be bounded per dimension, not only flattened.
+
+    A 32-wide row slice at a runtime column can be contiguous in bytes yet
+    cross into the next row; the guard collapses such a region to a zero byte
+    count so the helper rejects it instead of transferring the wrong elements.
+    """
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP32],
+            src: pl.Tensor[[16, 64], pl.FP32],
+            col: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(
+                dst,
+                1,
+                src,
+                dst_offsets=[0, 0],
+                src_offsets=[0, col],
+                shape=[1, 32],
+            )
+
+    mlir = _generate_mlir_a5(P)
+
+    assert "arith.cmpi sge" in mlir, mlir
+    assert "arith.cmpi sle" in mlir, mlir
+    # The bounds check is `extent <= limit - off`, not `off + extent <= limit`:
+    # the sum can wrap for large runtime coordinates and pass the check.
+    assert "arith.subi" in mlir, mlir
+    assert "arith.select" in mlir, mlir
+
+
+def test_put_async_above_urma_chunk_limit_emits_one_full_extent_call():
+    """A15: PyPTO emits one helper call with the full byte count.
+
+    The URMA runtime chunks transfers above ``kUrmaMaxWqeTransferBytes``
+    (256 MiB); PyPTO does not. This pins the boundary: a 256 MiB + 4 KiB
+    static transfer still lowers to a single ``func.call`` carrying the full
+    extent, not a compile-time chunk loop.
+    """
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[65537, 1024], pl.FP32],
+            src: pld.DistributedTensor[[65537, 1024], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(dst, peer, src)
+
+    mlir = _generate_mlir_a5(P)
+    assert mlir.count("func.call @pypto_urma_put_async_f32") == 1, mlir
+    # 65537 x 1024 x 4 = 268,439,552 bytes = 256 MiB + 4 KiB.
+    assert "arith.constant 268439552 : i64" in mlir, mlir
+    assert "pto.comm.tput" not in mlir, mlir
+
+
+def test_put_async_rejects_non_a5_backend():
+    """The URMA adapter is A5-only; a2a3 must fail here, not in device C++."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP16],
+            src: pld.DistributedTensor[[16, 64], pl.FP16],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(dst, peer, src)
+
+    with pytest.raises(ValueError, match="requires the A5 backend"):
+        _generate_mlir(P)
+
+
+def test_put_async_rejects_subbyte_element_type_before_byte_offset_codegen():
+    """BOOL must fail at the async transfer boundary, before byte arithmetic."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.BOOL],
+            src: pld.DistributedTensor[[16, 64], pl.BOOL],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(dst, peer, src)
+
+    with pytest.raises(ValueError, match="byte-sized element types"):
+        _generate_mlir_a5(P)
+
+
+def _scatter_get_program(dtype=pl.FP32):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[32], dtype],
+            src: pld.DistributedTensor[[64], dtype],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            ctx = pld.system.get_comm_ctx(src)
+            session = pld.system.make_session(ctx)
+            view = pl.tensor.view(src, [32], offsets=[16])
+            if peer > 0:
+                for rank in pl.range(peer):
+                    after, first = pld.tile.get_async(dst, rank, view, session)
+                    _result, second = pld.tile.get_async(after, 0, view, session)
+                    pld.system.defer_wait_event(first, session)
+                    pld.system.defer_wait_event(second)
+
+    return P
+
+
+def test_urma_scatter_get_reuses_session_and_destination():
+    mlir = _generate_mlir_a5(_scatter_get_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
+    assert len(calls) == 2
+    first, second = (args.split(", ") for args in calls)
+    (session,) = re.findall(r"(%\w+), %\w+ = pto.comm.build_urma_session", mlir)
+    for ref in (first[2], second[2]):
+        assert (
+            f"{ref} = builtin.unrealized_conversion_cast {session} : !pto.async_session<urma> "
+            'to !emitc.opaque<"pto::comm::AsyncSession&">' in mlir
+        )
+    assert first[:2] == second[:2] and first[3:-1] == second[3:-1]
+    assert first[-1] != second[-1]
+    assert "scf.if" in mlir and "scf.for" in mlir
+    assert f"{first[5]} = pto.addptr" in mlir
+    assert "defer_wait_event" not in strip_loc(mlir)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2])
+def test_scatter_get_pairs_completion_after_pipeline_lowering(trips):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pl.InOut[pld.DistributedTensor[[64], pl.FP32]]):
+            src = pl.tensor.view(window, [32], offsets=[0])
+            dst = pl.tensor.view(window, [32], offsets=[32])
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            pair = pld.tile.get_async(dst, 1, src, session)
+            for _ in pl.pipeline(0, trips, 1, stage=2):
+                pld.system.defer_wait_event(pair[1], session)
+
+    # Lowering the single-trip loop leaves one completion for the one submitted GET.
+    if trips == 1:
+        assert _generate_mlir_a5(P).count("func.call @pypto_urma_scatter_get_f32") == 1
+    else:
+        diagnostic = "exactly one" if trips == 0 else "unconsumed"
+        with pytest.raises(
+            Error, match=f"(?s)'MaterializeCommDomainScopes'.*AsyncHandleProvenance.*{diagnostic}"
+        ):
+            _generate_mlir_a5(P)
+
+
+def test_scatter_get_tensor_projections_share_the_submitted_window_view():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pl.InOut[pld.DistributedTensor[[64], pl.FP32]]):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            src = pl.tensor.view(window, [32], offsets=[0])
+            dst = pl.tensor.view(window, [32], offsets=[32])
+            pair = pld.tile.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(pair[1])
+            pair_alias = pair  # A tuple copy still borrows the same offset destination.
+            first = pair[0]
+            second = pair_alias[0]
+            _, e1 = pld.tile.get_async(first, 1, src, session)
+            pld.system.defer_wait_event(e1)
+            _, e2 = pld.tile.get_async(second, 1, src, session)
+            pld.system.defer_wait_event(e2)
+            pld.system.defer_wait_event(pld.tile.get_async(pair[0], 1, src, session)[1])
+
+    mlir = _generate_mlir_a5(P)
+    calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
+    assert len(calls) == 4
+    (offset,) = re.findall(r"(%\w+) = arith.constant 32 : index", mlir)
+    (dst_ptr,) = re.findall(rf"(%\w+) = pto.addptr %\w+, {offset} :", mlir)
+    assert all(args.split(", ")[4] == dst_ptr for args in calls)
+
+
+@pytest.mark.parametrize("elements", [256 << 20, (256 << 20) + 1])
+def test_urma_scatter_get_single_segment_byte_limit(elements):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, dst: pl.Tensor[[elements], pl.UINT8], src: pld.DistributedTensor[[elements], pl.UINT8]
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _after, event = pld.tile.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+
+    if elements == 256 << 20:
+        assert f"arith.constant {elements} : i64" in _generate_mlir_a5(P)
+    else:
+        with pytest.raises(ValueError, match="1 byte through 256 MiB"):
+            _generate_mlir_a5(P)
+
+
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.HF8], ids=["fp32", "hf8"])
+def test_urma_scatter_get_compiles_with_a5_runtime(tmp_path, dtype):
+    if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
+        pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
+    pytest.importorskip("simpler_setup")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_scatter_get_program(dtype))
+    files = generate(program, str(tmp_path))
+    source = tmp_path / "scatter_get.cpp"
+    source.write_text(files["kernels/aiv/kernel.cpp"])
+    assert KernelCompiler("a5").compile_incore(
+        str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
+    )
+
+
+def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def fetch(
+            self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[32], pl.FP32]]
+        ) -> pl.Tensor[[32], pl.FP32]:
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            result, event = pld.tile.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+            return result
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]):
+            with pl.manual_scope():
+                result, _tid = pl.submit(self.fetch, src)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    # Exercise legacy omitted-Out codegen when lowering appends scatter scratch.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    files = generate(program, str(tmp_path), skip_ptoas=True)
+    orch = files["orchestration/chip.cpp"]
+    assert "add_output(urma_scatter_scratch_" in orch
+    assert re.search(r"add_output\(params_t\d+_synth_out_\d+\)", orch), orch
+
+
+def test_urma_scatter_get_mix_members_share_scratch_payload(tmp_path):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            return
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _dst, event = pld.tile.get_async(dst, peer, src, session)
+            pld.system.defer_wait_event(event)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def group(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            self.cube(dst, src, peer)
+            self.vector(dst, src, peer)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    for name in ("cube", "vector", "group"):
+        func = program.get_function(name)
+        assert func is not None
+        assert "__urma_scatter_scratch" in [p.name_hint for p in func.params]
+    if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
+        pytest.skip("Requires PTOAS, CANN and PTO-ISA to compile MIX wrappers")
+    pytest.importorskip("simpler_setup")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    files = generate(program, str(tmp_path))
+    compiler = KernelCompiler("a5")
+    for core, member in (("aic", "cube"), ("aiv", "vector")):
+        wrapper = tmp_path / f"{member}.cpp"
+        wrapper.write_text(files[f"kernels/{core}/{member}.cpp"])
+        assert compiler.compile_incore(
+            str(wrapper),
+            core_type=core,
+            runtime_name="tensormap_and_ringbuffer",
+            pto_isa_root=os.environ["PTO_ISA_ROOT"],
+        )
+
+
+def _controlled_scatter_program():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.system.get_comm_ctx(src))
+            # The prefix has no individual completion. Final publishes and covers it.
+            after, _prefix = pld.tile.get_async(
+                dst,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                submit_mode=pld.AsyncSubmitMode.Defer,
+                batch_size=4,
+            )
+            final = pld.tile.get_async(
+                after,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.Final,
+                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            )
+            pld.system.wait_event(final[1])
+            # Reuse the native session with the helper's default submission settings.
+            _, event = pld.tile.get_async(after, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    return P
+
+
+def test_controlled_scatter_routes_each_submission_and_wait():
+    mlir = _generate_mlir_a5(_controlled_scatter_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    assert mlir.count("func.call @pypto_urma_native_get_f32") == 2
+    assert mlir.count("func.call @pypto_urma_wait_event") == 1
+    assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
+    values = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i32", mlir)}
+    constants = {
+        name: values[source]
+        for name, source in re.findall(
+            r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : i32 to ui32", mlir
+        )
+    }
+    controls = re.findall(r"func.call @pypto_urma_native_get_f32\([^)]*, (%\w+), (%\w+), (%\w+)\)", mlir)
+    assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
+
+
+def test_default_scatter_wait_uses_submitting_session():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            second: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        ):
+            ctx = pld.system.get_comm_ctx(src)
+            first_session = pld.system.make_session(ctx)
+            second_session = pld.system.make_session(ctx)
+            pair = pld.tile.get_async(dst, 1, src, first_session)
+            second_event = pld.tile.get_async(second, 1, src, second_session)[1]
+            pair_alias = pair
+            event = pair_alias[1]
+            alias = event
+            pld.system.wait_event(second_event, second_session)
+            pld.system.wait_event(alias)
+            pl.write(out, [0], pl.read(dst, [0]) + pl.read(second, [0]))
+
+    mlir = _generate_mlir_a5(P)
+    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
+    submits = [
+        (event, refs[ref])
+        for event, ref in re.findall(
+            r"(%\w+) = func.call @pypto_urma_native_get_f32\(%\w+, %\w+, (%\w+),", mlir
+        )
+    ]
+    waits = [
+        (event, refs[ref])
+        for event, ref in re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
+    ]
+    assert len(submits) == 2 and submits[0][1] != submits[1][1]
+    assert waits == submits[::-1]
+    assert mlir.count("pto.cmo.cacheinvalid all") == 1
+    after_wait = mlir.rsplit("func.call @pypto_urma_wait_event", 1)[1]
+    before_read = after_wait[: after_wait.index("pto.load ")]
+    assert "pto.cmo.cacheinvalid all" in before_read
+    assert "pto.fence.barrier_all" not in before_read
+    assert "func.call @pypto_urma_scatter_get_" not in mlir
+
+
+def test_scatter_no_cqe_without_final_still_submits():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.system.get_comm_ctx(src))
+            pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
+
+    mlir = _generate_mlir_a5(P)
+    assert mlir.count("func.call @pypto_urma_native_get_f32") == 1
+    assert "func.call @pypto_urma_wait_event" not in mlir
+
+
+def test_controlled_scatter_compiles_with_a5_runtime(tmp_path):
+    if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
+        pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
+    pytest.importorskip("simpler_setup")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_controlled_scatter_program())
+    source = tmp_path / "scatter_get.cpp"
+    source.write_text(generate(program, str(tmp_path))["kernels/aiv/kernel.cpp"])
+    assert KernelCompiler("a5").compile_incore(
+        str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
+    )
+
+
+def _gather_put_program():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[64], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            ctx = pld.system.get_comm_ctx(dst)
+            session = pld.system.make_session(ctx)
+            view = pl.tensor.view(dst, [32], offsets=[16])
+            if peer > 0:
+                for rank in pl.range(peer):
+                    after, first = pld.tile.put_async(view, rank, src, session)
+                    _result, second = pld.tile.put_async(after, 0, src, session)
+                    pld.system.defer_wait_event(first, session)
+                    pld.system.defer_wait_event(second)
+
+    return P
+
+
+def test_urma_gather_put_emits_its_adapter_and_wrapper():
+    """The emitted MLIR names a symbol the generated C++ must actually define.
+
+    The codegen tests below assert on ``func.call @pypto_urma_gather_put_f32`` in
+    MLIR, which comes from the Ascend op registry. The definition comes from a
+    different file, so a wrapper routed into the wrong bucket, or a dropped
+    ``_URMA_GATHER_ADAPTER``, leaves the call referring to nothing and is caught
+    only by the device compiler, which the unit lanes skip.
+    """
+    from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    func = _gather_put_program().get_function("kernel")
+    assert func is not None
+    adapter = _generate_urma_transfer_adapter(func)
+    assert "pypto_urma_gather_put_f32" in adapter
+    assert "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
+    # A native GET can leave Final or deferred submission selected on the shared session.
+    assert adapter.index("pypto_urma_set_deferred_defaults(session);") < adapter.index(
+        "send_request_entry(async, UrmaTput("
+    )
+    assert "PyptoGatherDescriptors" in adapter
+    assert "UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer))" in adapter
+    narrowing = adapter.index("desc.source.length = static_cast<uint32_t>(nbytes)")
+    assert adapter.index("nbytes <= 0 || nbytes > (256LL << 20)") < narrowing
+    assert adapter.index("static_cast<uint64_t>(nbytes) > comm->winSize - offset") < narrowing
+    assert "static_cast<uint64_t>(peer) >= comm->rankNum" in adapter
+    # No pipe_barrier(PIPE_ALL) before the descriptor publish; see
+    # pypto_urma_gather_put's own comment and test_put_barrier_stress.
+    assert "pipe_barrier(PIPE_ALL);" not in adapter
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("case", ["put", "put_and_get", "native_get_then_put"])
+def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, case):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    with_get = case == "put_and_get"
+    with_native_get = case == "native_get_then_put"
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            destination = pl.tensor.view(window, [32], offsets=[0])
+            if with_native_get:
+                remote_src = pl.tensor.view(window, [32], offsets=[32])
+                local_dst = pl.tensor.view(window, [32], offsets=[64])
+                _, event = pld.tile.get_async(
+                    local_dst,
+                    1,
+                    remote_src,
+                    session,
+                    cqe_policy=pld.UrmaCqePolicy.Final,
+                    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+                )
+                pld.system.wait_event(event)
+            _, sent = pld.tile.put_async(destination, 1, src, session)
+            pld.system.defer_wait_event(sent, session)
+            if with_get:
+                remote = pl.tensor.view(window, [32], offsets=[32])
+                local = pl.tensor.view(window, [32], offsets=[64])
+                _, fetched = pld.tile.get_async(local, 1, remote, session)
+                pld.system.defer_wait_event(fetched, session)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]):
+            self.transfer(src, window)
+
+    # Compile through PTOAS and compare each wrapper's slot bound to the single
+    # task-owned allocation injected into the orchestration signature.
+    backend.reset_for_testing()
+    compiled = ir.compile(P, output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    orch = (compiled.output_dir / "orchestration/main.cpp").read_text()
+    (scratch_bytes,) = re.findall(r"uint32_t urma_scatter_scratch_\w+_ci_shapes\[1\] = \{(\d+)\};", orch)
+    source = (compiled.output_dir / "kernels/aiv/transfer.cpp").read_text()
+    assert "pypto_urma_gather_put_f32(" in source
+    assert f"{scratch_bytes} / sizeof(PyptoGatherDescriptors)" in source
+    assert ("pypto_urma_scatter_get_f32(" in source) == with_get
+    assert ("pypto_urma_native_get_f32(" in source) == with_native_get
+    if with_get or with_native_get:
+        assert f"{scratch_bytes} / sizeof(PyptoScatterDescriptors)" in source
+
+
+def test_urma_gather_put_orders_producer_store_before_submission():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            window: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(window))
+            src = pl.tensor.view(window, [1, 32], offsets=[0, 0])
+            dst = pl.tensor.view(window, [1, 32], offsets=[1, 0])
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    store = mlir.index("pto.tstore")
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32", store)
+    producer_release = mlir[store:submit]
+    assert producer_release.index("pto.cmo.cacheinvalid") < producer_release.index(
+        "pto.fence.barrier_all #pto.fence_scope<gm>"
+    ), mlir
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "readonly",
+        "readonly_distributed",
+        "store",
+        "alias",
+        "repeat",
+        "rewrite",
+        "existing_fence",
+        "registered_mscatter",
+        "aliasable_param_write",
+    ],
+)
+def test_urma_gather_put_payload_release_placement(scenario):
+    @pl.program
+    class Probe:
+        @pl.function(type=pl.FunctionType.InCore)
+        def readonly(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.Tensor[[1, 32], pl.FP32],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = scratch
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def readonly_distributed(
+            self,
+            src: pld.DistributedTensor[[2, 32], pl.FP32],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def store(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def aliasable_param_write(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            other: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            # The store lands in `other` and the PUT reads `scratch`. They are
+            # distinct parameters, which is NOT evidence of distinct storage:
+            # PyPTO has no runtime `noalias` contract, so the caller may bind
+            # both to one allocation. Skipping the release here would let the
+            # peer read a stale or half-written payload, so the store must
+            # still be published before submission.
+            pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], other)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, scratch, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def alias(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            alias_view = pl.tensor.view(src, [1, 32], offsets=[0, 0])
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, alias_view, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def repeat(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+            next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
+            _, second = pld.tile.put_async(next_row, 1, src, session)
+            pld.system.defer_wait_event(second, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def rewrite(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
+            _, second = pld.tile.put_async(next_row, 1, src, session)
+            pld.system.defer_wait_event(second, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def existing_fence(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            pl.system.fence()
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, event = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def registered_mscatter(
+            self,
+            inp: pl.Tensor[[2, 32], pl.FP32],
+            indices: pl.Tensor[[2, 32], pl.INT32],
+            scratch: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src_tile = pl.load(inp, [0, 0], [2, 32])
+            index_tile = pl.load(indices, [0, 0], [2, 32])
+            # mscatter writes a window-backed tensor, then PUT reads it as the
+            # payload; release the scatter before asynchronous submission.
+            src = pl.mscatter(src_tile, index_tile, scratch)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    func = Probe.get_function(scenario)
+    assert func is not None
+    program = ir.Program([func], func.name, Probe.span)
+    readonly = scenario in ("readonly", "readonly_distributed")
+    repeated = scenario in ("repeat", "rewrite")
+    rewrite = scenario == "rewrite"
+    submit = "func.call @pypto_urma_gather_put_f32"
+    cache_op = "pto.cmo.cacheinvalid all #pto.address_space<gm>"
+    fence_op = "pto.fence.barrier_all #pto.fence_scope<gm>"
+    total = 2 if repeated else 1
+    mlir = _generate_mlir_a5(program)
+    assert mlir.count(submit) == total, mlir
+    assert (cache_op in mlir) == (scenario == "registered_mscatter"), mlir
+    for index, interval in enumerate(mlir.split(submit)[:total]):
+        needs_fence = not readonly and (index == 0 or rewrite)
+        assert interval.count(fence_op) == int(needs_fence), mlir
+        if needs_fence:
+            write_op = "pto.mscatter" if scenario == "registered_mscatter" else "pto.tstore"
+            assert interval.index(write_op) < interval.index(fence_op), mlir
+    assert mlir.count("pto.tstore") == (
+        0 if readonly or scenario == "registered_mscatter" else 2 if rewrite else 1
+    ), mlir
+    if scenario == "registered_mscatter":
+        scatter = mlir.index("pto.mscatter")
+        cache = mlir.index(cache_op, scatter)
+        fence = mlir.index(fence_op, scatter)
+        submit = mlir.index(submit)
+        assert scatter < cache < fence < submit, mlir
+
+
+def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            value: pl.Scalar[pl.FP32],
+            src: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[1, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            pl.write(src, [0, 0], value)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    cache = mlir.index("pto.cmo.cacheinvalid all #pto.address_space<gm>")
+    fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>")
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32")
+    assert cache < fence < submit, mlir
+
+
+def test_urma_gather_put_keeps_release_when_fence_is_conditional():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            cond: pl.Scalar[pl.BOOL],
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            src: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[1, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
+            if cond:
+                pl.system.fence()
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    branch = mlir.index("scf.if")
+    inside_fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>", branch)
+    outside_fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>", inside_fence + 1)
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32")
+    assert inside_fence < outside_fence < submit, mlir
+
+
+def test_urma_gather_put_reuses_session_and_destination():
+    """Two PUTs on one session differ only in peer, and the destination is reused.
+
+    The mirror of the Scatter GET case. The window-bound endpoint is ``dst`` here
+    rather than ``src``, so the viewed pointer the ``pto.addptr`` assertion looks
+    for moves from call argument 5 to argument 4.
+    """
+    mlir = _generate_mlir_a5(_gather_put_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    calls = re.findall(r"func.call @pypto_urma_gather_put_f32\(([^)]+)\)", mlir)
+    assert len(calls) == 2
+    first, second = (args.split(", ") for args in calls)
+    (session,) = re.findall(r"(%\w+), %\w+ = pto.comm.build_urma_session", mlir)
+    for ref in (first[2], second[2]):
+        assert (
+            f"{ref} = builtin.unrealized_conversion_cast {session} : !pto.async_session<urma> "
+            'to !emitc.opaque<"pto::comm::AsyncSession&">' in mlir
+        )
+    assert first[:2] == second[:2] and first[3:-1] == second[3:-1]
+    assert first[-1] != second[-1]
+    assert "scf.if" in mlir and "scf.for" in mlir
+    assert f"{first[4]} = pto.addptr" in mlir
+    assert "defer_wait_event" not in strip_loc(mlir)
+
+
+@pytest.mark.parametrize("elements", [256 << 20, (256 << 20) + 1])
+def test_urma_gather_put_single_segment_byte_limit(elements):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[elements], pl.UINT8],
+            src: pld.DistributedTensor[[elements], pl.UINT8],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _after, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+
+    if elements == 256 << 20:
+        assert f"arith.constant {elements} : i64" in _generate_mlir_a5(P)
+    else:
+        with pytest.raises(ValueError, match="1 byte through 256 MiB"):
+            _generate_mlir_a5(P)
+
+
+def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
+    n = pl.dynamic("GATHER_PUT_DYNAMIC_SIZE")
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[n], pl.FP32],
+            src: pl.Tensor[[n], pl.FP32],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+
+    mlir = _generate_mlir_a5(P)
+    assert "arith.muli" in mlir
+    assert f"arith.constant {(256 << 20) + 1} : i64" in mlir
+    assert mlir.count("arith.minui") == 2
+
+
+def test_urma_gather_put_wait_event_has_no_backend_lowering():
+    """Simpler owns Gather PUT completion, including when Scatter GET has native wait support."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.wait_event(event)
+
+    with pytest.raises(ValueError, match="Gather PUT requires defer_wait_event"):
+        _generate_mlir_a5(P)
 
 
 if __name__ == "__main__":

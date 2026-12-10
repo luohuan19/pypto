@@ -22,6 +22,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto import backend, codegen, passes
 from pypto.backend import BackendType
+from pypto.ir import compile as compile_program
 from pypto.pypto_core import ir
 
 
@@ -72,11 +73,11 @@ class TestSpmdScopeTaskIdCodegen:
         the caller's scope, and a Function is a closed scope.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -120,7 +121,7 @@ class TestSpmdScopeTaskIdCodegen:
         """A captured dispatch feeding a downstream ``deps=[tid]`` dispatch emits a
         ``TaskOutputTensors`` capture (``.task_id()``) and ``set_dependencies(...)``."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
@@ -181,7 +182,7 @@ class TestSpmdScopeTaskIdCodegen:
         is unconsumed, so codegen must not require it to be bound to anything.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
@@ -222,7 +223,7 @@ class TestSpmdScopeTaskIdCodegen:
         )
 
     def test_mixed_spmd_in_equals_out_aliases_shared_buffer(self):
-        """A MIXED (split=) ``pl.spmd`` dispatch passing one buffer as both an
+        """A MIXED (cube+vector) ``pl.spmd`` dispatch passing one buffer as both an
         input AND the output must codegen — and both lanes of the aliased buffer
         must resolve to the SAME external tensor.
 
@@ -236,11 +237,11 @@ class TestSpmdScopeTaskIdCodegen:
         involved — a single dispatch reproduces it.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -297,18 +298,18 @@ class TestSpmdScopeTaskIdCodegen:
         with the normal scalar path.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pld.DistributedTensor[[1], pl.INT32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 tile_a_l1 = pl.load(a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
                 tile_b_l1 = pl.load(b, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
@@ -324,11 +325,11 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pld.DistributedTensor[[1], pl.INT32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 with pl.spmd(4):
-                    out = self.kernel(a, b, bias, out, signal)
+                    out = self.kernel(a, b, bias, signal, out)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)
@@ -346,11 +347,11 @@ class TestSpmdScopeTaskIdCodegen:
         canonical 4-arg mixed dispatch.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -395,6 +396,96 @@ class TestSpmdScopeTaskIdCodegen:
         ):
             assert line in code, f"missing {line!r}\n{code}"
 
+    @pytest.mark.parametrize("argument_kind", ["aliases", "view", "fresh"])
+    def test_mixed_spmd_bridge_resolves_complete_parameter_aliases(self, argument_kind):
+        """Inline handles in an Spmd wrapper retain the complete tensor ABI (#3138)."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[64, 64], pl.FP32],
+                b: pl.Tensor[[64, 64], pl.FP32],
+                bias: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            ) -> pl.Tensor[[64, 64], pl.FP32]:
+                left = pl.load(a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
+                right = pl.load(b, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
+                product = pl.matmul(
+                    pl.move(left, target_memory=pl.MemorySpace.Left),
+                    pl.move(right, target_memory=pl.MemorySpace.Right),
+                )
+                value = pl.add(product, pl.load(bias, [0, 0], [64, 64]))
+                return pl.store(value, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main_aliases(
+                self,
+                a: pl.Tensor[[64, 64], pl.FP32],
+                b: pl.Tensor[[64, 64], pl.FP32],
+                bias: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            ) -> pl.Tensor[[64, 64], pl.FP32]:
+                with pl.spmd(4):
+                    b_alias = b
+                    bias_alias = bias
+                    nested_bias = bias_alias
+                    out = self.kernel(a, b_alias, nested_bias, out)
+                return out
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main_view(
+                self,
+                a: pl.Tensor[[64, 64], pl.FP32],
+                b: pl.Tensor[[64, 64], pl.FP32],
+                bias: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            ) -> pl.Tensor[[64, 64], pl.FP32]:
+                with pl.spmd(4):
+                    viewed_bias = pl.tensor.view(bias, [64, 64])
+                    out = self.kernel(a, b, viewed_bias, out)
+                return out
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main_fresh(
+                self,
+                a: pl.Tensor[[64, 64], pl.FP32],
+                b: pl.Tensor[[64, 64], pl.FP32],
+                bias: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            ) -> pl.Tensor[[64, 64], pl.FP32]:
+                with pl.spmd(4):
+                    fresh_bias = pl.create_tensor([64, 64], dtype=pl.FP32)
+                    out = self.kernel(a, b, fresh_bias, out)
+                return out
+
+        entry_name = f"main_{argument_kind}"
+        before = ir.Program(
+            [func for func in Before.functions.values() if func.name in ("kernel", entry_name)],
+            Before.name,
+            Before.span,
+        )
+        transformed = self._mixed_spmd_pipeline(before)
+        if argument_kind != "aliases":
+            # A descriptor-changing view and a fresh allocation must never be
+            # guessed to be the caller's complete bias parameter.
+            with pytest.raises(RuntimeError, match="does not map to any Spmd-wrapper parameter"):
+                self._codegen(transformed)
+            return
+
+        code = self._codegen(transformed)
+        for line in (
+            "params_t0.add_input(ext_a);",
+            "params_t0.add_input(ext_b);",
+            "params_t0.add_input(ext_bias);",
+            "params_t0.add_output(ext_out);",
+            "rt_submit_task(mixed_0, params_t0);",
+        ):
+            assert line in code, f"missing {line!r}\n{code}"
+
     def test_captured_dispatch_mixed_consumer_in_equals_out(self):
         """The original KNOWN_ISSUES repro: a captured ``as tid`` MIXED dispatch
         whose tensor output feeds a downstream MIXED dispatch that also reuses it
@@ -406,11 +497,11 @@ class TestSpmdScopeTaskIdCodegen:
         ``deps=[tid0]`` from the captured producer TaskId.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
@@ -473,7 +564,7 @@ class TestSpmdScopeTaskIdCodegen:
         ``pl.at``).
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
@@ -504,7 +595,7 @@ class TestSpmdScopeTaskIdCodegen:
     def test_no_allow_early_resolve_omits_hint(self):
         """An ordinary captured Spmd dispatch never emits ``set_allow_early_resolve``."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
@@ -544,34 +635,34 @@ class TestSpmdScopeTaskIdCodegen:
         wraps the call in ``pl.spmd`` (the failing scope).
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
             @pl.function(type=pl.FunctionType.InCore)
             def barrier_step(
                 self,
-                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 peer: pl.Scalar[pl.INT32],
                 tag: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[1, 1], pl.INT32]:
+            ) -> tuple[pld.DistributedTensor[[1, 1], pl.INT32], pl.Tensor[[1, 1], pl.INT32]]:
                 pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=tag, op=pld.NotifyOp.Set)
                 pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
                 val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
                 pl.write(out, [0, 0], val)
-                return out
+                return signal, out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 peer: pl.Scalar[pl.INT32],
                 tag: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[1, 1], pl.INT32]:
                 with pl.spmd(2):
-                    out = self.barrier_step(out, signal, peer, tag)
+                    _barrier_step_signal, out = self.barrier_step(signal, out, peer, tag)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)
@@ -584,7 +675,7 @@ class TestSpmdScopeTaskIdCodegen:
         assert "ext_signal_ctx" not in code, code
 
     def test_mixed_spmd_dist_tensor_threads_comm_ctx_through_group_bridge(self):
-        """A MIXED (``split=``) ``pl.spmd`` dispatch carrying a ``DistributedTensor``
+        """A MIXED (cube+vector) ``pl.spmd`` dispatch carrying a ``DistributedTensor``
         threads the CommContext scalar through the Spmd-wrapped-Group bridge too
         (issue #1913).
 
@@ -594,18 +685,18 @@ class TestSpmdScopeTaskIdCodegen:
         the explicit ``signal_ctx`` scalar for the DistributedTensor formal.
         """
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910B)
+        backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
         class P:
-            @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
+            @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 tile_a_l1 = pl.load(a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
@@ -623,12 +714,12 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 with pl.spmd(4):
-                    out = self.kernel(a, b, bias, out, signal, peer)
+                    out = self.kernel(a, b, bias, signal, out, peer)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)
@@ -642,3 +733,36 @@ class TestSpmdScopeTaskIdCodegen:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(("scope", "capture"), [("spmd", False), ("spmd", True), ("cluster_spmd", False)])
+def test_dispatch_scope_hoists_scalar_argument_conversions(tmp_path, scope, capture):
+    """A dispatch wrapper must receive scalar conversions as caller inputs."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    call = "out = self.kernel(src, out, count)"
+    binding = " as done" if capture else ""
+    launch = f"with pl.spmd(2){binding}:\n            " + call
+    if scope == "cluster_spmd":
+        launch = f"with pl.cluster(){binding}:\n            with pl.spmd(2):\n                " + call
+    program = pl.parse_program(f"""@pl.program
+class ScalarDispatch:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, src: pl.Tensor[[16, 128], pl.FP32],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INT32]):
+        tile = pl.load(src, [0, 0], [16, 128])
+        return pl.store(pl.add(tile, pl.cast(count, pl.FP32)), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, src: pl.Tensor[[16, 128], pl.FP32],
+             out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+        {launch}
+        return out
+""")
+    try:
+        compile_program(program, output_dir=str(tmp_path), skip_ptoas=True)
+        cpp = next((tmp_path / "orchestration").glob("*.cpp")).read_text()
+        assert "static_cast<int32_t>(count)" in cpp
+        assert "rt_submit_aiv_task" in cpp
+    finally:
+        backend.reset_for_testing()

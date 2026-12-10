@@ -16,9 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
@@ -27,6 +29,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
@@ -36,15 +39,18 @@
 namespace pypto {
 namespace ir {
 
+std::string GetFixpipeExtractError(const backend::Backend& backend, const CallPtr& call) {
+  if (!IsOp(call, "tile.extract")) return {};
+  const auto result = backend.CheckOpSupport(call);
+  return result.status == backend::OpSupportStatus::Unsupported ? result.reason : "";
+}
+
 namespace {
 
-/// Flags every `tile.assemble` whose FIXPIPE epilogue (`pre_quant` / `pre_relu`)
-/// the backend cannot actually perform.
+/// Checks the target's FIXPIPE capabilities for Acc-to-Mat moves and assembles.
 ///
-/// The epilogue only exists on the cube's Acc->Mat writeback (`pto.tinsert`,
-/// pto-isa `mte_l0c_l1`), so two things have to hold: the assemble must *be*
-/// that writeback, and the backend's fix-pipe must have a scale-bearing mode for
-/// this (source, target) dtype pair.
+/// The cube's Acc->Mat writeback (`pto.tmov` or `pto.tinsert`) requires
+/// a scale-bearing mode for the source and target dtype pair when scaled.
 ///
 /// **Why this is an error and not a perf hint.** For the Acc->GM half
 /// (`AccToGmStoreValid`) an illegal pair is at least caught downstream: ptoas
@@ -61,11 +67,11 @@ namespace {
 class FixpipeEpilogueVisitor : public IRVisitor {
  public:
   FixpipeEpilogueVisitor(std::vector<Diagnostic>& diagnostics, std::string func_name,
-                         const backend::BackendHandler* handler)
-      : diagnostics_(diagnostics), func_name_(std::move(func_name)), handler_(handler) {}
+                         const backend::Backend* backend)
+      : diagnostics_(diagnostics), func_name_(std::move(func_name)), backend_(backend) {}
 
   void VisitExpr_(const CallPtr& op) override {
-    CheckAssemble(op);
+    CheckEpilogue(op);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -73,7 +79,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   // cannot carry one today. Routing it through the Call view keeps this correct
   // if that ever changes, at the cost of one null-safe IsOp.
   void VisitExpr_(const SubmitPtr& op) override {
-    if (op) CheckAssemble(SubmitToCallView(op));
+    if (op) CheckEpilogue(SubmitToCallView(op));
     IRVisitor::VisitExpr_(op);
   }
 
@@ -83,17 +89,27 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   static constexpr size_t kTargetArg = 0;
   static constexpr size_t kSourceArg = 1;
 
-  void CheckAssemble(const CallPtr& call) {
-    if (!IsOp(call, "tile.assemble")) return;
-
-    const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+  void CheckEpilogue(const CallPtr& call) {
+    if (IsOp(call, "tile.extract")) {
+      const auto error = GetFixpipeExtractError(*backend_, call);
+      if (!error.empty()) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
+      }
+      return;
+    }
+    const bool move = IsOp(call, "tile.move");
+    if (!move && !IsOp(call, "tile.assemble")) return;
+    const bool has_scale = GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+                           GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value();
     const bool pre_relu = call->GetKwarg<bool>("pre_relu", false);
-    if (!pre_quant.has_value() && !pre_relu) return;
+    const bool phased_move = move && call->HasKwarg("st_phase");
+    if (!has_scale && !pre_relu && !phased_move && !(move && call->HasKwarg("dtype"))) return;
 
     const auto& args = call->args_;
-    if (args.size() <= kSourceArg) return;
-    auto target_type = args[kTargetArg] ? As<TileType>(args[kTargetArg]->GetType()) : nullptr;
-    auto source_type = args[kSourceArg] ? As<TileType>(args[kSourceArg]->GetType()) : nullptr;
+    const auto source_arg = move ? 0 : kSourceArg;
+    if (args.size() <= source_arg || !args[source_arg] || (!move && !args[kTargetArg])) return;
+    const auto target_type = move ? As<TileType>(call->GetType()) : As<TileType>(args[kTargetArg]->GetType());
+    const auto source_type = As<TileType>(args[source_arg]->GetType());
     if (!target_type || !source_type) return;
     // Unresolved spaces are not classifiable; InferTileMemorySpace owns that.
     if (!target_type->memory_space_.has_value() || !source_type->memory_space_.has_value()) return;
@@ -103,7 +119,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     if (!acc_to_mat) {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-          "tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but moves " +
+          call->op_->name_ + " carries a FIXPIPE epilogue (pre_quant / pre_relu) but moves " +
               MemorySpaceToString(*source_type->memory_space_) + " -> " +
               MemorySpaceToString(*target_type->memory_space_) + " (function '" + func_name_ +
               "'). The epilogue is part of the cube's Acc-to-Mat writeback and has no meaning on any "
@@ -113,66 +129,48 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       return;
     }
 
+    const auto* fixpipe = backend_->GetExtension<backend::AscendFixpipeSpec>();
+    if (!fixpipe) return;
     const auto& src_dtype = source_type->dtype_;
     const auto& dst_dtype = target_type->dtype_;
 
-    // Acc -> Mat has two lowerings and only one of them is the fix-pipe. A
-    // same-dtype assemble is an MTE1 `pto.subview` + `pto.tmov` with no fix-pipe
-    // in the path, so it can carry neither pre-op -- unlike the Acc -> GM store,
-    // where every write is a fix-pipe drain and `pre_relu` alone is fine.
-    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, pre_quant.has_value())) {
-      diagnostics_.emplace_back(
-          DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-          "tile.assemble carries pre_relu but writes a '" + dst_dtype.ToString() + "' Mat tile from a '" +
-              src_dtype.ToString() + "' accumulator (function '" + func_name_ +
-              "'), which is a plain on-chip move, not a fix-pipe writeback -- there is no fix-pipe to "
-              "apply the activation. Narrow on the way out so the writeback converts (assemble into an "
-              "FP16 or BF16 Mat tile), add a pre_quant scale, or apply the activation in the vector "
-              "unit -- pl.maximum(result, 0.0).",
-          call->span_);
+    const auto target_view = tile_view_semantics::GetEffectiveTileView(*target_type);
+    if (move && target_view.slayout == TileLayout::none_box && !fixpipe->unboxed_layout) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                "unboxed Acc-to-Mat TMOV requires target support for ND/DN writeback",
+                                call->span_);
+      return;
+    }
+    if (!has_scale) {
+      if (!fixpipe->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+            call->op_->name_ + " has no unscaled FIXPIPE writeback from " + src_dtype.ToString() + " to " +
+                dst_dtype.ToString() + " on " +
+                backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch,
+            call->span_);
+      }
       return;
     }
 
-    if (!pre_quant.has_value()) return;  // pre_relu alone rides the unscaled narrowing.
-
-    constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
-    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat)) return;
+    const auto support = backend_->CheckOpSupport(call);
+    if (support.status != backend::OpSupportStatus::Unsupported) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-        "a '" + src_dtype.ToString() + "' cube accumulator cannot be assembled into a '" +
-            dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
-            handler_->GetPtoTargetArch() + "' backend (function '" + func_name_ +
-            "'): the fix-pipe has no scale-bearing " + src_dtype.ToString() + " -> " + dst_dtype.ToString() +
-            " mode. Supported Mat targets from a '" + src_dtype.ToString() + "' accumulator here are " +
-            DescribeFixpipePreQuantTargets(*handler_, src_dtype, backend::BackendHandler::FixpipeDest::kMat) +
-            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move "
-            "that to Mat.",
+        "a '" + src_dtype.ToString() + "' cube accumulator cannot be " + (move ? "moved" : "assembled") +
+            " into a '" + dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
+            backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
+            "' backend (function '" + func_name_ + "'): " + support.reason,
         call->span_);
   }
 
   std::vector<Diagnostic>& diagnostics_;
   std::string func_name_;
-  const backend::BackendHandler* handler_;
+  const backend::Backend* backend_;
 };
 
 }  // namespace
-
-std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest) {
-  // Every destination any backend's table can name, probed rather than
-  // enumerated per backend, so a new entry in a handler reaches the diagnostic
-  // without a second edit here.
-  static const DataType kCandidates[] = {DataType::INT8, DataType::UINT8, DataType::FP16,     DataType::BF16,
-                                         DataType::FP32, DataType::HF8,   DataType::FP8E4M3FN};
-  std::string listed;
-  for (const auto& candidate : kCandidates) {
-    if (!handler.SupportsFixpipePreQuant(src_dtype, candidate, dest)) continue;
-    if (!listed.empty()) listed += "/";
-    listed += candidate.ToString();
-  }
-  return listed.empty() ? "none" : listed;
-}
 
 class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
  public:
@@ -185,13 +183,13 @@ class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
     // and guessing a profile would reject programs the real target accepts.
     if (!backend::BackendConfig::IsConfigured()) return;
     const auto* ctx = PassContext::Current();
-    const backend::BackendHandler* handler =
-        ctx != nullptr ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-    if (handler == nullptr) return;
+    const backend::Backend* backend =
+        ctx != nullptr ? ctx->TryGetBackend() : backend::BackendConfig::GetBackend();
+    if (backend == nullptr) return;
 
     for (const auto& [global_var, func] : program->functions_) {
       if (!func) continue;
-      FixpipeEpilogueVisitor visitor(diagnostics, func->name_, handler);
+      FixpipeEpilogueVisitor visitor(diagnostics, func->name_, backend);
       visitor.VisitFunction(func);
     }
   }

@@ -27,6 +27,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -410,9 +411,7 @@ BatchPageResult ExtractBatchPage(const BatchOperandInfo& info, const std::vector
     load_args.push_back(load_2d_shape_tuple);
     load_args.push_back(load_2d_shape_tuple);
     auto deduced_load = op_registry.Create("tile.load", load_args, info.base_load->kwargs_, span);
-    auto load_2d =
-        std::make_shared<Call>(deduced_load->op_, deduced_load->args_, deduced_load->kwargs_,
-                               info.base_load->attrs_, deduced_load->GetType(), deduced_load->span_);
+    auto load_2d = WithRemappedCallAttrs(info.base_load, deduced_load, ctx);
 
     // The source tensor view and load window are both collapsed to 2D here, so
     // codegen sees a regular 2D ND2NZ Mat load instead of a rank>2 source view.
@@ -557,9 +556,14 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
   // tile.store branch in rewrite.cpp instead.
   const AccPackingPlan* acc_plan = ctx.AccPackingForVar(assign->var_);
 
-  // Detect direct-store fusion opportunity.
+  // Detect direct-store fusion opportunity. Fusion folds the consumer into
+  // this statement and drops the intermediate, so it is only valid when the
+  // result is the sole use and carries no explicitly bound allocation: a
+  // pinned MemRef must survive as its own definition for InitMemRef.
   auto direct_store =
-      acc_plan != nullptr ? DirectStoreInfo{} : DetectDirectStore(stmts, stmt_index, assign->var_);
+      acc_plan != nullptr || GetTypeMemRef(assign->var_->GetType()) || ctx.UseCount(assign->var_.get()) != 1
+          ? DirectStoreInfo{}
+          : DetectDirectStore(stmts, stmt_index, assign->var_);
 
   // Fast path: batch_count == 1, non-fused, and no dtype cast required. The
   // result tile is exactly what a single tile.matmul produces (2D, Acc). Skip
@@ -586,12 +590,20 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
                                      op_registry, span, assign->span_);
     auto rhs_page = ExtractBatchPage(rhs_info, rhs_dims, rhs_batch_dims, rhs_batch_idx, "rhs", ctx,
                                      op_registry, span, assign->span_);
-    auto matmul = op_registry.Create("tile.matmul", {lhs_page.var, rhs_page.var}, span);
+    auto matmul = WithRemappedCallAttrs(
+        call, op_registry.Create("tile.matmul", {lhs_page.var, rhs_page.var}, span), ctx);
     auto matmul_type = As<TileType>(matmul->GetType());
     bool needs_cast = matmul_type && matmul_type->dtype_ != orig_result_type->dtype_;
-    if (!needs_cast) {
+    auto bound_type = As<TileType>(assign->var_->GetType());
+    // An explicitly bound result must keep its declared memory space. The fast
+    // path returns the matmul's own Acc tile, so stage through Vec instead when
+    // the binding names a different space.
+    const bool needs_staging = bound_type && bound_type->memref_ && bound_type->memory_space_ &&
+                               matmul_type && bound_type->memory_space_ != matmul_type->memory_space_;
+    if (!needs_cast && !needs_staging) {
       out.stmts.insert(out.stmts.end(), lhs_page.stmts.begin(), lhs_page.stmts.end());
       out.stmts.insert(out.stmts.end(), rhs_page.stmts.begin(), rhs_page.stmts.end());
+      matmul = WithRemappedResultAllocation(matmul, assign, ctx);
       auto matmul_var = std::make_shared<Var>(assign->var_->name_hint_, matmul->GetType(), span);
       out.stmts.push_back(std::make_shared<AssignStmt>(matmul_var, matmul, assign->span_));
       out.output_var = matmul_var;
@@ -606,7 +618,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
   // Allocate ONE [M, B*N] Acc tile and write page b straight into a column
   // window with tile.matmul_acc(window, lhs_b, rhs_b, init_cond=True) — a
   // literal predicate folds to a plain non-accumulating `pto.tmatmul` writing
-  // INTO the window (src/backend/common/pto_ops_elementwise.cpp), which is how a
+  // INTO the window (src/backend/ascend/pto_ops_elementwise.cpp), which is how a
   // matmul reaches a sub-region at all, since tile.matmul has no destination
   // operand.
   //
@@ -628,7 +640,8 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
         {"dtype", acc_plan->dtype},
         {"target_memory", MemorySpace::Acc},
     };
-    auto create_acc = op_registry.Create("tile.create", {packed_shape}, packed_kw, span);
+    auto create_acc = WithRemappedResultAllocation(
+        op_registry.Create("tile.create", {packed_shape}, packed_kw, span), assign, ctx);
     VarPtr current_acc = std::make_shared<Var>(assign->var_->name_hint_, create_acc->GetType(), span);
     out.stmts.push_back(std::make_shared<AssignStmt>(current_acc, create_acc, assign->span_));
 
@@ -650,7 +663,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
       // ONE offset node, shared by the window and its writeback. Codegen elides
       // the self-copy by comparing the two subviews' EMITTED SSA names, so
       // rebuilding an equal-valued offset would emit an L0C->L0C `pto.tmov` the
-      // ISA has no instruction for (src/backend/common/pto_ops_datamove.cpp).
+      // ISA has no instruction for (src/backend/ascend/pto_ops_datamove.cpp).
       auto acc_offset = MakeShapeTupleFromInts({0, i * acc_plan->cols}, span);
       auto acc_shape = MakeShapeTupleFromInts({acc_plan->rows, acc_plan->cols}, span);
       auto acc_slice = op_registry.Create("tile.slice", {current_acc, acc_shape, acc_offset}, span);
@@ -660,6 +673,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
       auto init_true = std::make_shared<ConstBool>(true, span);
       auto matmul =
           op_registry.Create("tile.matmul_acc", {acc_page_var, lhs_page.var, rhs_page.var, init_true}, span);
+      matmul = WithRemappedCallAttrs(call, matmul, ctx);
       auto matmul_var = std::make_shared<Var>("matmul_" + suffix, matmul->GetType(), span);
       out.stmts.push_back(std::make_shared<AssignStmt>(matmul_var, matmul, assign->span_));
 
@@ -685,7 +699,8 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
         {"dtype", orig_result_type->dtype_},
         {"target_memory", MemorySpace::Vec},
     };
-    auto create_out = op_registry.Create("tile.create", {out_shape}, create_kw, span);
+    auto create_out = WithRemappedResultAllocation(
+        op_registry.Create("tile.create", {out_shape}, create_kw, span), assign, ctx);
     out_var = std::make_shared<Var>(assign->var_->name_hint_, create_out->GetType(), span);
     out.stmts.push_back(std::make_shared<AssignStmt>(out_var, create_out, assign->span_));
   }
@@ -702,10 +717,15 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
   const Span& store_span = direct_store.detected ? direct_store.store_call->span_ : span;
   const Span& store_stmt_span = direct_store.detected ? direct_store.store_assign->span_ : span;
   ExprPtr current_store_tensor;
+  ExprPtr direct_store_control;
   MakeTuplePtr direct_store_offsets;
   std::vector<ExprPtr> direct_store_shape;
   if (direct_store.detected) {
-    current_store_tensor = Substitute(direct_store.store_call->args_[2], ctx.var_map);
+    const auto& store = direct_store.store_call;
+    if (GetFixpipeScalarOperand(store) || GetFixpipeScaleOperand(store)) {
+      direct_store_control = Substitute(store->args_.back(), ctx.var_map);
+    }
+    current_store_tensor = Substitute(store->args_[2], ctx.var_map);
     direct_store_offsets = As<MakeTuple>(Substitute(direct_store.store_call->args_[1], ctx.var_map));
     auto store_tensor_type = As<TensorType>(current_store_tensor->GetType());
     CHECK(store_tensor_type) << "FlattenTileNdTo2D: tile.batch_matmul direct store target must be TensorType";
@@ -743,7 +763,8 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
     out.stmts.insert(out.stmts.end(), rhs_page.stmts.begin(), rhs_page.stmts.end());
 
     // Emit tile.matmul.
-    auto matmul = op_registry.Create("tile.matmul", {lhs_page.var, rhs_page.var}, span);
+    auto matmul = WithRemappedCallAttrs(
+        call, op_registry.Create("tile.matmul", {lhs_page.var, rhs_page.var}, span), ctx);
     auto matmul_var = std::make_shared<Var>("matmul_" + std::to_string(i), matmul->GetType(), span);
     out.stmts.push_back(std::make_shared<AssignStmt>(matmul_var, matmul, assign->span_));
 
@@ -754,6 +775,14 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
     ExprPtr batch_result = matmul_var;
     auto batch_result_type = As<TileType>(matmul_var->GetType());
     bool needs_cast = batch_result_type && batch_result_type->dtype_ != orig_result_type->dtype_;
+    if (direct_store.detected && needs_cast) {
+      const auto& store = direct_store.store_call;
+      CHECK_SPAN(!direct_store_control && !GetOptionalDoubleKwarg(store->kwargs_, "pre_quant") &&
+                     !store->GetKwarg<bool>("pre_relu", false),
+                 store_span)
+          << "A batch_matmul store with a FIXPIPE epilogue must drain the native accumulator before a Vec "
+             "cast";
+    }
     if (!direct_store.detected || needs_cast) {
       std::vector<std::pair<std::string, std::any>> move_kw = {
           {"target_memory", MemorySpace::Vec},
@@ -786,14 +815,20 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
       if (!direct_store_shape.empty()) {
         store_args.push_back(std::make_shared<MakeTuple>(direct_store_shape, store_span));
       }
+      if (direct_store_control) store_args.push_back(direct_store_control);
       auto batch_store =
           op_registry.Create("tile.store", store_args, direct_store.store_call->kwargs_, store_span);
+      batch_store = WithRemappedCallAttrs(direct_store.store_call, batch_store, ctx);
       // The Var stands for the store's bound name and the AssignStmt for the whole
       // statement, so both follow the consumed statement rather than its RHS Call.
       auto batch_store_var =
           std::make_shared<Var>(direct_store.store_assign->var_->name_hint_ + "_" + std::to_string(i),
                                 batch_store->GetType(), direct_store.store_assign->var_->span_);
-      out.stmts.push_back(std::make_shared<AssignStmt>(batch_store_var, batch_store, store_stmt_span));
+      // The caller skips the consumed store, so preserve its comments here,
+      // on the first page store rather than duplicating them on every page.
+      out.stmts.push_back(std::make_shared<AssignStmt>(
+          batch_store_var, batch_store, store_stmt_span,
+          i == 0 ? direct_store.store_assign->leading_comments_ : std::vector<std::string>{}));
       current_store_tensor = batch_store_var;
     } else {
       // Non-fused path: assemble into output tile.
@@ -881,7 +916,7 @@ BatchMatmulAccResult LowerBatchMatmulAcc(const AssignStmtPtr& assign, const Call
   auto make_matmul_acc = [&](const ExprPtr& acc, const ExprPtr& lhs, const ExprPtr& rhs) {
     std::vector<ExprPtr> mm_args = {acc, lhs, rhs};
     if (init_cond) mm_args.push_back(init_cond);
-    return op_registry.Create("tile.matmul_acc", mm_args, span);
+    return WithRemappedCallAttrs(call, op_registry.Create("tile.matmul_acc", mm_args, span), ctx);
   };
 
   // Normalize lhs/rhs operands (peel safe reshape, flag tile.transpose_view).

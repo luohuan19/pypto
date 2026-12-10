@@ -28,11 +28,8 @@ namespace ssa {
 enum class ErrorType : int {
   MULTIPLE_ASSIGNMENT = 1,             // Variable assigned more than once
   NAME_SHADOWING = 2,                  // Variable name shadows outer scope variable
-  MISSING_YIELD = 3,                   // ForStmt or IfStmt missing required YieldStmt
   ITER_ARGS_RETURN_VARS_MISMATCH = 4,  // iter_args.size() != return_vars.size()
-  YIELD_COUNT_MISMATCH = 5,            // YieldStmt value count != iter_args/return_vars count
   SCOPE_VIOLATION = 6,                 // Variable used outside its defining scope
-  MISPLACED_YIELD = 7                  // YieldStmt appears before the trailing position in its scope
 };
 
 /**
@@ -63,7 +60,8 @@ enum class ErrorType : int {
   DISTRIBUTED_WINDOW_IDENTITY_MISMATCH = 110,  // Distributed tensors refer to different window buffers
   TILE_VIEW_MISMATCH = 111,                    // Effective TileView metadata mismatch
   BUFFER_DESCRIPTOR_MISMATCH = 112,            // Buffer descriptor or multi-buffer slot count mismatch
-  TENSOR_LAYOUT_MISMATCH = 113                 // Call argument layout differs from the callee parameter's
+  TENSOR_LAYOUT_MISMATCH = 113,                // Call argument layout differs from the callee parameter's
+  ASYNC_HANDLE_MISMATCH = 114                  // A communication event or session has the wrong producer
 };
 
 /**

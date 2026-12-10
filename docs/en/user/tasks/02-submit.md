@@ -104,11 +104,14 @@ The positional slots after the callee are the kernel's own arguments; everything
 optional keyword. The callee **must** be written `self.<kernel>` — any other expression is a
 parse error.
 
+Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
+`pl.create_tensor(...)`. Omitting a trailing `Out` parameter stops compilation before lowering with `SubmitOmittedOut` (1007).
+
 The unpacking shapes that work:
 
 ```python
-a, tid = pl.submit(self.k1, x)          # result and TaskId
-res    = pl.submit(self.k1, x)          # whole flat tuple in one name
+a, tid = pl.submit(self.k1, x, out)          # result and TaskId
+res    = pl.submit(self.k1, x, out)          # whole flat tuple in one name
 ```
 
 A TaskId reached by indexing that flat tuple cannot feed `deps=` — the dependency must be a
@@ -121,8 +124,10 @@ blocks, each kernel reading its own index via `pl.tile.get_block_idx()`. It stil
 single producer TaskId, so the whole fan-out is named as one dependency.
 
 ```python
-a, tid = pl.spmd_submit(self.k1, x, core_num=8)
+a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
+
+Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises `SubmitOmittedOut` (1007).
 
 `core_num` is a **required keyword** — the positional slots belong to the kernel.
 `sync_start` (default `False`) requires all blocks to launch atomically. `deps=`,
@@ -212,9 +217,9 @@ like any other. See [Control Flow](../language/02-control-flow.md).
 
 | Example | Shows |
 | ------- | ----- |
-| `examples/intermediate/07_task_graph.py` | One inferred edge and one declared edge, side by side |
-| `examples/models/02_vector_dag.py` | Three InCore kernels wired into a DAG from one entry |
-| `examples/utils/phase_fence_dep_compression.py` | Four fan-out stages, each gating on the previous stage's whole TaskId array |
+| `examples/orchestration/01_task_graph.py` | One inferred edge and one declared edge, side by side |
+| `examples/orchestration/02_vector_dag.py` | Three InCore kernels wired into a DAG from one entry |
+| `examples/orchestration/04_phase_fence_dep_compression.py` | Four fan-out stages, each gating on the previous stage's whole TaskId array |
 
 ## See Also
 

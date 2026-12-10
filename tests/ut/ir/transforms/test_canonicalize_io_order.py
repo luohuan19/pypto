@@ -21,13 +21,11 @@ any stale ``pipeline_stages`` attr on exit, so the Expected programs use plain
 ``pl.range`` — matching the post-pass state.
 """
 
-import re
-from typing import cast
-
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
-from pypto.language.parser.text_parser import parse as _parse_text
+
+from .storage_test_utils import without_pipeline_metadata
 
 
 def _run_pass(program: ir.Program) -> ir.Program:
@@ -52,6 +50,38 @@ def _loop_op_order(program: ir.Program) -> list[str]:
 
 class TestCanonicalizeIOOrder:
     """Before/Expected pairs verifying the priority-aware topological reorder."""
+
+    def test_nonregistry_op_objects_keep_io_classification(self):
+        """Deserialization and IR builders need not use registry-singleton Op objects."""
+
+        @pl.program
+        class Before:
+            @pl.function(strict_ssa=True)
+            def main(self, a: pl.Tensor[[2, 64], pl.FP32], out: pl.Tensor[[2, 64], pl.FP32]):
+                for i in pl.pipeline(1, stage=1):
+                    x: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(a, [0, 0], [1, 64])
+                    y: pl.Tile[[1, 64], pl.FP32] = pl.tile.add(x, x)
+                    pl.tile.store(y, [0, 0], out)
+                    z: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(a, [1, 0], [1, 64])
+                    w: pl.Tile[[1, 64], pl.FP32] = pl.tile.add(z, z)
+                    pl.tile.store(w, [1, 0], out)
+
+        class FreshOps(ir.IRMutator):
+            def visit_call(self, op):
+                visited = super().visit_call(op)
+                assert isinstance(visited, ir.Call)
+                return ir.Call(
+                    ir.Op(visited.op.name),
+                    visited.args,
+                    visited.kwargs,
+                    visited.attrs,
+                    visited.type,
+                    visited.span,
+                )
+
+        rebuilt = FreshOps().visit_program(Before)
+        assert _loop_op_order(_run_pass(rebuilt)) == ["load", "load", "compute", "compute", "store", "store"]
+        ir.assert_structural_equal(_run_pass(rebuilt), _run_pass(Before))
 
     def test_symmetric_pingpong_layout(self):
         """[load_0, compute_0, store_0, load_1, compute_1, store_1] →
@@ -472,10 +502,7 @@ class TestCanonicalizeIOOrder:
         ir.assert_structural_equal(After, Expected)
 
     def test_yield_terminator_stays_last_after_store_sinks(self):
-        """A trailing ``YieldStmt`` is peeled off the region, the remaining
-        non-terminator stmts are priority-sorted, then the terminator is
-        re-appended last — so a sunk ``tile.store`` can never end up after the
-        yield (which would make the store unreachable).
+        """Priority sorting can sink a tile.store while preserving the branch yield.
 
         Body in source order is ``[load t, store(t), nxt = acc + i, yield(nxt)]``.
         Categories of the 3 non-terminators: ``t``=Load(1), ``store``=Store(3),
@@ -594,7 +621,7 @@ class TestCanonicalizeIOOrder:
                 self,
                 x: pl.Tensor[[64, 64], pl.FP32],
                 in_a: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 _t_new: pl.Tensor[[64, 64], pl.FP32] = self.mutate(x)
                 y: pl.Tensor[[64, 64], pl.FP32] = pl.add(x, x)  # VIOLATION: reads x after InOut pass
@@ -691,7 +718,7 @@ class TestCanonicalizeIOOrder:
         # The transient Pipeline marker must be demoted to Sequential.
         assert loop.kind == ir.ForKind.Sequential
 
-        body = loop.body
+        body = loop.body.stmts
         assert isinstance(body, ir.SeqStmts)
         stmts = list(body.stmts)
         assert len(stmts) == 6
@@ -723,15 +750,13 @@ def _run_lower_then_canon(program: ir.Program) -> ir.Program:
     (LowerPipelineLoops), then reorder (CanonicalizeIOOrder) — the real pipeline
     order — under the conftest's default full verification.
 
-    SkewCrossCorePipeline stamps a transient ``pipeline_membership`` attr on its
-    clones (a MemoryReuse buffer-separation hint, stripped downstream by
-    MemoryReuse); it is not part of the loop *shape* this flow asserts, so re-emit
-    without it before comparing."""
+    The lowering passes stamp transient membership and diagnostic origins for
+    MemoryReuse. This comparison asserts loop shape; remove only those two hints
+    through IR nodes so unrelated Call attributes remain part of the assertion."""
     skewed = passes.skew_cross_core_pipeline()(program)
     lowered = passes.lower_pipeline_loops()(skewed)
     canon = passes.canonicalize_io_order()(lowered)
-    text = re.sub(r',\s*attrs=\{"pipeline_membership":\s*"[^"]*"\}', "", ir.python_print(canon))
-    return cast(ir.Program, _parse_text(text, filename="<strip-membership>"))
+    return without_pipeline_metadata(canon)
 
 
 class TestCanonicalizeCrossCore:

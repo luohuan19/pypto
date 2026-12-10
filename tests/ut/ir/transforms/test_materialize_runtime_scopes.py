@@ -31,7 +31,7 @@ from pypto.language.parser.diagnostics import ParserSyntaxError
 @pytest.fixture(autouse=True)
 def _setup_backend():
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     yield
     backend.reset_for_testing()
 
@@ -51,6 +51,8 @@ def _count_runtime_scopes(func) -> int:
         if stmt is None:
             return 0
         count = 1 if isinstance(stmt, ir.RuntimeScopeStmt) else 0
+        if isinstance(stmt, ir.ControlFlowBody):
+            return walk(stmt.stmts)
         if isinstance(stmt, ir.SeqStmts):
             count += sum(walk(s) for s in stmt.stmts)
         elif isinstance(stmt, (ir.RuntimeScopeStmt, ir.ForStmt, ir.WhileStmt)):
@@ -327,21 +329,26 @@ def test_manual_scope_with_submit_suppresses_inner_for_wrap():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.manual_scope():
                 for i in pl.range(4):
-                    r, tid = pl.submit(self.kernel, a)
+                    kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                    r, tid = pl.submit(self.kernel, a, kernel_out)
             return r
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:  # pyright: ignore[reportReturnType] — DSL body: the parser collects the return paths; pyright cannot see them all
@@ -349,7 +356,8 @@ def test_manual_scope_with_submit_suppresses_inner_for_wrap():
                 with pl.manual_scope():
                     for i in pl.range(4):
                         # Submit is left bare inside the manual scope (no AUTO wrap).
-                        r, tid = pl.submit(self.kernel, a)
+                        kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                        r, tid = pl.submit(self.kernel, a, kernel_out)
                 return r
 
     ir.assert_structural_equal(_materialize_basic(Before), _derive_basic(Expected))

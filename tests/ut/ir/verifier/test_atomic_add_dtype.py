@@ -8,14 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for the AtomicAddDtypeValid property verifier.
 
-A bf16 atomic-add into global memory lowers to pto-isa ``SetAtomicAdd<bfloat16_t>``
--> ``set_atomic_bf16``, which the A2/A3 (Ascend910B) store pipe honours and the
-A5 (Ascend950) one does not. The distributed paths are the same mechanism, not
-parallel ones — pto-isa's comm ``TPut`` lands each chunk with
-``TSTORE_IMPL<..., AtomicAdd>``, and remote_store emits a ``pto.tstore``
-directly — so one predicate (``BackendHandler::SupportsBf16AtomicAdd``) governs
-every atomic site: ``tile.store``, ``tensor.assemble``, ``pld.tensor.put``,
-``pld.tile.put``, ``pld.tensor.remote_store`` and ``pld.tile.remote_store``.
+Local ``tile.store`` and ``tensor.assemble`` support BF16 atomics on A2/A3 and A5.
+Distributed writes retain their independent profile-specific BF16 capability.
 
 The property is in ``GetStructuralProperties()``, so ``PassPipeline`` verifies it
 at pipeline input — the error carries the user's own source span rather than a
@@ -118,24 +112,27 @@ _BUILDERS = [
 
 
 @pytest.mark.parametrize("build,atomic", _BUILDERS)
-def test_bf16_atomic_add_rejected_on_ascend950(build, atomic):
-    """A5's store pipe cannot combine bf16 — every atomic site is flagged."""
+def test_ascend950_bf16_atomic_add_is_local_to_tstore(build, atomic):
+    """A5 exposes local BF16 TSTORE independently of the other atomic writes."""
     diags = _verify(build(pl.BF16, atomic), BackendType.Ascend950)
+    if build in (_store_program, _assemble_program):
+        assert diags == []
+        return
     assert len(diags) == 1
     assert diags[0].rule_name == "AtomicAddDtypeValid"
     assert "bf16" in diags[0].message
     assert "a5" in diags[0].message
-    assert "Ascend910B" in diags[0].message
+    assert "Ascend910" in diags[0].message
 
 
 @pytest.mark.parametrize("build,atomic", _BUILDERS)
-def test_bf16_atomic_add_accepted_on_ascend910b(build, atomic):
+def test_bf16_atomic_add_accepted_on_ascend910(build, atomic):
     """The same programs are legal on A2/A3 (pto-isa set_atomic_bf16)."""
-    assert _verify(build(pl.BF16, atomic), BackendType.Ascend910B) == []
+    assert _verify(build(pl.BF16, atomic), BackendType.Ascend910) == []
 
 
 @pytest.mark.parametrize("build,atomic", _BUILDERS)
-@pytest.mark.parametrize("backend_type", [BackendType.Ascend910B, BackendType.Ascend950])
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 def test_fp32_atomic_add_accepted_everywhere(build, atomic, backend_type):
     """Only bf16 varies by backend; fp32 atomic-add is legal on both profiles."""
     assert _verify(build(pl.FP32, atomic), backend_type) == []
@@ -165,11 +162,33 @@ def test_pipeline_input_verification_rejects_bf16_atomic_put():
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(prog)
 
 
-def test_pipeline_accepts_bf16_atomic_put_on_ascend910b():
+@pytest.mark.parametrize(
+    "build,atomic",
+    [
+        pytest.param(_put_program, pld.AtomicType.Add, id="pld.tensor.put"),
+        pytest.param(_remote_store_program, pld.AtomicType.Add, id="pld.tensor.remote_store"),
+    ],
+)
+def test_pipeline_input_reports_bf16_atomic_add_once(build, atomic):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = build(pl.BF16, atomic)
+    standalone = pypto.ir.check_backend_support(program, BackendType.Ascend950)
+    assert len(standalone) == 1 and standalone[0].rule_name == "BackendCapabilitiesValid"
+    with (
+        passes.PassContext([], passes.VerificationLevel.BASIC),
+        pytest.raises(pypto.Error, match="pipeline_input") as exc,
+    ):
+        passes.PassPipeline().run(program)
+    assert "Total diagnostics: 1 (1 errors, 0 warnings)" in str(exc.value)
+    assert "[1] ERROR - AtomicAddDtypeValid" in str(exc.value)
+
+
+def test_pipeline_accepts_bf16_atomic_put_on_ascend910():
     """Regression guard against an over-strict check: the identical program
     compiles on the profile whose store pipe honours set_atomic_bf16."""
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     prog = _put_program(pl.BF16, pld.AtomicType.Add)
     PassManager.get_strategy(OptimizationStrategy.Default).run_passes(prog)
 
@@ -249,8 +268,8 @@ def test_tile_level_bf16_atomic_add_rejected_on_ascend950(op_name):
 
 
 @pytest.mark.parametrize("op_name", _TILE_LEVEL_OPS)
-def test_tile_level_bf16_atomic_add_accepted_on_ascend910b(op_name):
-    assert _verify(_tile_level_program(op_name, DataType.BF16, 1), BackendType.Ascend910B) == []
+def test_tile_level_bf16_atomic_add_accepted_on_ascend910(op_name):
+    assert _verify(_tile_level_program(op_name, DataType.BF16, 1), BackendType.Ascend910) == []
 
 
 @pytest.mark.parametrize("op_name", _TILE_LEVEL_OPS)

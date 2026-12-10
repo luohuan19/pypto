@@ -23,7 +23,7 @@ from pypto.runtime import RunConfig
 
 def _compile(program, auto_deps):
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     pm = PassManager.get_strategy(OptimizationStrategy.Default, analyze_auto_scopes_for_deps=auto_deps)
     result = pm.run_passes(program)
     return result, _generate_orch_code(result)
@@ -48,7 +48,7 @@ def test_dynamic_launch_inside_explicit_scope_loop_carry(auto_deps, dynamic):
         def main(
             self,
             ctrl: pl.Tensor[[1], pl.INT32],
-            a: pl.Tensor[[16, 16], pl.FP32],
+            a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             if dynamic:
                 n = pl.tensor.read(ctrl, [0])
@@ -82,7 +82,7 @@ def test_plain_dynamic_launch_merges_output_before_consumer(auto_deps):
             self,
             ctrl: pl.Tensor[[1], pl.INT32],
             a: pl.Tensor[[16, 16], pl.FP32],
-            b: pl.Tensor[[16, 16], pl.FP32],
+            b: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             n = pl.tensor.read(ctrl, [0])
             for bi in pl.spmd(n):
@@ -128,7 +128,7 @@ def test_manual_multi_output_empty_task_keeps_dependency_chain(auto_deps):
             ctrl: pl.Tensor[[1], pl.INT32],
             a: pl.Tensor[[16], pl.FP32],
             b: pl.Tensor[[16], pl.FP32],
-            out: pl.Tensor[[16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16], pl.FP32]],
         ) -> pl.Tensor[[16], pl.FP32]:
             n = pl.tensor.read(ctrl, [0])
             with pl.manual_scope():
@@ -157,7 +157,7 @@ def test_mixed_dynamic_launch_keeps_gm_pipe_allocation_inside_guard():
             ctrl: pl.Tensor[[1], pl.INT32],
             a: pl.Tensor[[16, 64], pl.FP32],
             b: pl.Tensor[[64, 16], pl.FP32],
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             n = pl.tensor.read(ctrl, [0])
             for bi in pl.spmd(n):
@@ -182,12 +182,14 @@ def test_codegen_rejects_dynamic_launch_when_legalization_was_omitted():
             return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, out: pl.Tensor[[16], pl.FP32], n: pl.Scalar[pl.INDEX]) -> pl.Tensor[[16], pl.FP32]:
+        def main(
+            self, out: pl.Out[pl.Tensor[[16], pl.FP32]], n: pl.Scalar[pl.INDEX]
+        ) -> pl.Tensor[[16], pl.FP32]:
             out, tid = pl.spmd_submit(self.kernel, out, core_num=n)
             return out
 
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910B)
+    backend.set_backend_type(BackendType.Ascend910)
     program = passes.normalize_return_order()(passes.convert_to_ssa()(Program))
     with pytest.raises(pypto.InternalError, match="Run LegalizeSpmdLaunches"):
         _generate_orch_code(program)
@@ -207,7 +209,6 @@ class Program:
         for bi in pl.spmd(padded // 16, allow_early_resolve={capture_task}):
             tile = pl.slice(x, [16, 16], [bi * 16, 0])
             out = pl.assemble(out, tile, [bi * 16 % padded, 0])
-        return out
 """)
 
     # Intermediate outlined return types retain callee shape Vars and cannot
@@ -236,7 +237,7 @@ def test_composite_positive_bound_survives_late_simplify(auto_deps):
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
-            out: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             total: pl.Scalar[pl.INDEX],
             active: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
@@ -356,7 +357,11 @@ def test_dynamic_spmd_branch_writebacks_preserve_preallocated_buffer(platform, t
     assert not diagnostics, [diagnostic.message for diagnostic in diagnostics]
     code = (compiled.output_dir / "orchestration" / "branch_buffer_identity.cpp").read_text()
     assert code.count(".launch_spec.set_block_num(") == 2
-    assert code.count("} else {") == 2
+    # Both submissions guard the dynamic block count. The first joins the
+    # preallocated context on both paths; the consumer has no outgoing phi.
+    assert code.count("if ((0 < n_dim))") == 2
+    assert code.count("} else {") == 1
+    assert len(re.findall(r"\b(context\w*) = context;", code)) == 2
     assert list(compiled.output_dir.rglob("*.pto"))
 
 
@@ -371,9 +376,9 @@ class Program:
     def main(
         self,
         ctrl: pl.Tensor[[1], pl.INT32],
-        a: pl.Tensor[[16, 16], pl.FP32],
-        out: pl.Tensor[[16, 16], pl.FP32],
-    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+        out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+    ):
         n = pl.tensor.read(ctrl, [0])
         with pl.scope():
             for layer in pl.range(2):
@@ -383,7 +388,6 @@ class Program:
         with pl.scope():
             for bi in pl.spmd(1):
                 out = pl.assemble(out, pl.add(a, out), [0, 0])
-        return out
 """
     if scope_inside_loop:
         source = source.replace(

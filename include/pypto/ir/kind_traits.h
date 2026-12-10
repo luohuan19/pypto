@@ -89,7 +89,7 @@ DEFINE_KIND_TRAIT(Cast, ObjectKind::Cast)
 // Statement types
 DEFINE_KIND_TRAIT(AssignStmt, ObjectKind::AssignStmt)
 DEFINE_KIND_TRAIT(IfStmt, ObjectKind::IfStmt)
-DEFINE_KIND_TRAIT(YieldStmt, ObjectKind::YieldStmt)
+DEFINE_KIND_TRAIT(ControlFlowBody, ObjectKind::ControlFlowBody)
 DEFINE_KIND_TRAIT(ReturnStmt, ObjectKind::ReturnStmt)
 DEFINE_KIND_TRAIT(ForStmt, ObjectKind::ForStmt)
 DEFINE_KIND_TRAIT(WhileStmt, ObjectKind::WhileStmt)
@@ -101,8 +101,11 @@ DEFINE_KIND_TRAIT(SplitAivScopeStmt, ObjectKind::SplitAivScopeStmt)
 DEFINE_KIND_TRAIT(RuntimeScopeStmt, ObjectKind::RuntimeScopeStmt)
 DEFINE_KIND_TRAIT(CommDomainScopeStmt, ObjectKind::CommDomainScopeStmt)
 DEFINE_KIND_TRAIT(GraphScopeStmt, ObjectKind::GraphScopeStmt)
+DEFINE_KIND_TRAIT(RegScopeStmt, ObjectKind::RegScopeStmt)
 DEFINE_KIND_TRAIT(SeqStmts, ObjectKind::SeqStmts)
 DEFINE_KIND_TRAIT(EvalStmt, ObjectKind::EvalStmt)
+DEFINE_KIND_TRAIT(SimtLaunchStmt, ObjectKind::SimtLaunchStmt)
+DEFINE_KIND_TRAIT(SimtScopeStmt, ObjectKind::SimtScopeStmt)
 DEFINE_KIND_TRAIT(BreakStmt, ObjectKind::BreakStmt)
 DEFINE_KIND_TRAIT(ContinueStmt, ObjectKind::ContinueStmt)
 DEFINE_KIND_TRAIT(InlineStmt, ObjectKind::InlineStmt)
@@ -113,6 +116,7 @@ DEFINE_KIND_TRAIT(VoidType, ObjectKind::VoidType)
 DEFINE_KIND_TRAIT(BufferType, ObjectKind::BufferType)
 DEFINE_KIND_TRAIT(MultiBufferType, ObjectKind::MultiBufferType)
 DEFINE_KIND_TRAIT(ScalarType, ObjectKind::ScalarType)
+DEFINE_KIND_TRAIT(RegType, ObjectKind::RegType)
 // ShapedType is both a concrete type and a base class - handled separately below
 // TensorType: precise-match (DistributedTensorType is a subclass with its own
 // ObjectKind, so As<TensorType>(dt) returns nullptr by design — see
@@ -126,6 +130,7 @@ DEFINE_KIND_TRAIT(MemRefType, ObjectKind::MemRefType)
 DEFINE_KIND_TRAIT(PtrType, ObjectKind::PtrType)
 DEFINE_KIND_TRAIT(WindowBufferType, ObjectKind::WindowBufferType)
 DEFINE_KIND_TRAIT(CommCtxType, ObjectKind::CommCtxType)
+DEFINE_KIND_TRAIT(CcuRegistrationType, ObjectKind::CcuRegistrationType)
 DEFINE_KIND_TRAIT(PrefetchAsyncContextType, ObjectKind::PrefetchAsyncContextType)
 DEFINE_KIND_TRAIT(AsyncEventType, ObjectKind::AsyncEventType)
 DEFINE_KIND_TRAIT(AsyncSessionType, ObjectKind::AsyncSessionType)
@@ -147,35 +152,39 @@ DEFINE_KIND_TRAIT(GlobalVar, ObjectKind::GlobalVar)
 // Stmt base class - matches any statement kind
 template <>
 struct KindTrait<Stmt> {
-  static constexpr ObjectKind kinds[] = {ObjectKind::AssignStmt,
-                                         ObjectKind::IfStmt,
-                                         ObjectKind::YieldStmt,
-                                         ObjectKind::ReturnStmt,
-                                         ObjectKind::ForStmt,
-                                         ObjectKind::WhileStmt,
-                                         ObjectKind::InCoreScopeStmt,
-                                         ObjectKind::ClusterScopeStmt,
-                                         ObjectKind::HierarchyScopeStmt,
-                                         ObjectKind::SpmdScopeStmt,
-                                         ObjectKind::SplitAivScopeStmt,
-                                         ObjectKind::RuntimeScopeStmt,
-                                         ObjectKind::CommDomainScopeStmt,
-                                         ObjectKind::GraphScopeStmt,
-                                         ObjectKind::SeqStmts,
-                                         ObjectKind::EvalStmt,
-                                         ObjectKind::BreakStmt,
-                                         ObjectKind::ContinueStmt,
+  static constexpr ObjectKind kinds[] = {ObjectKind::AssignStmt,       ObjectKind::IfStmt,
+                                         ObjectKind::ReturnStmt,       ObjectKind::ForStmt,
+                                         ObjectKind::WhileStmt,        ObjectKind::InCoreScopeStmt,
+                                         ObjectKind::ClusterScopeStmt, ObjectKind::HierarchyScopeStmt,
+                                         ObjectKind::SpmdScopeStmt,    ObjectKind::SplitAivScopeStmt,
+                                         ObjectKind::RuntimeScopeStmt, ObjectKind::CommDomainScopeStmt,
+                                         ObjectKind::GraphScopeStmt,   ObjectKind::RegScopeStmt,
+                                         ObjectKind::SeqStmts,         ObjectKind::EvalStmt,
+                                         ObjectKind::SimtLaunchStmt,   ObjectKind::SimtScopeStmt,
+                                         ObjectKind::BreakStmt,        ObjectKind::ContinueStmt,
                                          ObjectKind::InlineStmt};
   static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
 };
 
-// ScopeStmt base class - matches any scope kind (8 derived classes)
+template <>
+struct KindTrait<ControlFlowStmt> {
+  static constexpr ObjectKind kinds[] = {ObjectKind::IfStmt, ObjectKind::ForStmt, ObjectKind::WhileStmt};
+  static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
+};
+
+template <>
+struct KindTrait<LoopStmt> {
+  static constexpr ObjectKind kinds[] = {ObjectKind::ForStmt, ObjectKind::WhileStmt};
+  static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
+};
+
+// ScopeStmt base class - matches any scope kind (9 derived classes)
 template <>
 struct KindTrait<ScopeStmt> {
-  static constexpr ObjectKind kinds[] = {ObjectKind::InCoreScopeStmt,     ObjectKind::ClusterScopeStmt,
-                                         ObjectKind::HierarchyScopeStmt,  ObjectKind::SpmdScopeStmt,
-                                         ObjectKind::SplitAivScopeStmt,   ObjectKind::RuntimeScopeStmt,
-                                         ObjectKind::CommDomainScopeStmt, ObjectKind::GraphScopeStmt};
+  static constexpr ObjectKind kinds[] = {
+      ObjectKind::InCoreScopeStmt,     ObjectKind::ClusterScopeStmt,  ObjectKind::HierarchyScopeStmt,
+      ObjectKind::SpmdScopeStmt,       ObjectKind::SplitAivScopeStmt, ObjectKind::RuntimeScopeStmt,
+      ObjectKind::CommDomainScopeStmt, ObjectKind::GraphScopeStmt,    ObjectKind::RegScopeStmt};
   static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
 };
 
@@ -224,15 +233,26 @@ struct KindTrait<UnaryExpr> {
 // Type base class - matches any type kind
 template <>
 struct KindTrait<Type> {
-  static constexpr ObjectKind kinds[] = {ObjectKind::UnknownType,    ObjectKind::VoidType,
-                                         ObjectKind::BufferType,     ObjectKind::MultiBufferType,
-                                         ObjectKind::MemRefType,     ObjectKind::PtrType,
-                                         ObjectKind::ScalarType,     ObjectKind::ShapedType,
-                                         ObjectKind::TensorType,     ObjectKind::DistributedTensorType,
-                                         ObjectKind::TileType,       ObjectKind::ArrayType,
-                                         ObjectKind::TupleType,      ObjectKind::WindowBufferType,
-                                         ObjectKind::CommCtxType,    ObjectKind::PrefetchAsyncContextType,
-                                         ObjectKind::AsyncEventType, ObjectKind::AsyncSessionType};
+  static constexpr ObjectKind kinds[] = {ObjectKind::UnknownType,
+                                         ObjectKind::VoidType,
+                                         ObjectKind::BufferType,
+                                         ObjectKind::MultiBufferType,
+                                         ObjectKind::MemRefType,
+                                         ObjectKind::PtrType,
+                                         ObjectKind::ScalarType,
+                                         ObjectKind::RegType,
+                                         ObjectKind::ShapedType,
+                                         ObjectKind::TensorType,
+                                         ObjectKind::DistributedTensorType,
+                                         ObjectKind::TileType,
+                                         ObjectKind::ArrayType,
+                                         ObjectKind::TupleType,
+                                         ObjectKind::WindowBufferType,
+                                         ObjectKind::CommCtxType,
+                                         ObjectKind::CcuRegistrationType,
+                                         ObjectKind::PrefetchAsyncContextType,
+                                         ObjectKind::AsyncEventType,
+                                         ObjectKind::AsyncSessionType};
   static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
 };
 
@@ -271,6 +291,10 @@ static_assert(detail::KindsAreSubset<Expr, BinaryExpr>(),
               "KindTrait<Expr> must list every kind in KindTrait<BinaryExpr>");
 static_assert(detail::KindsAreSubset<Expr, UnaryExpr>(),
               "KindTrait<Expr> must list every kind in KindTrait<UnaryExpr>");
+static_assert(detail::KindsAreSubset<Stmt, ControlFlowStmt>(),
+              "KindTrait<Stmt> must list every kind in KindTrait<ControlFlowStmt>");
+static_assert(detail::KindsAreSubset<ControlFlowStmt, LoopStmt>(),
+              "KindTrait<ControlFlowStmt> must list every kind in KindTrait<LoopStmt>");
 static_assert(detail::KindsAreSubset<Stmt, ScopeStmt>(),
               "KindTrait<Stmt> must list every kind in KindTrait<ScopeStmt>");
 static_assert(detail::KindsAreSubset<Type, ShapedType>(),

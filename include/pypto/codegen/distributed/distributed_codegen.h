@@ -12,8 +12,10 @@
 #ifndef PYPTO_CODEGEN_DISTRIBUTED_DISTRIBUTED_CODEGEN_H_
 #define PYPTO_CODEGEN_DISTRIBUTED_DISTRIBUTED_CODEGEN_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -23,6 +25,7 @@
 
 #include "pypto/codegen/code_emitter.h"
 #include "pypto/codegen/codegen_base.h"
+#include "pypto/codegen/orchestration/orchestration_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -63,9 +66,11 @@ class DistributedCodegen : public CodegenBase {
    * @brief Generate distributed Python code from a Program
    *
    * @param program IR Program (after OutlineHierarchyScopes)
+   * @param chip_results Actual CHIP codegen results, required for CCU registrations
    * @return Complete Python source code as a string
    */
-  [[nodiscard]] std::string Generate(const ir::ProgramPtr& program);
+  [[nodiscard]] std::string Generate(const ir::ProgramPtr& program,
+                                     const std::map<std::string, OrchestrationResult>& chip_results = {});
 
   // CodegenBase interface
   [[nodiscard]] std::string GetCurrentResultTarget() const override { return current_target_var_; }
@@ -74,13 +79,6 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::string GetTypeString(const DataType& dtype) const override;
   int64_t GetConstIntValue(const ir::ExprPtr& expr) const override;
   std::string GetVarName(const ir::VarPtr& var) const override;
-
-  /// Public hook for op codegen functions registered via
-  /// :c:macro:`REGISTER_DISTRIBUTED_OP`. Marks @p var_name as emitted so the
-  /// surrounding ``AssignStmt`` visitor does not re-emit ``var = ...`` on
-  /// the fall-through path. Mirrors the manual ``declared_vars_.insert(...)``
-  /// performed by in-class emitters such as :func:`EmitTensorCreate`.
-  void MarkDeclared(const std::string& var_name) { declared_vars_.insert(var_name); }
 
   /// Return builtin chip-callable variants requested while emitting the HOST
   /// orchestrator. Python's backend materializes these specs under
@@ -107,10 +105,10 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
 
   /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
-  /// the runtime device_ctx expression for the current dispatch rank; explicit
-  /// CommCtx params are forwarded as scalar names.
+  /// the runtime device_ctx expression for the current dispatch rank.
+  /// External HOST contexts contribute their domain to the ordering-token list.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                              const ir::Span& span) const;
+                                              const ir::Span& span, std::vector<size_t>& external_args) const;
 
   /// Return the emitted Python handle variable for the comm domain that owns
   /// ``wb``.
@@ -118,6 +116,13 @@ class DistributedCodegen : public CodegenBase {
 
   /// Format a DistributedTensor's shape as a Python tuple literal.
   [[nodiscard]] std::string FormatShapeTuple(const std::vector<ir::ExprPtr>& shape);
+
+  /// Emit a dynamic capacity check at a window declaration. Statically fitting
+  /// windows need no runtime check; Tensor construction stays at dispatch sites.
+  void EmitWindowCapacityCheck(const ir::CallPtr& call);
+  /// Same check for a window-bound type that does not go through the window
+  /// handler (e.g. a shape-changing alias of an existing window view).
+  void EmitWindowCapacityCheck(const ir::TypePtr& type, const ir::Span& span);
 
   /// Return a Python-safe identifier derived from an IR/runtime name hint.
   [[nodiscard]] std::string SanitizeName(const std::string& name) const;
@@ -132,6 +137,7 @@ class DistributedCodegen : public CodegenBase {
   void VisitStmt_(const ir::EvalStmtPtr& op) override;
   void VisitStmt_(const ir::ReturnStmtPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
+  void VisitStmt_(const ir::WhileStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::CommDomainScopeStmtPtr& op) override;
@@ -140,6 +146,7 @@ class DistributedCodegen : public CodegenBase {
   void VisitExpr_(const ir::CallPtr& op) override;
   void VisitExpr_(const ir::SubmitPtr& op) override;
   void VisitExpr_(const ir::VarPtr& op) override;
+  void VisitExpr_(const ir::IterArgPtr& op) override;
   void VisitExpr_(const ir::ConstIntPtr& op) override;
   void VisitExpr_(const ir::ConstFloatPtr& op) override;
   void VisitExpr_(const ir::ConstBoolPtr& op) override;
@@ -183,8 +190,15 @@ class DistributedCodegen : public CodegenBase {
   void VisitExpr_(const ir::CastPtr& op) override;
 
  private:
+  bool EmitBindings(const std::vector<ir::VarPtr>& targets, const std::vector<ir::ExprPtr>& values);
+  void EmitRegion(const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& targets);
+  void EmitLoop(const std::string& header, const std::vector<ir::IterArgPtr>& args,
+                const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& results);
+
   // Code structure emission
   void EmitImports();
+  void EmitExternalWindowArgs(const ir::FunctionPtr& func);
+  void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);
   void EmitEntryFunction();
   // Tag the emitted orchestrator/entry with a sentinel attribute so the runtime
@@ -222,6 +236,7 @@ class DistributedCodegen : public CodegenBase {
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
   void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
+  [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
   /// Emit ``<dim> = tensors["<param>"].shape[<i>]`` (or an inverted affine
   /// form) at the top of a HOST-orchestrator body for every ``pl.dynamic()``
@@ -256,13 +271,20 @@ class DistributedCodegen : public CodegenBase {
   void EmitUnaryCallOp(const ir::UnaryExprPtr& op, const char* func_name);
 
   // Helpers
-  void RegisterParamsAndEmitScalarBindings(const ir::FunctionPtr& func);
+  void ReserveLocalNames(const ir::FunctionPtr& func);
+  void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
   void ClassifyFunctions();
   std::string FormatArgs(const std::vector<ir::ExprPtr>& args);
   [[nodiscard]] bool IsSubWorker(const ir::FunctionPtr& func) const;
   [[nodiscard]] static std::string DataTypeToPythonDType(const DataType& dtype);
+
+  /// Build the ``torch.zeros(...)`` expression for a host-side allocation of
+  /// ``shape`` (already formatted as a Python tuple literal) and ``dtype``.
+  /// Not every torch dtype can be filled on CPU, so this is the single place
+  /// that knows how to produce a zeroed host buffer for each of them.
+  [[nodiscard]] static std::string HostZerosExpr(const std::string& shape, const DataType& dtype);
 
   /// Look up the innermost open CommDomainScopeStmt whose ``slots_`` contain
   /// ``wb`` (by shared_ptr identity — ``MaterializeCommDomainScopes`` shares
@@ -273,6 +295,11 @@ class DistributedCodegen : public CodegenBase {
   /// dispatch outside its enclosing comm-domain scope.
   [[nodiscard]] ir::CommDomainScopeStmtPtr ScopeForWindowBuffer(const ir::WindowBufferPtr& wb) const;
 
+  std::map<std::pair<std::string, std::string>, int> ccu_definitions_;
+  // Worker-indexed dispatch requirements share a Python table for identical registration lists.
+  std::map<std::vector<ir::VarPtr>, std::string> ccu_binding_tables_;
+  std::unordered_map<const ir::Var*, std::vector<std::string>> ccu_tables_after_registration_;
+  std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
 
@@ -296,9 +323,13 @@ class DistributedCodegen : public CodegenBase {
 
   // Per-function state
   ir::FunctionPtr current_func_;
+  // Packed alternatives for the single chip dispatch in a whole-rank slice loop.
+  std::unordered_map<std::string, std::string> rank_wire_args_;
+  std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;
-  std::set<std::string> declared_vars_;
+  std::set<std::string> window_source_keys_;
+  bool requires_host_domain_ = false;
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 
@@ -315,10 +346,17 @@ class DistributedCodegen : public CodegenBase {
   // VisitStmt_(AssignStmt) when it encounters TupleGetItemExpr unpacking.
   std::map<std::pair<std::string, int>, std::string> tuple_element_tensors_;
 
+  // Exact return-position -> parameter mapping, local to one Generate call.
+  // Out/InOut parameters not named by ReturnStmt do not occupy result slots.
+  std::unordered_map<const ir::Function*, std::vector<std::optional<size_t>>> returned_param_indices_;
+
   // A distributed ``pl.submit`` returns the runtime TaskHandle as its final
   // tuple element. Keep it separate from tensor aliases so a later
   // ``deps=[tid]`` can lower to ``TaskArgs.add_dep_wait(tid)``.
   std::map<std::pair<std::string, int>, std::string> tuple_element_task_handles_;
+
+  // External window values and their contexts map to the originating HOST parameter.
+  std::unordered_map<const ir::Var*, size_t> external_windows_;
 
   // HOST orchestrator AssignStmt defs, populated before comm-domain emission.
   std::unordered_map<const ir::Var*, ir::ExprPtr> host_orch_var_defs_;

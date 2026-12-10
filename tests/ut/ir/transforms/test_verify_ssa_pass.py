@@ -14,6 +14,7 @@ import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
 from pypto.ir import builder
+from pypto.ir.builder import IfStmtBuilder
 
 
 def test_verify_ssa_valid():
@@ -91,32 +92,23 @@ def test_verify_ssa_missing_yield():
     span = ir.Span.unknown()
 
     a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-    params: list[ir.Var] = [a]
-    return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
     loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
     iter_arg = ir.IterArg("sum", ir.ScalarType(DataType.INT64), a, span)
-    body = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), loop_var, span)  # No yield!
+    body = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INDEX), span), loop_var, span)  # No yield!
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
-    for_stmt = ir.ForStmt(
-        loop_var,
-        ir.ConstInt(0, DataType.INDEX, span),
-        ir.ConstInt(10, DataType.INDEX, span),
-        ir.ConstInt(1, DataType.INDEX, span),
-        [iter_arg],
-        body,
-        [result_var],
-        span,
-    )
-
-    func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([result_var], span)], span)
-    func = ir.Function("test_missing_yield", params, return_types, func_body, span)
-    program = ir.Program([func], "test_program", span)
-
-    verify_pass = passes.run_verifier()
-    with pytest.raises(pypto.Error, match="must have YieldStmt"):
-        verify_pass(program)
+    with pytest.raises(ValueError, match="yield"):
+        ir.ForStmt(
+            loop_var,
+            ir.ConstInt(0, DataType.INDEX, span),
+            ir.ConstInt(10, DataType.INDEX, span),
+            ir.ConstInt(1, DataType.INDEX, span),
+            [iter_arg],
+            ir.ControlFlowBody([body], [], span),
+            [result_var],
+            span,
+        )
 
 
 def test_verify_ssa_missing_else():
@@ -124,22 +116,13 @@ def test_verify_ssa_missing_else():
     span = ir.Span.unknown()
 
     a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-    params: list[ir.Var] = [a]
-    return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-    then_body = ir.YieldStmt([a], span)
+    then_body = ir.ControlFlowBody([], [a], span, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
-    if_stmt = ir.IfStmt(condition, then_body, None, [result_var], span)  # Missing else
-
-    func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([result_var], span)], span)
-    func = ir.Function("test_missing_else", params, return_types, func_body, span)
-    program = ir.Program([func], "test_program", span)
-
-    verify_pass = passes.run_verifier()
-    with pytest.raises(pypto.Error, match="must have else branch"):
-        verify_pass(program)
+    with pytest.raises(ValueError, match="yield"):
+        ir.IfStmt(condition, then_body, ir.ControlFlowBody(span), [result_var], span)
 
 
 def test_verify_ssa_valid_control_flow():
@@ -154,7 +137,7 @@ def test_verify_ssa_valid_control_flow():
     loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
     iter_arg = ir.IterArg("sum", ir.ScalarType(DataType.INT64), a, span)
     yield_value = ir.Add(iter_arg, loop_var, DataType.INT64, span)
-    body = ir.YieldStmt([yield_value], span)
+    body = ir.ControlFlowBody([], [yield_value], span, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
     for_stmt = ir.ForStmt(
@@ -186,18 +169,16 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -211,11 +192,10 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                     y = pl.mul(y, y)
-                return y
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -233,12 +213,11 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.CORE_GROUP):
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
-                return c
+                _c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -263,7 +242,7 @@ class TestScopeViolation:
 
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
         inner_var = ir.Var("inner", ir.ScalarType(DataType.INT64), span)
-        body = ir.AssignStmt(inner_var, loop_var, span)
+        body = ir.AssignStmt(inner_var, a, span)
 
         for_stmt = ir.ForStmt(
             loop_var,
@@ -271,7 +250,7 @@ class TestScopeViolation:
             ir.ConstInt(5, DataType.INDEX, span),
             ir.ConstInt(1, DataType.INDEX, span),
             [],
-            body,
+            ir.ControlFlowBody([body], [], span),
             [],
             span,
         )
@@ -297,7 +276,9 @@ class TestScopeViolation:
         branch_var = ir.Var("branch_only", ir.ScalarType(DataType.INT64), span)
         then_body = ir.AssignStmt(branch_var, a, span)
 
-        if_stmt = ir.IfStmt(condition, then_body, None, [], span)
+        if_stmt = ir.IfStmt(
+            condition, ir.ControlFlowBody([then_body], [], span), ir.ControlFlowBody(span), [], span
+        )
 
         # branch_var used after if — scope violation
         func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([branch_var], span)], span)
@@ -319,7 +300,7 @@ class TestScopeViolation:
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
         iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
         yield_value = ir.Add(iter_arg, loop_var, DataType.INT64, span)
-        body = ir.YieldStmt([yield_value], span)
+        body = ir.ControlFlowBody([], [yield_value], span, span)
         result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
         for_stmt = ir.ForStmt(
@@ -351,7 +332,7 @@ class TestScopeViolation:
         return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
-        body = ir.YieldStmt([], span)
+        body = ir.ControlFlowBody([], [], span, span)
 
         for_stmt = ir.ForStmt(
             loop_var,
@@ -384,8 +365,8 @@ class TestScopeViolation:
         result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
         # result_var is referenced before the IfStmt defines it via return_vars
         condition = ir.Gt(result_var, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-        then_body = ir.YieldStmt([a], span)
-        else_body = ir.YieldStmt([ir.ConstInt(0, DataType.INT64, span)], span)
+        then_body = ir.ControlFlowBody([], [a], span, span)
+        else_body = ir.ControlFlowBody([], [ir.ConstInt(0, DataType.INT64, span)], span, span)
 
         if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
 
@@ -406,219 +387,87 @@ class TestCardinalityChecks:
         span = ir.Span.unknown()
 
         a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
         iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
-        body = ir.YieldStmt([iter_arg], span)
+        body = ir.ControlFlowBody([], [iter_arg], span, span)
         # Two return_vars for one iter_arg — mismatch
         rv1 = ir.Var("r1", ir.ScalarType(DataType.INT64), span)
         rv2 = ir.Var("r2", ir.ScalarType(DataType.INT64), span)
 
-        for_stmt = ir.ForStmt(
-            loop_var,
-            ir.ConstInt(0, DataType.INDEX, span),
-            ir.ConstInt(5, DataType.INDEX, span),
-            ir.ConstInt(1, DataType.INDEX, span),
-            [iter_arg],
-            body,
-            [rv1, rv2],
-            span,
-        )
-
-        func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([rv1], span)], span)
-        func = ir.Function("test_mismatch", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match=r"(iter_args count.*return_vars count|size mismatch)"):
-            verify_pass(program)
+        with pytest.raises(ValueError, match="yield"):
+            ir.ForStmt(
+                loop_var,
+                ir.ConstInt(0, DataType.INDEX, span),
+                ir.ConstInt(5, DataType.INDEX, span),
+                ir.ConstInt(1, DataType.INDEX, span),
+                [iter_arg],
+                body,
+                [rv1, rv2],
+                span,
+            )
 
     def test_for_yield_count_mismatch(self):
         """ForStmt yield value count != iter_args count."""
         span = ir.Span.unknown()
 
         a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
         iter_arg1 = ir.IterArg("acc1", ir.ScalarType(DataType.INT64), a, span)
         iter_arg2 = ir.IterArg("acc2", ir.ScalarType(DataType.INT64), a, span)
         # Only one yield value for two iter_args — mismatch
-        body = ir.YieldStmt([iter_arg1], span)
+        body = ir.ControlFlowBody([], [iter_arg1], span, span)
         rv1 = ir.Var("r1", ir.ScalarType(DataType.INT64), span)
         rv2 = ir.Var("r2", ir.ScalarType(DataType.INT64), span)
 
-        for_stmt = ir.ForStmt(
-            loop_var,
-            ir.ConstInt(0, DataType.INDEX, span),
-            ir.ConstInt(5, DataType.INDEX, span),
-            ir.ConstInt(1, DataType.INDEX, span),
-            [iter_arg1, iter_arg2],
-            body,
-            [rv1, rv2],
-            span,
-        )
-
-        func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([rv1], span)], span)
-        func = ir.Function("test_yield_mismatch", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match=r"(YieldStmt value count.*iter_args count|size mismatch)"):
-            verify_pass(program)
+        with pytest.raises(ValueError, match="yield"):
+            ir.ForStmt(
+                loop_var,
+                ir.ConstInt(0, DataType.INDEX, span),
+                ir.ConstInt(5, DataType.INDEX, span),
+                ir.ConstInt(1, DataType.INDEX, span),
+                [iter_arg1, iter_arg2],
+                body,
+                [rv1, rv2],
+                span,
+            )
 
     def test_if_yield_count_mismatch(self):
         """IfStmt yield value count != return_vars count."""
         span = ir.Span.unknown()
 
         a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
         condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
         # Two yield values for one return_var — mismatch
-        then_body = ir.YieldStmt([a, a], span)
-        else_body = ir.YieldStmt([a], span)
+        then_body = ir.ControlFlowBody([], [a, a], span, span)
+        else_body = ir.ControlFlowBody([], [a], span, span)
         rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
-        if_stmt = ir.IfStmt(condition, then_body, else_body, [rv], span)
+        with pytest.raises(ValueError, match="yield"):
+            ir.IfStmt(condition, then_body, else_body, [rv], span)
 
-        func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("test_if_yield_mismatch", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match=r"(YieldStmt value count.*return_vars count|size mismatch)"):
-            verify_pass(program)
-
-    # The next four tests construct IR directly via `ir.ForStmt` / `ir.WhileStmt`
-    # / `ir.IfStmt` because the DSL parser cannot produce a body with a
-    # mid-body yield. The structural NoRedundantBlocks verifier intercepts the
-    # shape before SSAVerify, so the diagnostic surfaces as a NoRedundantBlocks
-    # error; SSAVerify's check remains as a backstop for flows that bypass
-    # structural pre-verification.
-
-    def test_for_mid_body_yield(self):
-        """ForStmt body with a YieldStmt followed by another stmt is rejected,
-        even when a second YieldStmt sits at the trailing position. The yield
-        must be the scope terminator."""
+    @pytest.mark.parametrize("owner", ["for", "while", "then", "else"])
+    def test_mid_body_yield(self, owner):
+        ib = builder.IRBuilder()
         span = ir.Span.unknown()
-
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
-        iter_arg = ir.IterArg("sum", ir.ScalarType(DataType.INT64), a, span)
-        mid_yield = ir.YieldStmt([iter_arg], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), loop_var, span)
-        final_yield = ir.YieldStmt([iter_arg], span)
-        body = ir.SeqStmts([mid_yield, trailing_assign, final_yield], span)
-
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-        for_stmt = ir.ForStmt(
-            loop_var,
-            ir.ConstInt(0, DataType.INDEX, span),
-            ir.ConstInt(10, DataType.INDEX, span),
-            ir.ConstInt(1, DataType.INDEX, span),
-            [iter_arg],
-            body,
-            [rv],
-            span,
-        )
-
-        func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("test_for_mid_yield", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match="YieldStmt before the terminating position"):
-            verify_pass(program)
-
-    def test_while_mid_body_yield(self):
-        """WhileStmt body with a YieldStmt followed by another stmt is rejected.
-        Mirrors the ForStmt case (both share VerifyLoopIterArgsAndYield)."""
-        span = ir.Span.unknown()
-
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
-        condition = ir.Gt(iter_arg, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-
-        mid_yield = ir.YieldStmt([iter_arg], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), a, span)
-        final_yield = ir.YieldStmt([iter_arg], span)
-        body = ir.SeqStmts([mid_yield, trailing_assign, final_yield], span)
-
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-        while_stmt = ir.WhileStmt(condition, [iter_arg], body, [rv], span)
-
-        func_body = ir.SeqStmts([while_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("test_while_mid_yield", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match="YieldStmt before the terminating position"):
-            verify_pass(program)
-
-    def test_if_then_mid_body_yield(self):
-        """IfStmt then-branch with a YieldStmt followed by another stmt is
-        rejected. Symmetric to the ForStmt case."""
-        span = ir.Span.unknown()
-
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-        mid_yield = ir.YieldStmt([a], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), a, span)
-        final_yield = ir.YieldStmt([a], span)
-        then_body = ir.SeqStmts([mid_yield, trailing_assign, final_yield], span)
-        else_body = ir.YieldStmt([a], span)
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-
-        if_stmt = ir.IfStmt(condition, then_body, else_body, [rv], span)
-
-        func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("test_if_then_mid_yield", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match="YieldStmt before the terminating position"):
-            verify_pass(program)
-
-    def test_if_else_mid_body_yield(self):
-        """IfStmt else-branch with a mid-body YieldStmt is rejected. Then-branch
-        is well-formed; only the else side fails."""
-        span = ir.Span.unknown()
-
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-        then_body = ir.YieldStmt([a], span)
-        mid_yield = ir.YieldStmt([a], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), a, span)
-        final_yield = ir.YieldStmt([a], span)
-        else_body = ir.SeqStmts([mid_yield, trailing_assign, final_yield], span)
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-
-        if_stmt = ir.IfStmt(condition, then_body, else_body, [rv], span)
-
-        func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("test_if_else_mid_yield", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        verify_pass = passes.run_verifier()
-        with pytest.raises(pypto.Error, match="YieldStmt before the terminating position"):
-            verify_pass(program)
+        with ib.function("main"):
+            index = ib.var("i", ir.ScalarType(DataType.INDEX))
+            condition = ir.ConstBool(True, span)
+            if owner == "for":
+                region = ib.for_loop(index, 0, 5, 1)
+            elif owner == "while":
+                region = ib.while_loop(condition)
+            else:
+                region = ib.if_stmt(condition)
+            with region as context:
+                if owner == "else":
+                    assert isinstance(context, IfStmtBuilder)
+                    context.else_()
+                ib.set_yield([], span)
+                with pytest.raises(ValueError, match="statements after pl.yield_"):
+                    ib.emit(ir.EvalStmt(condition, span))
 
 
 class TestValidScopePatterns:
@@ -635,7 +484,7 @@ class TestValidScopePatterns:
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
         iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
         yield_value = ir.Add(iter_arg, loop_var, DataType.INT64, span)
-        body = ir.YieldStmt([yield_value], span)
+        body = ir.ControlFlowBody([], [yield_value], span, span)
         result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
         for_stmt = ir.ForStmt(
@@ -666,8 +515,8 @@ class TestValidScopePatterns:
         return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
         condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-        then_body = ir.YieldStmt([a], span)
-        else_body = ir.YieldStmt([ir.ConstInt(0, DataType.INT64, span)], span)
+        then_body = ir.ControlFlowBody([], [a], span, span)
+        else_body = ir.ControlFlowBody([], [ir.ConstInt(0, DataType.INT64, span)], span, span)
         result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
         if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -692,7 +541,7 @@ class TestValidScopePatterns:
         iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
         # Use 'a' (parameter) inside the loop body — should be valid
         yield_value = ir.Add(iter_arg, a, DataType.INT64, span)
-        body = ir.YieldStmt([yield_value], span)
+        body = ir.ControlFlowBody([], [yield_value], span, span)
         result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
         for_stmt = ir.ForStmt(
@@ -720,11 +569,10 @@ class TestValidScopePatterns:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 for i in pl.range(5):
                     result = pl.mul(result, result)
-                return result
 
         After = passes.convert_to_ssa()(Before)
         passes.run_verifier()(After)
@@ -751,7 +599,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m, n], pl.FP32],
-                output: pl.Tensor[[m, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m, n], pl.FP32]],
             ) -> pl.Tensor[[m, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128])
                 out = pl.store(a_tile, [0, 0], output)
@@ -776,7 +624,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m * 2, n], pl.FP32],
-                output: pl.Tensor[[m * 2, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m * 2, n], pl.FP32]],
             ) -> pl.Tensor[[m * 2, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128])
                 out = pl.store(a_tile, [0, 0], output)
@@ -802,7 +650,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m * 2, n], pl.FP32],
-                output: pl.Tensor[[m * 2, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m * 2, n], pl.FP32]],
             ) -> pl.Tensor[[m * 2, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128], valid_shape=[m, n])
                 out = pl.store(a_tile, [0, 0], output)
@@ -828,8 +676,12 @@ def test_ssa_indexed_scope_lookup_preserves_deep_outer_bindings():
         local = ir.Var(f"local_{depth}", outer.type, span)
         body = ir.IfStmt(
             ir.ConstBool(True, span),
-            ir.SeqStmts([ir.AssignStmt(local, outer, span), body, ir.EvalStmt(local, span)], span),
-            ir.EvalStmt(outer, span),
+            ir.ControlFlowBody(
+                ir.SeqStmts([ir.AssignStmt(local, outer, span), body, ir.EvalStmt(local, span)], span),
+                [],
+                span,
+            ),
+            ir.ControlFlowBody([ir.EvalStmt(outer, span)], [], span),
             [],
             span,
         )
@@ -846,7 +698,7 @@ def test_ssa_scope_exit_restores_existing_binding_for_same_var_pointer():
         ir.ConstInt(1, DataType.INDEX, span),
         ir.ConstInt(1, DataType.INDEX, span),
         [],
-        ir.EvalStmt(outer, span),
+        ir.ControlFlowBody([ir.EvalStmt(outer, span)], [], span),
         [],
         span,
     )
@@ -860,8 +712,10 @@ def test_ssa_sibling_scopes_restore_visibility_despite_repeated_bad_definition()
     local = ir.Var("local", outer.type, span)
     branch = ir.IfStmt(
         ir.ConstBool(True, span),
-        ir.AssignStmt(local, outer, span),
-        ir.SeqStmts([ir.EvalStmt(local, span), ir.AssignStmt(local, outer, span)], span),
+        ir.ControlFlowBody([ir.AssignStmt(local, outer, span)], [], span),
+        ir.ControlFlowBody(
+            ir.SeqStmts([ir.EvalStmt(local, span), ir.AssignStmt(local, outer, span)], span), [], span
+        ),
         [],
         span,
     )

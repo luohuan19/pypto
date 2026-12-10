@@ -160,6 +160,58 @@ class ScalarType : public Type {
 
 using ScalarTypePtr = std::shared_ptr<const ScalarType>;
 
+enum class RegKind : uint8_t { VecReg = 0, MaskReg = 1, UReg = 2 };
+
+/**
+ * @brief Register value descriptor, independent of addressable tile storage.
+ *
+ * VecReg and MaskReg have one static logical lane dimension and an element
+ * dtype. UReg carries linear, region-local squeeze-store alignment state
+ * without a lane dimension or element dtype.
+ */
+class RegType : public Type {
+ public:
+  RegType(int64_t shape, DataType dtype, RegKind kind);
+  [[nodiscard]] static std::shared_ptr<const RegType> GetUReg();
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::RegType; }
+  [[nodiscard]] std::string TypeName() const override { return "RegType"; }
+  [[nodiscard]] int64_t GetShape() const;
+  [[nodiscard]] int64_t GetLanes() const { return GetShape(); }
+  [[nodiscard]] DataType GetDType() const;
+  [[nodiscard]] RegKind GetRegKind() const { return kind_; }
+
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(Type::GetFieldDescriptors(),
+                          std::make_tuple(reflection::UsualField(&RegType::shape_, "shape"),
+                                          reflection::UsualField(&RegType::dtype_, "dtype"),
+                                          reflection::UsualField(&RegType::kind_, "kind")));
+  }
+
+ private:
+  RegType() : kind_(RegKind::UReg) {}
+
+  std::optional<int64_t> shape_;
+  std::optional<DataType> dtype_;
+  RegKind kind_;
+};
+
+using RegTypePtr = std::shared_ptr<const RegType>;
+
+inline bool IsVecRegType(const TypePtr& type) {
+  return type && type->GetKind() == ObjectKind::RegType &&
+         std::static_pointer_cast<const RegType>(type)->GetRegKind() == RegKind::VecReg;
+}
+inline bool IsMaskRegType(const TypePtr& type) {
+  return type && type->GetKind() == ObjectKind::RegType &&
+         std::static_pointer_cast<const RegType>(type)->GetRegKind() == RegKind::MaskReg;
+}
+
+inline bool IsURegType(const TypePtr& type) {
+  return type && type->GetKind() == ObjectKind::RegType &&
+         std::static_pointer_cast<const RegType>(type)->GetRegKind() == RegKind::UReg;
+}
+
 /**
  * @brief Tensor layout enumeration
  *
@@ -173,12 +225,24 @@ enum class TensorLayout {
   DN,       ///< DN layout
   NZ,       ///< NZ layout
   MX_A_ZZ,  ///< MX Left/A scale GM pack (ZZ)
-  MX_B_NN   ///< MX Right/B scale GM pack (NN)
+  MX_B_NN,  ///< MX Right/B scale GM pack (NN)
+  MX_A_ND,  ///< Row-major MX Left/A scales; TLOAD converts ND to L1 ZZ
+  NCHW,
+  NHWC,
+  NCDHW,
+  NC1HWC0,
+  MX_B_DN  ///< Column-major GM source for A5 BDN2NN scale loads
 };
+
+inline bool IsConvTensorLayout(TensorLayout layout) {
+  return layout == TensorLayout::NCHW || layout == TensorLayout::NHWC || layout == TensorLayout::NCDHW ||
+         layout == TensorLayout::NC1HWC0;
+}
 
 /** True when layout selects the MX scale GM load path (TLoadMxCube*). */
 inline bool IsMxTensorLayout(TensorLayout layout) {
-  return layout == TensorLayout::MX_A_ZZ || layout == TensorLayout::MX_B_NN;
+  return layout == TensorLayout::MX_A_ZZ || layout == TensorLayout::MX_B_NN ||
+         layout == TensorLayout::MX_A_ND || layout == TensorLayout::MX_B_DN;
 }
 
 /**
@@ -227,6 +291,7 @@ struct TensorView {
   std::vector<ExprPtr>
       valid_shape;                ///< Valid shape for each dimension (optional, empty means use full shape)
   PadValue pad = PadValue::null;  ///< Pad mode for accesses outside valid_shape but within shape
+  std::optional<int64_t> c0;      ///< NZ column block width; default inferred from dtype
 
   /**
    * @brief Default constructor with ND layout and empty stride/valid_shape
@@ -242,7 +307,7 @@ struct TensorView {
    * @param pad Pad mode (optional, defaults to PadValue::null)
    */
   TensorView(std::vector<ExprPtr> stride, TensorLayout layout, std::vector<ExprPtr> valid_shape = {},
-             PadValue pad = PadValue::null);
+             PadValue pad = PadValue::null, std::optional<int64_t> c0 = std::nullopt);
 
   /**
    * @brief Constructor with integer stride and valid_shape (auto-converted to ConstInt)
@@ -253,7 +318,8 @@ struct TensorView {
    * @param pad Pad mode (optional, defaults to PadValue::null)
    */
   TensorView(const std::vector<int64_t>& stride, TensorLayout layout,
-             const std::vector<int64_t>& valid_shape = {}, PadValue pad = PadValue::null);
+             const std::vector<int64_t>& valid_shape = {}, PadValue pad = PadValue::null,
+             std::optional<int64_t> c0 = std::nullopt);
 
   /**
    * @brief Get field descriptors for reflection-based visitation
@@ -264,7 +330,8 @@ struct TensorView {
     return std::make_tuple(reflection::UsualField(&TensorView::stride, "stride"),
                            reflection::UsualField(&TensorView::layout, "layout"),
                            reflection::UsualField(&TensorView::valid_shape, "valid_shape"),
-                           reflection::UsualField(&TensorView::pad, "pad"));
+                           reflection::UsualField(&TensorView::pad, "pad"),
+                           reflection::UsualField(&TensorView::c0, "c0"));
   }
 };
 
@@ -298,10 +365,12 @@ TileLayout StringToTileLayout(const std::string& str);
  * Controls how partial boxed tiles are packed by layout-changing operations:
  * - null: Use the ordinary physical-tile layout
  * - normal: Pack only the valid region for a boundary tile
+ * - row_plus_one: Add one physical row per Vec NZ panel
  */
 enum class CompactMode {
-  null,    ///< Ordinary non-compact layout
-  normal,  ///< Compact valid-region layout
+  null,          ///< Ordinary non-compact layout
+  normal,        ///< Compact valid-region layout
+  row_plus_one,  ///< Padded Vec NZ panel pitch
 };
 
 /**
@@ -313,6 +382,14 @@ std::string CompactModeToString(CompactMode mode);
  * @brief Convert string to CompactMode enum
  */
 CompactMode StringToCompactMode(const std::string& str);
+
+/**
+ * @brief Convert a serialized PadValue spelling to its enum value.
+ *
+ * Returns nullopt for an unknown spelling so each deserializer can keep its
+ * own error message and exception class.
+ */
+std::optional<PadValue> TryStringToPadValue(const std::string& str);
 
 /**
  * @brief Physical descriptor of an explicit on-chip buffer reference
@@ -402,7 +479,7 @@ using MultiBufferTypePtr = std::shared_ptr<const MultiBufferType>;
  *       (NZ/ZN) layout the inner box is `M0 = 16` rows by
  *       `fractal / dtype_bytes / M0` columns, so the same byte value describes
  *       a different element geometry per dtype — see the `box_cols`
- *       computation in `src/backend/common/pto_ops_datamove.cpp`. The two
+ *       computation in `src/backend/ascend/pto_ops_datamove.cpp`. The two
  *       matmul-path values are both 16x16 boxes: `512` (Mat/Left/Right
  *       operand, 16x16 FP16) and `1024` (Acc accumulator, 16x16 FP32/INT32).
  *       MX scale tiles (LeftScale/RightScale) instead carry `kMXScaleFractal`
@@ -942,6 +1019,19 @@ using CommCtxTypePtr = std::shared_ptr<const CommCtxType>;
 inline CommCtxTypePtr GetCommCtxType() {
   static const auto comm_ctx_type = std::make_shared<CommCtxType>();
   return comm_ctx_type;
+}
+
+/// HOST-only resource handle for a CCU definition registered in a live domain.
+class CcuRegistrationType : public Type {
+ public:
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::CcuRegistrationType; }
+  [[nodiscard]] std::string TypeName() const override { return "CcuRegistrationType"; }
+  static constexpr auto GetFieldDescriptors() { return Type::GetFieldDescriptors(); }
+};
+using CcuRegistrationTypePtr = std::shared_ptr<const CcuRegistrationType>;
+inline CcuRegistrationTypePtr GetCcuRegistrationType() {
+  static const auto type = std::make_shared<CcuRegistrationType>();
+  return type;
 }
 
 /**

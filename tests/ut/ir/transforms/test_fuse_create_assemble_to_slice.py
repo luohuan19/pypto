@@ -121,6 +121,57 @@ class TestFuseCreateAssembleToSlice:
         expected = _run_prereqs_only(Expected)
         ir.assert_structural_equal(after, expected)
 
+    def test_reshape_source_not_fused(self):
+        """A reshape changes which destination rows and columns are assembled."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                tile = pl.load(x, [0, 0], [4, 16])
+                return pl.store(tile, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def orch(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                local = pl.create_tensor([4, 16], dtype=pl.FP32)
+                local = self.fill(x, local)
+                reshaped = pl.reshape(local, [8, 8])
+                return pl.assemble(out, reshaped, [0, 0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                tile = pl.load(x, [0, 0], [4, 16])
+                return pl.store(tile, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def orch(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                local = pl.create_tensor([4, 16], dtype=pl.FP32)
+                local = self.fill(x, local)
+                reshaped = pl.reshape(local, [8, 8])
+                return pl.assemble(out, reshaped, [0, 0])
+
+        after = _run_prereqs_and_fuse(Before)
+        expected = _run_prereqs_only(Expected)
+        ir.assert_structural_equal(after, expected)
+
     def test_duplicate_assemble_not_fused(self):
         """tensor.create assembled more than once → no fusion, IR unchanged."""
 
@@ -464,8 +515,9 @@ class TestFuseCreateAssembleToSlice:
                     row = self.compute(x, scratch, row)
                 return out
 
-        after = _run_prereqs_and_fuse(Before)
-        expected = _run_prereqs_only(Expected)
+        # This already-outlined IR intentionally returns only one of the two writable parameters.
+        after = passes.fuse_create_assemble_to_slice()(passes.convert_to_ssa()(Before))
+        expected = passes.convert_to_ssa()(Expected)
         ir.assert_structural_equal(after, expected)
 
     def test_ambiguous_return_root_skips_fusion(self):
@@ -533,8 +585,9 @@ class TestFuseCreateAssembleToSlice:
                     out = pl.assemble(out, row, [r, 0])
                 return out
 
-        after = _run_prereqs_and_fuse(Before)
-        expected = _run_prereqs_only(Expected)
+        # This already-outlined IR intentionally returns only one of the two writable parameters.
+        after = passes.fuse_create_assemble_to_slice()(passes.convert_to_ssa()(Before))
+        expected = passes.convert_to_ssa()(Expected)
         ir.assert_structural_equal(after, expected)
 
     def test_zero_trip_rebind_does_not_alias_yield_root(self):

@@ -25,11 +25,11 @@ def _collect_leading(stmt: ir.Stmt) -> list[list[str]]:
             return
         out.append(list(s.leading_comments))
         if isinstance(s, ir.IfStmt):
-            _walk(s.then_body)
-            if s.else_body is not None:
-                _walk(s.else_body)
+            _walk(s.then_body.stmts)
+            if s.has_else():
+                _walk(s.else_body.stmts)
         elif isinstance(s, (ir.ForStmt, ir.WhileStmt)):
-            _walk(s.body)
+            _walk(s.body.stmts)
         elif isinstance(s, ir.ScopeStmt):
             _walk(s.body)
 
@@ -46,11 +46,10 @@ class TestCommentsSurviveMutator:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # loop annotation
                 for i in pl.range(4):  # trailing
                     x = x + 1.0
-                return x
 
         before = _collect_leading(list(P.functions.values())[0].body)
         assert ["loop annotation", "trailing"] in before
@@ -69,12 +68,11 @@ class TestCommentsSurviveMutator:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # first assign
                 y = x + 1.0
                 # second assign
-                z = y + 2.0
-                return z
+                _z = y + 2.0
 
         P2 = passes.convert_to_ssa()(P)
         after = _collect_leading(list(P2.functions.values())[0].body)
@@ -82,7 +80,7 @@ class TestCommentsSurviveMutator:
         assert ["second assign"] in after
 
     def test_simplify_preserves_comments(self):
-        """SimplifyMutator rebuilds (AssignStmt/ReturnStmt/YieldStmt/EvalStmt)
+        """SimplifyMutator rebuilds (AssignStmt/ReturnStmt/EvalStmt)
         preserve leading_comments after the simplify pass was updated.
         """
 

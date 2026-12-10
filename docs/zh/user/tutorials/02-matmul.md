@@ -1,9 +1,13 @@
 # 分块 matmul
 
+> **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
+> 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
+
 第一个跑在 cube 单元上的算子，也是第一个 K 轴装不下的算子。
 
 > **前置**：[第一个算子](00-elementwise.md)。
-> **配套文件**：`examples/intermediate/04_matmul_acc.py`、`examples/advanced/01_split_k.py`、`examples/advanced/02_auto_tile_matmul.py`。
+> **配套文件**：`examples/kernels/04_matmul_acc.py`、`examples/kernels/07_split_k.py`、`examples/kernels/08_auto_tile_matmul.py`。
 
 ## 你要做的东西
 
@@ -30,7 +34,8 @@ torch.manual_seed(0)
 a = torch.randn(128, 128, dtype=torch.float16)
 b = torch.randn(128, 128, dtype=torch.float16)
 c = torch.zeros(128, 128, dtype=torch.float32)
-matmul_small(a, b, c, config=RunConfig(platform="a2a3sim"))
+compiled = matmul_small.compile(a, b, c, config=RunConfig(platform="a2a3sim"))
+compiled(a, b, c, config=RunConfig(platform="a2a3sim"))
 assert torch.allclose(c, a.float() @ b.float(), rtol=1e-2, atol=1e-2)
 ```
 
@@ -70,7 +75,7 @@ def matmul_k_blocked(
 
 `AutoTileMatmulL0` 会对装不进 cube L0 缓冲区的 matmul 重新分块，自行选择 M/N/K 的切法。这就是第 1 步为什么你一个 tile 都没命名却能跑通：形状是整体交给 `pl.matmul` 的，由该 pass 安排搬运。
 
-值得记住的推论：**tensor 级操作数上的 `pl.matmul` 不是一条指令**，而是编译器写出来的一个循环嵌套。当你像第 2 步那样手工分块 K，你是在 K 轴上覆盖了它的选择，M/N 仍留给该 pass。`examples/advanced/02_auto_tile_matmul.py` 走了一遍自动选择与直觉选择不一致的那些情形。
+值得记住的推论：**tensor 级操作数上的 `pl.matmul` 不是一条指令**，而是编译器写出来的一个循环嵌套。当你像第 2 步那样手工分块 K，你是在 K 轴上覆盖了它的选择，M/N 仍留给该 pass。`examples/kernels/08_auto_tile_matmul.py` 走了一遍自动选择与直觉选择不一致的那些情形。
 
 ## 第 4 步：split-K 及其代价
 
@@ -88,7 +93,7 @@ for ks in pl.parallel(SPLITS):
         c = pl.assemble(c, partial, [0, 0], atomic=pl.AtomicType.Add)
 ```
 
-片段 —— `M`、`N`、`K` 与 `SPLITS` 来自外层函数；可运行版本是 `examples/advanced/01_split_k.py`。注意与第 2 步不同：这里每个核都写**整个** `[M, N]` 输出，被切分的是 K，不是输出。
+片段 —— `M`、`N`、`K` 与 `SPLITS` 来自外层函数；可运行版本是 `examples/kernels/07_split_k.py`。注意与第 2 步不同：这里每个核都写**整个** `[M, N]` 输出，被切分的是 K，不是输出。
 
 | 方面 | 代价 |
 | ---- | ---- |
@@ -112,10 +117,10 @@ for ks in pl.parallel(SPLITS):
 
 | 示例 | 位置 |
 | ---- | ---- |
-| `examples/beginner/05_matmul.py` | 一次算完的 64x64 matmul —— cube 之外什么都不做 |
-| `examples/intermediate/04_matmul_acc.py` | K 维分块 + 累加器 |
-| `examples/advanced/01_split_k.py` | 本页收尾的 split-K 形式 |
-| `examples/advanced/02_auto_tile_matmul.py` | 把 L0 tiling 决策交给编译器 |
+| `examples/basics/05_matmul.py` | 一次算完的 64x64 matmul —— cube 之外什么都不做 |
+| `examples/kernels/04_matmul_acc.py` | K 维分块 + 累加器 |
+| `examples/kernels/07_split_k.py` | 本页收尾的 split-K 形式 |
+| `examples/kernels/08_auto_tile_matmul.py` | 把 L0 tiling 决策交给编译器 |
 
 ## 下一步
 

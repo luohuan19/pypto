@@ -26,7 +26,6 @@ _OP_TILE_LOAD = ir.get_op("tile.load").name
 _OP_TILE_MOVE = ir.get_op("tile.move").name
 _OP_TILE_SLICE = ir.get_op("tile.slice").name
 _OP_TILE_TRANSPOSE = ir.get_op("tile.transpose").name
-_OP_TILE_ASSEMBLE = ir.get_op("tile.assemble").name
 _OP_TILE_BATCH_MATMUL = ir.get_op("tile.batch_matmul").name
 _OP_TILE_BATCH_MATMUL_ACC = ir.get_op("tile.batch_matmul_acc").name
 _OP_TILE_MATMUL = ir.get_op("tile.matmul").name
@@ -81,7 +80,7 @@ def _wrap_main(
     with ib.function("main") as f:
         in_vars = [f.param(name, ir.TensorType(sh, dtype)) for name, sh in in_specs]
         f.return_type(out_type)
-        out_v = ib.let("out_0", tensor_ops.create(out_shape, dtype))
+        out_v = f.param("out_0", out_type, direction=ir.ParamDirection.Out)
         y = ib.let("y", ir.Call(incore_gvar, [*in_vars, out_v], ir.Span.unknown()))
         ib.return_stmt(y)
     prog.add_function(f.get_result())
@@ -393,14 +392,13 @@ class TestFlattenTileNdTo2DUnchanged:
             ) -> pl.Tensor[[32, 64], pl.FP32]:
                 x_tile: pl.Tile[[32, 64], pl.FP32] = pl.load(x, [0, 0], [32, 64])
                 y_tile: pl.Tile[[32, 64], pl.FP32] = pl.tile.add(x_tile, x_tile)
-                out_0: pl.Tensor[[32, 64], pl.FP32] = pl.store(y_tile, [0, 0], out_0)
-                return out_0
+                out_store: pl.Tensor[[32, 64], pl.FP32] = pl.store(y_tile, [0, 0], out_0)
+                return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[32, 64], pl.FP32]) -> pl.Tensor[[32, 64], pl.FP32]:
+            def main(self, x: pl.Tensor[[32, 64], pl.FP32]):
                 out_0: pl.Tensor[[32, 64], pl.FP32] = pl.create_tensor([32, 64], dtype=pl.FP32)
-                y: pl.Tensor[[32, 64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32, 64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -411,13 +409,15 @@ class TestFlattenTileNdTo2DUnchanged:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Group)
-            def group_func(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
-                return x
+            def group_func(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], out: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                return pl.assemble(out, x, [0, 0, 0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.group_func(x)
-                return y
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
+                group_func_out = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.group_func(x, group_func_out)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -650,10 +650,9 @@ class TestFlattenTileNdTo2DChainedOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -671,10 +670,9 @@ class TestFlattenTileNdTo2DChainedOps:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -730,10 +728,9 @@ class TestFlattenTileNdTo2DConstantOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -750,10 +747,9 @@ class TestFlattenTileNdTo2DConstantOps:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -779,25 +775,24 @@ class TestFlattenTileNdTo2DMultiOutput:
                 y: pl.Tensor[[32, 64], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
                 x_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.load(x, [0, 0, 0], [2, 3, 4])
                 a_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.exp(x_tile)
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(a_tile, [0, 0, 0], out_0)
                 y_tile: pl.Tile[[32, 64], pl.FP32] = pl.load(y, [0, 0], [32, 64])
                 b_tile: pl.Tile[[32, 64], pl.FP32] = pl.tile.add(y_tile, y_tile)
                 out_1: pl.Tensor[[32, 64], pl.FP32] = pl.store(b_tile, [0, 0], out_1)
-                return out_0
+                return out_0, out_1
 
             @pl.function
             def main(
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[32, 64], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1: pl.Tensor[[32, 64], pl.FP32] = pl.create_tensor([32, 64], dtype=pl.FP32)
-                r: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, y, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, y, out_0, out_1)
 
         @pl.program
         class Expected:
@@ -808,25 +803,24 @@ class TestFlattenTileNdTo2DMultiOutput:
                 y: pl.Tensor[[32, 64], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
                 x_tile: pl.Tile[[6, 4], pl.FP32] = pl.tile.load(x, [0, 0, 0], [2, 3, 4], [2, 3, 4])
                 a_tile = pl.tile.exp(x_tile)
                 out_0_1 = pl.tile.store(a_tile, [0, 0, 0], out_0, [2, 3, 4])
                 y_tile: pl.Tile[[32, 64], pl.FP32] = pl.tile.load(y, [0, 0], [32, 64], [32, 64])
                 b_tile = pl.tile.add(y_tile, y_tile)
                 out_1_1 = pl.tile.store(b_tile, [0, 0], out_1)
-                return out_0_1
+                return out_0_1, out_1_1
 
             @pl.function
             def main(
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[32, 64], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1 = pl.create_tensor([32, 64], dtype=pl.FP32)
-                r = self.main_incore_0(x, y, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, y, out_0, out_1)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -842,20 +836,19 @@ class TestFlattenTileNdTo2DMultiOutput:
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[2, 3, 4], pl.FP32]]:
                 x_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.load(x, [0, 0, 0], [2, 3, 4])
                 a_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.add(x_tile, x_tile)
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(a_tile, [0, 0, 0], out_0)
                 b_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.mul(x_tile, x_tile)
                 out_1: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(b_tile, [0, 0, 0], out_1)
-                return out_0
+                return out_0, out_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                r: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, out_0, out_1)
 
         @pl.program
         class Expected:
@@ -865,20 +858,19 @@ class TestFlattenTileNdTo2DMultiOutput:
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[2, 3, 4], pl.FP32]]:
                 x_tile: pl.Tile[[6, 4], pl.FP32] = pl.tile.load(x, [0, 0, 0], [2, 3, 4], [2, 3, 4])
                 a_tile = pl.tile.add(x_tile, x_tile)
                 out_0_1 = pl.tile.store(a_tile, [0, 0, 0], out_0, [2, 3, 4])
                 b_tile = pl.tile.mul(x_tile, x_tile)
                 out_1_1 = pl.tile.store(b_tile, [0, 0, 0], out_1, [2, 3, 4])
-                return out_0_1
+                return out_0_1, out_1_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                r = self.main_incore_0(x, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, out_0, out_1)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -915,12 +907,11 @@ class TestFlattenTileNdTo2DMultiOutput:
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[3, 4, 5], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_a: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_b: pl.Tensor[[3, 4, 5], pl.FP32] = pl.create_tensor([3, 4, 5], dtype=pl.FP32)
-                ra: pl.Tensor[[2, 3, 4], pl.FP32] = self.incore_a(x, out_a)
+                _ra: pl.Tensor[[2, 3, 4], pl.FP32] = self.incore_a(x, out_a)
                 _rb: pl.Tensor[[3, 4, 5], pl.FP32] = self.incore_b(y, out_b)
-                return ra
 
         @pl.program
         class Expected:
@@ -951,15 +942,1237 @@ class TestFlattenTileNdTo2DMultiOutput:
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[3, 4, 5], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_a = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_b = pl.create_tensor([3, 4, 5], dtype=pl.FP32)
-                ra = self.incore_a(x, out_a)
+                _ra = self.incore_a(x, out_a)
                 _rb = self.incore_b(y, out_b)
-                return ra
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
+
+
+# ----------------------------------------------------------------------------
+# GM tensor.view / tensor.slice metadata and definition remapping
+# ----------------------------------------------------------------------------
+
+
+class TestFlattenTileNdTo2DCallRemapping:
+    """Call references must follow scalar remapping without unbound Vars (#3046)."""
+
+    @staticmethod
+    def _definitions(program: ir.Program) -> dict[str, ir.AssignStmt]:
+        class Collector(ir.IRVisitor):
+            def __init__(self) -> None:
+                super().__init__()
+                self.definitions: dict[str, ir.AssignStmt] = {}
+
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                self.definitions[op.var.name_hint] = op
+                super().visit_assign_stmt(op)
+
+        function = program.get_function("kernel")
+        assert function is not None
+        collector = Collector()
+        collector.visit_stmt(function.body)
+        return collector.definitions
+
+    @staticmethod
+    def _assert_consumers_use_definition(definitions: dict[str, ir.AssignStmt], name: str) -> None:
+        # Structural equality alone can miss a fresh Var with the correct type
+        # but no defining statement. Both consumers must use the actual binding.
+        for consumer in ("first", "second"):
+            call = cast(ir.Call, definitions[consumer].value)
+            assert call.args[0] is definitions[name].var
+
+    @staticmethod
+    def _assert_assignment_comments(program: ir.Program, expected: list[list[str]]) -> None:
+        comments: list[list[str]] = []
+
+        class Collector(ir.IRVisitor):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                if op.leading_comments:
+                    comments.append(list(op.leading_comments))
+                super().visit_assign_stmt(op)
+
+        function = program.get_function("kernel")
+        assert function is not None
+        Collector().visit_stmt(function.body)
+        assert comments == expected
+
+    def _assert_nd_transpose_storage(self, program: ir.Program) -> ir.MemRef:
+        def output_bindings(program: ir.Program) -> list[ir.AssignStmt]:
+            bindings: list[ir.AssignStmt] = []
+
+            class Collector(ir.IRVisitor):
+                def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                    if op.var.name_hint == "result":
+                        bindings.append(op)
+                    super().visit_assign_stmt(op)
+
+            function = program.get_function("kernel")
+            assert function is not None
+            Collector().visit_stmt(function.body)
+            assert len(bindings) == 3  # Output allocation and two page writebacks.
+            return bindings
+
+        bindings = output_bindings(program)
+        assert cast(ir.Call, bindings[0].value).op.name == _OP_TILE_CREATE
+        declared = cast(ir.TileType, bindings[0].var.type).memref
+        assert declared is not None
+        scratch = self._definitions(program)["trans_tmp_pool"].var
+        assert cast(ir.TileType, scratch.type).memref is not declared
+
+        # Explicit bindings belong on allocations. InitMemRef must inherit the
+        # storage through assemble, rather than reject a new user-bound result.
+        initialized = passes.init_mem_ref()(passes.infer_tile_memory_space()(program))
+        for binding in bindings[1:]:
+            assert cast(ir.TileType, binding.var.type).memref is None
+        initialized_bindings = output_bindings(initialized)
+        allocation = cast(ir.TileType, initialized_bindings[0].var.type).memref
+        assert allocation is not None
+        assert allocation.slot_count_ == declared.slot_count_
+        for binding in initialized_bindings:
+            assert cast(ir.TileType, binding.var.type).memref is allocation
+        self._assert_consumers_use_definition(self._definitions(initialized), "result")
+        return declared
+
+    def test_gm_view_remaps_dynamic_shape(self):
+        """A scalar load/read/cast changes identity before a root GM tensor.view."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                loaded = pl.tile.load(metadata, [0], [1])
+                value = pl.tile.read(loaded, [0])
+                pitch = pl.cast(value, pl.INDEX)
+                viewed = pl.tensor.view(source, [pitch, 4])
+                first = pl.tile.load(viewed, [0, 0], [1, 4])
+                second = pl.tile.load(viewed, [1, 0], [1, 4])
+                return pl.assemble(destination, source, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                loaded = pl.tile.load(metadata, [0], [1])
+                value = pl.tile.read(loaded, [0])
+                pitch = pl.cast(value, pl.INDEX)
+                viewed = pl.tensor.view(source, [pitch, 4])
+                first = pl.tile.load(viewed, [0, 0], [1, 4])
+                second = pl.tile.load(viewed, [1, 0], [1, 4])
+                return pl.assemble(destination, source, [0])
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        ir.assert_structural_equal(After, Expected)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "viewed")
+        viewed = definitions["viewed"]
+        assert cast(ir.TensorType, viewed.var.type).shape[0] is definitions["pitch"].var
+        assert cast(ir.TensorType, viewed.value.type).shape[0] is definitions["pitch"].var
+
+    @pytest.mark.parametrize("alias_op", ["tensor.view", "tensor.write"])
+    @pytest.mark.parametrize("dynamic_field", ["shape", "stride", "valid_shape"])
+    @pytest.mark.parametrize("distributed", [False, True])
+    def test_call_remaps_type_only_tensor_metadata(
+        self, dynamic_field: str, distributed: bool, alias_op: str
+    ):
+        """Static Call arguments do not imply that its cached result type is unchanged."""
+        span = ir.Span.unknown()
+        tensor_type = ir.DistributedTensorType if distributed else ir.TensorType
+        memref = ir.MemRef("gm_storage", span)
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", tensor_type([16, 4], DataType.FP32, memref))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1], span=span))
+            value = ib.let("value", tile_ops.read(loaded, [0], span=span))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            shape = [
+                pitch if dynamic_field == "shape" else ir.ConstInt(16, DataType.INDEX, span),
+                ir.ConstInt(4, DataType.INDEX, span),
+            ]
+            stride = [1, pitch] if dynamic_field == "stride" else [1, 16]
+            valid_shape = [pitch, 4] if dynamic_field == "valid_shape" else [16, 4]
+            view_type = tensor_type(
+                shape,
+                DataType.FP32,
+                memref,
+                ir.TensorView(stride, ir.TensorLayout.DN, valid_shape, ir.PadValue.zero),
+            )
+            call = (
+                tensor_ops.view(source, [16, 4], layout=ir.TensorLayout.DN, span=span)
+                if alias_op == "tensor.view"
+                else tensor_ops.write(source, [0, 0], ir.ConstFloat(1.0, DataType.FP32, span), span=span)
+            )
+            # Cached type metadata can be richer than the shape/layout operands;
+            # construct it explicitly because the DSL re-deduces tensor.view.
+            typed_call = ir.Call(
+                call.op, list(call.args), call.kwargs, {"alias_marker": 3046}, view_type, span
+            )
+            viewed = ib.let("viewed", typed_call)
+            ib.let("first", tile_ops.load(viewed, [0, 0], [1, 4], span=span))
+            ib.let("second", tile_ops.load(viewed, [1, 0], [1, 4], span=span))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "type_only_gm_view", span)
+
+        # Flattening rank <= 2 tiles changes SSA identities, not logical IR.
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        ir.assert_structural_equal(After, Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "viewed")
+        viewed_stmt = definitions["viewed"]
+        viewed_call = cast(ir.Call, viewed_stmt.value)
+        for actual_type in (viewed_stmt.var.type, viewed_call.type):
+            assert isinstance(actual_type, ir.DistributedTensorType) is distributed
+            actual_type = cast(ir.TensorType, actual_type)
+            assert actual_type.memref is memref
+            assert actual_type.tensor_view is not None
+            assert actual_type.tensor_view.layout == ir.TensorLayout.DN
+            assert actual_type.tensor_view.pad == ir.PadValue.zero
+            dimensions = (
+                actual_type.shape
+                if dynamic_field == "shape"
+                else getattr(actual_type.tensor_view, dynamic_field)
+            )
+            assert dimensions[1 if dynamic_field == "stride" else 0] is definitions["pitch"].var
+        assert viewed_call.attrs["alias_marker"] == 3046
+        assert viewed_call.kwargs == call.kwargs
+        assert viewed_call.args[0] is source
+        assert _const_int_values(cast(ir.MakeTuple, viewed_call.args[1]).elements) == (
+            [16, 4] if alias_op == "tensor.view" else [0, 0]
+        )
+
+    @pytest.mark.parametrize("remap_operand", [False, True])
+    @pytest.mark.parametrize("tile_call", [False, True])
+    def test_call_remaps_attrs(self, tile_call: bool, remap_operand: bool):
+        """Attrs are live references, both with and without operand changes."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            local = function.param("local", ir.TileType([1, 4], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1], span=span))
+            value = ib.let("value", tile_ops.read(loaded, [0], span=span))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            operand = local if tile_call else source
+            if remap_operand:
+                operand = ib.let(
+                    "operand",
+                    tile_ops.load(source, [0, 0], [1, 4])
+                    if tile_call
+                    else tensor_ops.view(source, [pitch, 4]),
+                )
+            call = tile_ops.read(operand, [0, 0]) if tile_call else tensor_ops.read(operand, [0, 0])
+            tagged = ir.Call(call.op, list(call.args), call.kwargs, {"dependency": pitch}, call.type, span)
+            ib.let("tagged", tagged)
+            untouched = ib.let("untouched", call)
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "call_attrs", span)
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        remapped = cast(ir.Call, definitions["tagged"].value)
+        assert definitions["pitch"].var is not pitch
+        assert remapped.attrs["dependency"] is definitions["pitch"].var
+        assert remapped.args[0] is (definitions["operand"].var if remap_operand else operand)
+        ir.assert_structural_equal(remapped.type, call.type)
+        if not remap_operand:
+            assert remapped.type is call.type
+            assert definitions["untouched"].var is untouched
+            assert definitions["untouched"].value is call
+
+    def test_tile_call_remaps_type_only_valid_shape(self):
+        """A static physical Tile can carry a dynamic valid_shape only in its type."""
+        span = ir.Span.unknown()
+        memref = ir.MemRef("local_storage", span)
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            local = function.param("local", ir.TileType([1, 4], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1], span=span))
+            pitch = ib.let("pitch", ir.cast(tile_ops.read(loaded, [0]), DataType.INDEX, span))
+            result_type = ir.TileType(
+                [1, 4], DataType.FP32, memref, ir.TileView(valid_shape=[1, pitch]), ir.MemorySpace.Vec
+            )
+            call = tile_ops.exp(local)
+            result = ib.let("result", ir.Call(call.op, list(call.args), call.kwargs, result_type, span))
+            ib.let("first", tile_ops.read(result, [0, 0]))
+            ib.let("second", tile_ops.read(result, [0, 0]))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "tile_type_only", span)
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        for actual_type in (definitions["result"].var.type, definitions["result"].value.type):
+            actual_type = cast(ir.TileType, actual_type)
+            assert actual_type.memref is memref
+            assert actual_type.memory_space == ir.MemorySpace.Vec
+            assert _const_int_values(actual_type.shape) == [1, 4]
+            assert actual_type.tile_view is not None
+            assert actual_type.tile_view.valid_shape[1] is definitions["pitch"].var
+
+    @pytest.mark.parametrize("change", ["attrs", "type", "operands"])
+    @pytest.mark.parametrize("tensor_result", [False, True])
+    def test_call_preserves_lhs_only_allocation(self, change: str, tensor_result: bool):
+        """Rebuilding a definition must preserve allocation metadata absent from its RHS."""
+        span = ir.Span.unknown()
+        pinned = ir.MemRef("pinned_result", span)
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            local = function.param("local", ir.TileType([1, 4], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1], span=span))
+            pitch = ib.let("pitch", ir.cast(tile_ops.read(loaded, [0]), DataType.INDEX, span))
+            operand = source if tensor_result else local
+            if change == "operands":
+                operand = ib.let(
+                    "operand",
+                    tensor_ops.write(source, [0, 0], ir.cast(pitch, DataType.FP32, span))
+                    if tensor_result
+                    else tile_ops.load(source, [0, 0], [1, 4]),
+                )
+            valid_shape = [1, pitch] if change == "type" else [1, 4]
+            if tensor_result:
+                view = ir.TensorView([4, 1], ir.TensorLayout.ND, valid_shape)
+                rhs_type = ir.TensorType([1, 4], DataType.FP32, tensor_view=view)
+                lhs_type = ir.TensorType([1, 4], DataType.FP32, pinned, view)
+                call = tensor_ops.write(operand, [0, 0], ir.ConstFloat(1.0, DataType.FP32, span))
+            else:
+                tile_view = ir.TileView(valid_shape=valid_shape)
+                rhs_type = ir.TileType(
+                    [1, 4], DataType.FP32, tile_view=tile_view, memory_space=ir.MemorySpace.Vec
+                )
+                lhs_type = ir.TileType([1, 4], DataType.FP32, pinned, tile_view, ir.MemorySpace.Vec)
+                call = tile_ops.exp(operand)
+            attrs = {"dependency": pitch} if change == "attrs" else {}
+            tagged_call = ir.Call(call.op, list(call.args), call.kwargs, attrs, rhs_type, span)
+            result = ir.Var("result", lhs_type, span)
+            ib.assign(result, tagged_call)
+            plain = ir.Var("plain", lhs_type, span)
+            if change == "attrs":
+                plain_call = ir.Call(call.op, list(call.args), call.kwargs, rhs_type, span)
+                ib.assign(plain, plain_call)
+            if not tensor_result:
+                ib.let("first", tile_ops.read(result, [0, 0]))
+                ib.let("second", tile_ops.read(result, [0, 0]))
+            else:
+                ib.let("first", tile_ops.load(result, [0, 0], [1, 4]))
+                ib.let("second", tile_ops.load(result, [0, 0], [1, 4]))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "lhs_allocation", span)
+        assert cast(ir.ShapedType, tagged_call.type).memref is None
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        rebuilt = definitions["result"]
+        actual_type = cast(ir.ShapedType, rebuilt.var.type)
+        assert rebuilt.var is not result
+        assert actual_type.memref is pinned
+        assert pinned.is_pinned_
+        if change == "attrs":
+            assert definitions["plain"].var is plain
+            assert cast(ir.ShapedType, definitions["plain"].var.type).memref is pinned
+        if not tensor_result:
+            assert cast(ir.TileType, actual_type).memory_space == ir.MemorySpace.Vec
+        remapped_call = cast(ir.Call, rebuilt.value)
+        assert cast(ir.ShapedType, remapped_call.type).memref is None
+        if not tensor_result:
+            assert cast(ir.TileType, remapped_call.type).memory_space == ir.MemorySpace.Vec
+        if change != "operands":
+            assert remapped_call.args[0] is operand
+        if change == "attrs":
+            assert remapped_call.attrs["dependency"] is definitions["pitch"].var
+        if change == "type":
+            actual_view = (
+                cast(ir.TensorType, actual_type).tensor_view
+                if tensor_result
+                else cast(ir.TileType, actual_type).tile_view
+            )
+            assert actual_view is not None
+            assert actual_view.valid_shape[1] is definitions["pitch"].var
+
+    @staticmethod
+    def _make_slot_test_call(
+        ib: IRBuilder, producer: str, source: ir.Var, nd_source: ir.Var, local: ir.Var
+    ) -> ir.Call:
+        if producer == "load":
+            call = tile_ops.load(source, [0, 0], [1, 4], target_memory=ir.MemorySpace.Vec)
+        elif producer == "nd_load":
+            call = tile_ops.load(nd_source, [0, 0, 0], [2, 1, 4], target_memory=ir.MemorySpace.Vec)
+        elif producer in ("create", "nd_create"):
+            shape = [2, 1, 4] if producer == "nd_create" else [1, 4]
+            call = tile_ops.create(shape, DataType.FP32, target_memory=ir.MemorySpace.Vec)
+        elif producer in ("reshape", "nd_reshape"):
+            call = tile_ops.reshape(local, [1, 1, 4] if producer == "nd_reshape" else [1, 4])
+        elif producer == "nd_assemble":
+            target = ib.let(
+                "target",
+                tile_ops.load(nd_source, [0, 0, 0], [2, 1, 4], target_memory=ir.MemorySpace.Vec),
+            )
+            part = ib.let(
+                "part",
+                tile_ops.load(nd_source, [0, 0, 0], [1, 1, 4], target_memory=ir.MemorySpace.Vec),
+            )
+            call = tile_ops.assemble(target, part, [0, 0, 0])
+        elif producer == "nd_transpose":
+            operand = ib.let("operand", tile_ops.load(nd_source, [0, 0, 0], [2, 1, 4]))
+            call = tile_ops.transpose(operand, 1, 2)
+        elif producer == "transpose":
+            call = tile_ops.transpose(local, 0, 1)
+        else:
+            operand = (
+                ib.let("operand", tile_ops.load(source, [0, 0], [1, 4])) if producer == "operand" else local
+            )
+            call = tile_ops.exp(operand)
+        return call
+
+    @pytest.mark.parametrize(
+        "producer",
+        [
+            "load",
+            "nd_load",
+            "nd_create",
+            "nd_full",
+            "nd_reshape",
+            "nd_assemble",
+            "transpose",
+            "nd_transpose",
+            "store",
+            "nd_store",
+            "eval",
+        ],
+    )
+    def test_specialized_call_preserves_and_remaps_attrs(self, producer: str):
+        """Every replacement of an original operation retains its live attributes."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            nd_source = function.param("nd_source", ir.TensorType([2, 1, 4], DataType.FP32))
+            local = function.param(
+                "local", ir.TileType([1, 4], DataType.FP32, memory_space=ir.MemorySpace.Vec)
+            )
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            if producer == "nd_full":
+                call = tile_ops.full([2, 1, 4], DataType.FP32, 1.0)
+            elif producer == "nd_transpose":
+                operand = ib.let("operand", tile_ops.load(nd_source, [0, 0, 0], [2, 1, 4]))
+                call = tile_ops.transpose(operand, 1, 2)
+            elif producer in ("store", "nd_store"):
+                operand = local
+                if producer == "nd_store":
+                    operand = ib.let("operand", tile_ops.load(nd_source, [0, 0, 0], [2, 1, 4]))
+                call = tile_ops.store(
+                    operand,
+                    [0, 0, 0] if producer == "nd_store" else [0, 0],
+                    nd_source if producer == "nd_store" else source,
+                )
+            else:
+                call = self._make_slot_test_call(ib, producer, source, nd_source, local)
+            attrs = {
+                "dependency": pitch,
+                "scalar_expression": ir.mod(pitch, ir.ConstInt(2, DataType.INDEX, span), span),
+                "audit_marker": "preserved",
+            }
+            tagged = ir.Call(call.op, list(call.args), call.kwargs, attrs, call.type, span)
+            if producer == "eval":
+                ib.eval_stmt(tagged)
+            else:
+                ib.emit(
+                    ir.attach_leading_comments(
+                        ir.AssignStmt(ir.Var("tagged", tagged.type, span), tagged, span),
+                        ["original assignment", "keep both lines in order"],
+                    )
+                )
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "specialized_call_attrs", span)
+        properties = passes.IRPropertySet()
+        for prop in (
+            passes.IRProperty.SSAForm,
+            passes.IRProperty.IncoreTileOps,
+            passes.IRProperty.NormalizedStmtStructure,
+            passes.IRProperty.AssignTypeSymmetry,
+        ):
+            properties.insert(prop)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, Before)
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, After)
+        expected_comments = (
+            [] if producer == "eval" else [["original assignment", "keep both lines in order"]]
+        )
+        self._assert_assignment_comments(Before, expected_comments)
+        self._assert_assignment_comments(After, expected_comments)
+        new_pitch = self._definitions(After)["pitch"].var
+        assert new_pitch is not pitch
+        replacements: list[ir.Call] = []
+
+        class Collector(ir.IRVisitor):
+            def visit_call(self, op: ir.Call) -> None:
+                if op.op.name == tagged.op.name and op.args[0] is not metadata:
+                    replacements.append(op)
+                super().visit_call(op)
+
+        function = After.get_function("kernel")
+        assert function is not None
+        Collector().visit_stmt(function.body)
+        assert replacements
+        for replacement in replacements:
+            assert replacement.attrs["audit_marker"] == "preserved"
+            assert replacement.attrs["dependency"] is new_pitch
+            expression = replacement.attrs["scalar_expression"]
+            assert isinstance(expression, ir.FloorMod)
+            assert expression.left is new_pitch
+            assert cast(ir.ConstInt, expression.right).value == 2
+
+    @pytest.mark.parametrize("lowering", ["single", "batch", "acc", "fused", "noncontiguous_load"])
+    def test_page_lowering_preserves_and_remaps_attrs(self, lowering: str):
+        """Page operations inherit their own original attrs, not scratch-buffer attrs."""
+        span = ir.Span.unknown()
+        batch = 1 if lowering == "single" else 2
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            lhs = function.param(
+                "lhs",
+                ir.TensorType([batch, 32 if lowering == "noncontiguous_load" else 16, 32], DataType.BF16),
+            )
+            rhs = function.param("rhs", ir.TensorType([batch, 32, 16], DataType.BF16))
+            output = function.param("output", ir.TensorType([batch, 16, 16], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(output.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+
+            def tagged(call: ir.Call, marker: str) -> ir.Call:
+                return ir.Call(
+                    call.op,
+                    list(call.args),
+                    call.kwargs,
+                    {"dependency": pitch, "audit_marker": marker},
+                    call.type,
+                    span,
+                )
+
+            left = ib.let(
+                "left",
+                tagged(
+                    tile_ops.load(lhs, [0, 0, 0], [batch, 16, 32], target_memory=ir.MemorySpace.Mat), "load"
+                ),
+            )
+            right = ib.let(
+                "right", tile_ops.load(rhs, [0, 0, 0], [batch, 32, 16], target_memory=ir.MemorySpace.Mat)
+            )
+            if lowering == "acc":
+                acc = ib.let(
+                    "acc", tile_ops.create([batch, 16, 16], DataType.FP32, target_memory=ir.MemorySpace.Acc)
+                )
+                compute = tile_ops.batch_matmul_acc(acc, left, right)
+            else:
+                compute = tile_ops.batch_matmul(left, right)
+            computation = tagged(compute, "compute")
+            result = ir.Var("result", computation.type, span)
+            ib.emit(ir.attach_leading_comments(ir.AssignStmt(result, computation, span), ["compute comment"]))
+            if lowering in ("acc", "fused"):
+                store = tagged(tile_ops.store(result, [0, 0, 0], output), "store")
+                stored = ir.Var("stored", store.type, span)
+                ib.emit(ir.attach_leading_comments(ir.AssignStmt(stored, store, span), ["store comment"]))
+                ib.return_stmt(stored)
+            else:
+                ib.return_stmt(output)
+        Before = ir.Program([function.get_result()], "page_attrs", span)
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        expected_comments = [["compute comment"]]
+        if lowering in ("acc", "fused"):
+            expected_comments.append(["store comment"])
+        self._assert_assignment_comments(Before, expected_comments)
+        self._assert_assignment_comments(After, expected_comments)
+        new_pitch = self._definitions(After)["pitch"].var
+        observed: dict[str, list[ir.Call]] = {"load": [], "compute": []}
+        if lowering in ("acc", "fused"):
+            observed["store"] = []
+
+        class Collector(ir.IRVisitor):
+            def visit_call(self, op: ir.Call) -> None:
+                marker = op.attrs.get("audit_marker")
+                if marker in observed:
+                    observed[marker].append(op)
+                super().visit_call(op)
+
+        function = After.get_function("kernel")
+        assert function is not None
+        Collector().visit_stmt(function.body)
+        expected_ops = {
+            "load": "tile.load",
+            "compute": "tile.matmul_acc" if lowering == "acc" else "tile.matmul",
+            "store": "tile.store",
+        }
+        for marker, calls in observed.items():
+            assert calls, marker
+            expected_count = 1 if marker == "load" and lowering != "noncontiguous_load" else batch
+            assert len(calls) == expected_count
+            for call in calls:
+                assert call.op.name == expected_ops[marker]
+                assert call.attrs["dependency"] is new_pitch
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "matmul",
+            "single_acc",
+            "single_vec",
+            "multi_vec",
+            "multi_acc",
+            "acc_chain",
+            "cast",
+            "bound_store",
+            "load",
+            "create",
+            "full",
+            "exp",
+            "transpose_2d",
+            "transpose_nd",
+            "constant",
+        ],
+    )
+    def test_owned_result_binding_reaches_actual_allocation(self, case: str):
+        """Bindings belong on owning results, then propagate through InitMemRef aliases."""
+        span = ir.Span.unknown()
+        single = case in ("matmul", "single_acc", "single_vec", "bound_store", "transpose_2d", "constant")
+        batch = 1 if single else 2
+        shape = [16, 16] if case in ("matmul", "transpose_2d") else [batch, 16, 16]
+        memory = (
+            ir.MemorySpace.Acc
+            if case in ("matmul", "single_acc", "multi_acc", "acc_chain", "bound_store", "constant")
+            else ir.MemorySpace.Vec
+        )
+        dtype = DataType.FP16 if case == "cast" else DataType.FP32
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            lhs = function.param("lhs", ir.TensorType(shape, DataType.BF16))
+            rhs = function.param("rhs", ir.TensorType(shape, DataType.BF16))
+            data = function.param("data", ir.TensorType(shape, DataType.FP32))
+            output = function.param("output", ir.TensorType(shape, dtype))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(output.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            slot = ib.let("slot", ir.mod(pitch, ir.ConstInt(2, DataType.INDEX, span), span))
+            index = ir.ConstInt(0, DataType.INDEX, span) if case == "constant" else slot
+            pool = ir.MemRef("pinned_result", span, slots=2)
+            binding = ir.MemRef(pool.base_, 0, 0, span, is_pinned=True, slots=2, slot=index)
+            offsets = [0] * len(shape)
+            left = ib.let("left", tile_ops.load(lhs, offsets, shape, target_memory=ir.MemorySpace.Mat))
+            right = ib.let("right", tile_ops.load(rhs, offsets, shape, target_memory=ir.MemorySpace.Mat))
+            if case == "load":
+                call = tile_ops.load(data, offsets, shape, target_memory=ir.MemorySpace.Vec)
+            elif case == "create":
+                call = tile_ops.create(shape, dtype, target_memory=memory)
+            elif case == "full":
+                call = tile_ops.full(shape, dtype, 1.0)
+            elif case in ("exp", "transpose_2d", "transpose_nd"):
+                local = ib.let("local", tile_ops.load(data, offsets, shape, target_memory=ir.MemorySpace.Vec))
+                call = (
+                    tile_ops.exp(local)
+                    if case == "exp"
+                    else tile_ops.transpose(local, len(shape) - 2, len(shape) - 1)
+                )
+            else:
+                call = (
+                    tile_ops.matmul(left, right) if case == "matmul" else tile_ops.batch_matmul(left, right)
+                )
+            native = cast(ir.TileType, call.type)
+            view = native.tile_view if memory == ir.MemorySpace.Acc else ir.TileView(valid_shape=shape)
+            rhs_type = ir.TileType(shape, dtype, tile_view=view, memory_space=memory)
+            call = ir.Call(call.op, list(call.args), call.kwargs, call.attrs, rhs_type, span)
+            product = ir.Var("product", ir.TileType(shape, dtype, binding, view, memory), span)
+            ib.assign(product, call)
+            result = product
+            if case == "acc_chain":
+                result = ib.let("accumulated", tile_ops.batch_matmul_acc(product, left, right))
+            if case != "bound_store":
+                ib.let("separator", ir.ConstInt(0, DataType.INDEX, span))
+            stored = ib.let("stored", tile_ops.store(result, offsets, output))
+            ib.return_stmt(stored)
+        Before = ir.Program([function.get_result()], "owned_result_binding", span)
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        owners: list[ir.AssignStmt] = []
+
+        class Collector(ir.IRVisitor):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                if isinstance(op.var.type, ir.TileType) and op.var.type.memref is not None:
+                    if op.var.type.memref.is_pinned_:
+                        owners.append(op)
+                super().visit_assign_stmt(op)
+
+        function = After.get_function("kernel")
+        assert function is not None
+        Collector().visit_stmt(function.body)
+        assert len(owners) == 1
+        owner = owners[0]
+        owner_type = cast(ir.TileType, owner.var.type)
+        assert owner_type.memory_space == memory
+        assert owner_type.memref is not None
+        assert owner_type.memref.base_ is binding.base_
+        assert owner_type.memref.slot_count_ == 2
+        assert owner_type.memref.slot_index_ is (
+            index if case == "constant" else self._definitions(After)["slot"].var
+        )
+        assert owner.var.name_hint == "product"
+        owner_call = cast(ir.Call, owner.value)
+        expected_owner = (
+            "tile.matmul"
+            if case in ("matmul", "single_acc", "bound_store", "constant")
+            else call.op.name
+            if case in ("load", "full", "exp", "transpose_2d")
+            else "tile.create"
+        )
+        assert owner_call.op.name == expected_owner
+        if case in ("multi_acc", "acc_chain"):
+            assert _const_int_values(owner_type.shape) == [16, 32]
+
+        Initialized = passes.init_mem_ref()(passes.infer_tile_memory_space()(After))
+        initialized_owners: list[ir.AssignStmt] = []
+
+        class OwnerCollector(ir.IRVisitor):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                if (
+                    op.var.name_hint == "product"
+                    and isinstance(op.value, ir.Call)
+                    and op.value.op.name == expected_owner
+                ):
+                    initialized_owners.append(op)
+                super().visit_assign_stmt(op)
+
+        function = Initialized.get_function("kernel")
+        assert function is not None
+        OwnerCollector().visit_stmt(function.body)
+        assert len(initialized_owners) == 1
+        resolved_type = cast(ir.TileType, initialized_owners[0].var.type)
+        resolved = resolved_type.memref
+        assert resolved is not None
+        assert resolved_type.memory_space == memory
+        assert resolved.base_.name_hint == "pinned_result"
+        assert resolved.slot_count_ == 2
+        if case != "constant":
+            assert resolved.slot_index_ is self._definitions(Initialized)["slot"].var
+        definitions = self._definitions(Initialized)
+        final = definitions["product"].var
+        assert cast(ir.TileType, final.type).memref is resolved
+
+    @pytest.mark.parametrize("dependency", ["product", "product_list", "operand_alias", "later_use"])
+    def test_fusion_requires_exclusive_argument_use(self, dependency: str):
+        """A full result or a peeled operand named outside its argument must remain defined."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            lhs = function.param("lhs", ir.TensorType([2, 16, 16], DataType.BF16))
+            rhs = function.param("rhs", ir.TensorType([2, 16, 16], DataType.BF16))
+            output = function.param("output", ir.TensorType([2, 16, 16], DataType.FP32))
+            function.return_type(output.type)
+            left = ib.let(
+                "left", tile_ops.load(lhs, [0, 0, 0], [2, 16, 16], target_memory=ir.MemorySpace.Mat)
+            )
+            right = ib.let(
+                "right", tile_ops.load(rhs, [0, 0, 0], [2, 16, 16], target_memory=ir.MemorySpace.Mat)
+            )
+            if dependency == "operand_alias":
+                left = ib.let("left_alias", tile_ops.reshape(left, [2, 16, 16]))
+            product = ib.let("product", tile_ops.batch_matmul(left, right))
+            store = tile_ops.store(product, [0, 0, 0], output)
+            attrs = (
+                {"dump_vars": [product]}
+                if dependency == "product_list"
+                else {"dependency": left if dependency == "operand_alias" else product}
+            )
+            if dependency == "later_use":
+                attrs = {}
+            tagged = ir.Call(store.op, list(store.args), store.kwargs, attrs, store.type, span)
+            stored = ib.let("stored", tagged)
+            if dependency == "later_use":
+                ib.let("later", tile_ops.exp(product))
+            ib.return_stmt(stored)
+        Before = ir.Program([function.get_result()], "exclusive_fusion_use", span)
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        stores: list[ir.Call] = []
+
+        class Collector(ir.IRVisitor):
+            def visit_call(self, op: ir.Call) -> None:
+                if op.op.name == _OP_TILE_STORE:
+                    stores.append(op)
+                super().visit_call(op)
+
+        function = After.get_function("kernel")
+        assert function is not None
+        Collector().visit_stmt(function.body)
+        assert len(stores) == (2 if dependency == "operand_alias" else 1)
+        if dependency == "operand_alias":
+            assert all(store.attrs["dependency"] is definitions["left_alias"].var for store in stores)
+        elif dependency == "product_list":
+            assert stores[0].attrs["dump_vars"][0] is definitions["product"].var
+        elif dependency == "product":
+            assert stores[0].attrs["dependency"] is definitions["product"].var
+        else:
+            assert cast(ir.Call, definitions["later"].value).args[0] is definitions["product"].var
+        Initialized = passes.init_mem_ref()(passes.infer_tile_memory_space()(After))
+        assert "__FREE_VAR" not in str(Initialized)
+
+    @pytest.mark.parametrize(
+        "producer,lhs_only,slot_kind",
+        [
+            # Exercise all slot forms and both binding locations once on the
+            # generic path; specialized paths reuse the same type remapper.
+            ("plain", True, "constant"),
+            ("plain", True, "variable"),
+            ("plain", True, "expression"),
+            ("plain", False, "constant"),
+            ("plain", False, "variable"),
+            ("plain", False, "expression"),
+            # Different reasons to rebuild a generic Call or an alias definition.
+            ("attrs", True, "variable"),
+            ("type", True, "variable"),
+            ("operand", True, "variable"),
+            ("alias", True, "variable"),
+            ("alias", False, "variable"),
+            # Each specialized path must carry and remap an LHS-only binding.
+            ("load", True, "variable"),
+            ("nd_load", True, "variable"),
+            ("create", True, "variable"),
+            ("nd_create", True, "variable"),
+            ("reshape", True, "variable"),
+            ("nd_reshape", True, "variable"),
+            ("nd_assemble", True, "variable"),
+            ("transpose", True, "variable"),
+            # Transpose used to drop even a constant binding during rebuilding.
+            ("transpose", True, "constant"),
+            # ND transpose allocates and assembles a separate output buffer.
+            ("nd_transpose", True, "constant"),
+            ("nd_transpose", True, "variable"),
+        ],
+    )
+    def test_pinned_slot_follows_definition_remapping(self, producer: str, lhs_only: bool, slot_kind: str):
+        """A runtime slot is a live reference even when the entire RHS is unchanged."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            nd_source = function.param("nd_source", ir.TensorType([2, 1, 4], DataType.FP32))
+            local = (
+                function.param("local", ir.TileType([1, 4], DataType.FP32, memory_space=ir.MemorySpace.Vec))
+                if producer != "nd_transpose"
+                else None
+            )
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            if local is None:
+                local = ib.let(
+                    "local", tile_ops.load(source, [0, 0], [1, 4], target_memory=ir.MemorySpace.Vec)
+                )
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            slot = ib.let("slot", ir.mod(pitch, ir.ConstInt(2, DataType.INDEX, span), span))
+            index: ir.Expr
+            if slot_kind == "variable":
+                index = slot
+            elif slot_kind == "expression":
+                index = ir.mod(pitch, ir.ConstInt(2, DataType.INDEX, span), span)
+            else:
+                index = ir.ConstInt(0, DataType.INDEX, span)
+            pool = ir.MemRef("pinned_slots", span, slots=2)
+            pinned = ir.MemRef(pool.base_, 0, 0, span, is_pinned=True, slots=2, slot=index)
+            rhs: ir.Expr
+            if producer == "alias":
+                if not lhs_only:
+                    bound_type = ir.TileType([1, 4], DataType.FP32, pinned, memory_space=ir.MemorySpace.Vec)
+                    base_call = tile_ops.exp(local)
+                    bound = ir.Var("bound", bound_type, span)
+                    ib.assign(
+                        bound, ir.Call(base_call.op, list(base_call.args), base_call.kwargs, bound_type, span)
+                    )
+                    rhs = bound
+                else:
+                    rhs = local
+            else:
+                call = self._make_slot_test_call(ib, producer, source, nd_source, local)
+                base_type = cast(ir.TileType, call.type)
+                view = ir.TileView(valid_shape=[1, pitch]) if producer == "type" else base_type.tile_view
+                rhs_type = ir.TileType(
+                    list(base_type.shape),
+                    DataType.FP32,
+                    None if lhs_only else pinned,
+                    view,
+                    ir.MemorySpace.Vec,
+                )
+                attrs = {"dependency": pitch} if producer == "attrs" else {}
+                rhs = ir.Call(call.op, list(call.args), call.kwargs, attrs, rhs_type, span)
+            rhs_tile = cast(ir.TileType, rhs.type)
+            lhs_type = ir.TileType(
+                list(rhs_tile.shape), DataType.FP32, pinned, rhs_tile.tile_view, ir.MemorySpace.Vec
+            )
+            result = ir.Var("result", lhs_type, span)
+            ib.emit(ir.attach_leading_comments(ir.AssignStmt(result, rhs, span), ["result binding comment"]))
+            ib.let("first", tile_ops.exp(result))
+            ib.let("second", tile_ops.exp(result))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "pinned_slot_remapping", span)
+        properties = passes.IRPropertySet()
+        for prop in (
+            passes.IRProperty.SSAForm,
+            passes.IRProperty.IncoreTileOps,
+            passes.IRProperty.NormalizedStmtStructure,
+            passes.IRProperty.AssignTypeSymmetry,
+        ):
+            properties.insert(prop)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, Before)
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, After)
+        self._assert_assignment_comments(Before, [["result binding comment"]])
+        self._assert_assignment_comments(After, [["result binding comment"]])
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        actual = (
+            self._assert_nd_transpose_storage(After)
+            if producer == "nd_transpose"
+            else cast(ir.TileType, definitions["result"].var.type).memref
+        )
+        assert actual is not None
+        assert actual.base_ is pinned.base_
+        assert actual.byte_offset_ is pinned.byte_offset_
+        assert actual.size_ == pinned.size_
+        assert actual.is_pinned_ and actual.slot_count_ == 2
+        if slot_kind == "variable":
+            assert actual.slot_index_ is definitions["slot"].var
+            assert actual.slot_index_ is not slot
+        elif slot_kind == "expression":
+            assert isinstance(actual.slot_index_, ir.FloorMod)
+            assert actual.slot_index_.left is definitions["pitch"].var
+            assert cast(ir.ConstInt, actual.slot_index_.right).value == 2
+        else:
+            assert actual is pinned
+        assert "__FREE_VAR" not in str(After)
+
+    @pytest.mark.parametrize("dynamic_slot", [False, True])
+    @pytest.mark.parametrize("distributed", [False, True])
+    def test_gm_lhs_slot_only_change_remaps_definition(self, distributed: bool, dynamic_slot: bool):
+        """Allocation remapping preserves GM type kind even with an unchanged RHS."""
+        span = ir.Span.unknown()
+        tensor_type = ir.DistributedTensorType if distributed else ir.TensorType
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", tensor_type([1, 4], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            pitch = ib.let("pitch", ir.cast(value, DataType.INDEX, span))
+            slot = ib.let("slot", ir.mod(pitch, ir.ConstInt(2, DataType.INDEX, span), span))
+            index = slot if dynamic_slot else ir.ConstInt(0, DataType.INDEX, span)
+            pool = ir.MemRef("gm_slots", span, slots=2)
+            pinned = ir.MemRef(pool.base_, 0, 0, span, is_pinned=True, slots=2, slot=index)
+            call = tensor_ops.write(source, [0, 0], ir.ConstFloat(1.0, DataType.FP32, span))
+            result = ir.Var("result", tensor_type([1, 4], DataType.FP32, pinned), span)
+            ib.assign(result, call)
+            ib.let("first", tile_ops.load(result, [0, 0], [1, 4]))
+            ib.let("second", tile_ops.load(result, [0, 0], [1, 4]))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "gm_slot_remapping", span)
+
+        # Tensor slot annotations are not accepted by the text parser yet.
+        # Keep native property verification and test the rewrite independently.
+        properties = passes.IRPropertySet()
+        for prop in (
+            passes.IRProperty.SSAForm,
+            passes.IRProperty.IncoreTileOps,
+            passes.IRProperty.NormalizedStmtStructure,
+            passes.IRProperty.AssignTypeSymmetry,
+        ):
+            properties.insert(prop)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, Before)
+        with passes.PassContext(
+            [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
+            passes.VerificationLevel.BASIC,
+        ):
+            After = passes.flatten_tile_nd_to_2d()(Before)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, After)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        actual_type = cast(ir.TensorType, definitions["result"].var.type)
+        assert isinstance(actual_type, ir.DistributedTensorType) is distributed
+        assert definitions["result"].value is call
+        assert actual_type.memref is not None
+        assert actual_type.memref.base_ is pinned.base_
+        if dynamic_slot:
+            assert actual_type.memref.slot_index_ is definitions["slot"].var
+        else:
+            assert definitions["result"].var is result
+            assert actual_type.memref is pinned
+
+    def test_re_deduced_view_preserves_call_memory_space(self):
+        """An unplaced input cannot supply the output's explicitly annotated space."""
+        span = ir.Span.unknown()
+        pinned = ir.MemRef("pinned_view", span)
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            local = function.param("local", ir.TileType([1, 4], DataType.FP32))
+            metadata = function.param("metadata", ir.TensorType([1], DataType.INT32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            pitch = ib.let("pitch", ir.cast(tile_ops.read(loaded, [0]), DataType.INDEX, span))
+            call = tile_ops.reshape(local, [1, pitch])
+            # TileType accepts either all integer extents or all IR expressions.
+            shape = [ir.ConstInt(1, DataType.INDEX, span), pitch]
+            rhs_type = ir.TileType(shape, DataType.FP32, memory_space=ir.MemorySpace.Vec)
+            typed_call = ir.Call(call.op, list(call.args), call.kwargs, rhs_type, span)
+            result = ir.Var(
+                "result",
+                ir.TileType(shape, DataType.FP32, pinned, memory_space=ir.MemorySpace.Vec),
+                span,
+            )
+            ib.assign(result, typed_call)
+            ib.let("first", tile_ops.read(result, [0, 0]))
+            ib.let("second", tile_ops.read(result, [0, 0]))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "carried_memory_space", span)
+
+        with passes.PassContext(
+            [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
+            passes.VerificationLevel.ROUNDTRIP,
+        ):
+            After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        result_stmt = definitions["result"]
+        rhs = cast(ir.Call, result_stmt.value)
+        assert cast(ir.TileType, rhs.type).memory_space == ir.MemorySpace.Vec
+        assert cast(ir.TileType, result_stmt.var.type).memory_space == ir.MemorySpace.Vec
+        assert cast(ir.TileType, result_stmt.var.type).memref is pinned
+        assert cast(ir.TileType, rhs.type).memref is None
+        assert cast(ir.TileType, rhs.type).shape[1] is definitions["pitch"].var
+
+    def test_non_call_assignment_preserves_lhs_only_allocation(self):
+        """The expression-assignment path must retain the same LHS allocation contract."""
+        span = ir.Span.unknown()
+        pinned = ir.MemRef("pinned_alias", span)
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as function:
+            source = function.param("source", ir.TensorType([1, 4], DataType.FP32))
+            function.return_type(source.type)
+            loaded = ib.let("loaded", tile_ops.load(source, [0, 0], [1, 4], target_memory=ir.MemorySpace.Vec))
+            loaded_type = cast(ir.TileType, loaded.type)
+            result = ir.Var(
+                "result",
+                ir.TileType([1, 4], DataType.FP32, pinned, loaded_type.tile_view, loaded_type.memory_space),
+                span,
+            )
+            ib.assign(result, loaded)
+            ib.let("first", tile_ops.read(result, [0, 0]))
+            ib.let("second", tile_ops.read(result, [0, 0]))
+            ib.return_stmt(source)
+        Before = ir.Program([function.get_result()], "lhs_alias_allocation", span)
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "result")
+        assert definitions["result"].value is definitions["loaded"].var
+        assert cast(ir.TileType, definitions["result"].var.type).memref is pinned
+
+    def test_dynamic_view_write_chain_remaps_definitions(self):
+        """GM tensor.write remains in the real pipeline and inherits the view type."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[4, 512], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[4, 512], pl.FP32]],
+            ) -> pl.Tensor[[4, 512], pl.FP32]:
+                loaded = pl.tile.load(metadata, [0], [1])
+                pitch = pl.cast(pl.tile.read(loaded, [0]), pl.INDEX)
+                viewed = pl.tensor.view(source, [2, pitch])
+                updated: pl.Tensor[[2, pitch], pl.FP32] = pl.tensor.write(
+                    viewed, [0, 0], pl.const(1.0, pl.FP32)
+                )
+                first = pl.tile.load(updated, [0, 0], [2, 512])
+                second = pl.tile.load(updated, [0, 0], [2, 512])
+                return pl.assemble(destination, source, [0, 0])
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "updated")
+        updated = definitions["updated"]
+        assert cast(ir.Call, updated.value).args[0] is definitions["viewed"].var
+        for actual_type in (updated.var.type, updated.value.type):
+            assert cast(ir.TensorType, actual_type).shape[1] is definitions["pitch"].var
+
+    def test_tile_reshape_remaps_dynamic_target(self):
+        """Tile re-deduction must keep using the requested dynamic target shape."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[4, 512], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[4, 512], pl.FP32]],
+            ) -> pl.Tensor[[4, 512], pl.FP32]:
+                data = pl.tile.load(source, [0, 0], [4, 512])
+                loaded = pl.tile.load(metadata, [0], [1])
+                pitch = pl.cast(pl.tile.read(loaded, [0]), pl.INDEX)
+                reshaped = pl.tile.reshape(data, [2, pitch])
+                first = pl.tile.read(reshaped, [0, 0])
+                second = pl.tile.read(reshaped, [0, 0])
+                return pl.assemble(destination, source, [0, 0])
+
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "reshaped")
+        reshaped = definitions["reshaped"]
+        for actual_type in (reshaped.var.type, reshaped.value.type):
+            assert cast(ir.TileType, actual_type).shape[1] is definitions["pitch"].var
+
+    def test_gm_slice_view_chain_in_if_remaps_definitions(self):
+        """Nested aliases inherit the enclosing scalar mapping and retain each binding."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[16, 4], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[16, 4], pl.FP32]],
+            ) -> pl.Tensor[[16, 4], pl.FP32]:
+                loaded = pl.tile.load(metadata, [0], [1])
+                value = pl.tile.read(loaded, [0])
+                pitch = pl.cast(value, pl.INDEX)
+                if pitch > 0:
+                    sliced = pl.tensor.slice(source, [pitch, 4], [0, 0])
+                    viewed = pl.tensor.view(sliced, layout=pl.TensorLayout.DN)
+                    first = pl.tile.load(viewed, [0, 0], [1, 1])
+                    second = pl.tile.load(viewed, [1, 0], [1, 1])
+                return pl.assemble(destination, source, [0, 0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[16, 4], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[16, 4], pl.FP32]],
+            ) -> pl.Tensor[[16, 4], pl.FP32]:
+                loaded = pl.tile.load(metadata, [0], [1])
+                value = pl.tile.read(loaded, [0])
+                pitch = pl.cast(value, pl.INDEX)
+                if pitch > 0:
+                    sliced = pl.tensor.slice(source, [pitch, 4], [0, 0])
+                    viewed = pl.tensor.view(sliced, layout=pl.TensorLayout.DN)
+                    first = pl.tile.load(viewed, [0, 0], [1, 1])
+                    second = pl.tile.load(viewed, [1, 0], [1, 1])
+                return pl.assemble(destination, source, [0, 0])
+
+        # The normal pipeline lowers tensor.slice before this pass. Keep it as
+        # a GM descriptor here to isolate alias rewriting from IncoreTileOps,
+        # then explicitly check that the rewrite still preserves SSA.
+        with passes.PassContext([], passes.VerificationLevel.NONE):
+            After = passes.flatten_tile_nd_to_2d()(Before)
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.SSAForm)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, After)
+        ir.assert_structural_equal(After, Expected)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "viewed")
+        assert cast(ir.Call, definitions["viewed"].value).args[0] is definitions["sliced"].var
+        assert cast(ir.TensorType, definitions["sliced"].var.type).shape[0] is definitions["pitch"].var
+        assert cast(ir.TensorType, definitions["viewed"].var.type).shape[1] is definitions["pitch"].var
+
+    def test_gm_view_slice_chain_in_for_remaps_definitions(self):
+        """A loop-local scalar and view mapping must be available to subsequent aliases."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[2], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for i in pl.range(2):
+                    loaded = pl.tile.load(metadata, [i], [1])
+                    value = pl.tile.read(loaded, [0])
+                    pitch = pl.cast(value, pl.INDEX)
+                    viewed = pl.tensor.view(source, [pitch, 4])
+                    sliced = pl.tensor.slice(viewed, [1, 4], [0, 0])
+                    first = pl.tile.load(sliced, [0, 0], [1, 4])
+                    second = pl.tile.load(sliced, [0, 0], [1, 4])
+                return pl.assemble(destination, source, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[2], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for i in pl.range(2):
+                    loaded = pl.tile.load(metadata, [i], [1])
+                    value = pl.tile.read(loaded, [0])
+                    pitch = pl.cast(value, pl.INDEX)
+                    viewed = pl.tensor.view(source, [pitch, 4])
+                    sliced = pl.tensor.slice(viewed, [1, 4], [0, 0])
+                    first = pl.tile.load(sliced, [0, 0], [1, 4])
+                    second = pl.tile.load(sliced, [0, 0], [1, 4])
+                return pl.assemble(destination, source, [0])
+
+        # The normal pipeline lowers tensor.slice before this pass. Keep it as
+        # a GM descriptor here to isolate alias rewriting from IncoreTileOps,
+        # then explicitly check that the rewrite still preserves SSA.
+        with passes.PassContext([], passes.VerificationLevel.NONE):
+            After = passes.flatten_tile_nd_to_2d()(Before)
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.SSAForm)
+        passes.PropertyVerifierRegistry.verify_or_throw(properties, After)
+        ir.assert_structural_equal(After, Expected)
+        definitions = self._definitions(After)
+        self._assert_consumers_use_definition(definitions, "sliced")
+        assert cast(ir.Call, definitions["sliced"].value).args[0] is definitions["viewed"].var
+        assert cast(ir.TensorType, definitions["viewed"].var.type).shape[0] is definitions["pitch"].var
 
 
 # ----------------------------------------------------------------------------
@@ -1016,9 +2229,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1036,9 +2249,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1062,9 +2275,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         # The unflattened input violates the property the pass promises...
         props = passes.IRPropertySet()
@@ -1144,10 +2357,9 @@ class TestFlattenTileNdTo2DReshapedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[B, D], pl.FP32]) -> pl.Tensor[[B, S, D], pl.FP32]:
+            def main(self, x: pl.Tensor[[B, D], pl.FP32]):
                 out_0: pl.Tensor[[B, S, D], pl.FP32] = pl.create_tensor([B, S, D], dtype=pl.FP32)
-                y: pl.Tensor[[B, S, D], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[B, S, D], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1173,10 +2385,9 @@ class TestFlattenTileNdTo2DReshapedStore:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[B, D], pl.FP32]) -> pl.Tensor[[B, S, D], pl.FP32]:
+            def main(self, x: pl.Tensor[[B, D], pl.FP32]):
                 out_0 = pl.create_tensor([B, S, D], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1291,10 +2502,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 8], pl.FP32] = pl.create_tensor([2, 3, 8], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1313,10 +2523,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 8], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1341,10 +2550,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[3, 8], pl.FP32]) -> pl.Tensor[[4, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[3, 8], pl.FP32]):
                 out_0: pl.Tensor[[4, 3, 8], pl.FP32] = pl.create_tensor([4, 3, 8], dtype=pl.FP32)
-                y: pl.Tensor[[4, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         stores = [line for line in pypto.ir.python_print(After).splitlines() if "pl.tile.store" in line]
@@ -1453,6 +2661,45 @@ class TestFlattenTileNdTo2DAssemble:
     it applies to ``tile.load``'s tensor-rank offsets.
     """
 
+    @pytest.mark.parametrize("control_dtype", ["FP32", "INT64", "UINT64"])
+    def test_nd_assemble_preserves_scalar_control(self, control_dtype):
+        Before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
+        acc = pl.tile.create([1, 16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([2, 16, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [1, 0, 0], pre_quant=scale)
+        return result
+""")
+        Expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
+        acc = pl.tile.create([16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [16, 0], pre_quant=scale)
+        return result
+""")
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        ir.assert_structural_equal(After, Expected)
+
+    def test_nd_scaled_assemble_rejects_noncontiguous_rows(self):
+        program = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.FP32]):
+        acc = pl.tile.create([2, 8, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([2, 16, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [0, 0, 0], pre_quant=scale)
+        return result
+""")
+        with pytest.raises(ValueError, match="contiguous row band"):
+            passes.flatten_tile_nd_to_2d()(program)
+
     def test_nd_assemble_offset_collapses_to_row(self):
         """``[2, 0, 0]`` into a ``[4, 8, 16]`` target becomes row ``2*8 = 16``."""
 
@@ -1472,10 +2719,9 @@ class TestFlattenTileNdTo2DAssemble:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0: pl.Tensor[[4, 8, 16], pl.FP32] = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1494,10 +2740,9 @@ class TestFlattenTileNdTo2DAssemble:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0 = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1525,10 +2770,9 @@ class TestFlattenTileNdTo2DAssemble:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0: pl.Tensor[[4, 8, 16], pl.FP32] = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1545,10 +2789,9 @@ class TestFlattenTileNdTo2DAssemble:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0 = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1567,14 +2810,13 @@ class TestFlattenTileNdTo2DAssemble:
                 page: pl.Tile[[8, 16], pl.FP32] = pl.tile.full([8, 16], dtype=pl.FP32, value=1.0)
                 acc: pl.Tile[[32, 16], pl.FP32] = pl.tile.create([32, 16], dtype=pl.FP32)
                 acc2: pl.Tile[[32, 16], pl.FP32] = pl.tile.assemble(acc, page, [16, 0])
-                out_0: pl.Tensor[[32, 16], pl.FP32] = pl.store(acc2, [0, 0], out_0)
-                return out_0
+                out_store: pl.Tensor[[32, 16], pl.FP32] = pl.store(acc2, [0, 0], out_0)
+                return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[32, 16], pl.FP32]) -> pl.Tensor[[32, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[32, 16], pl.FP32]):
                 out_0: pl.Tensor[[32, 16], pl.FP32] = pl.create_tensor([32, 16], dtype=pl.FP32)
-                y: pl.Tensor[[32, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -1676,7 +2918,8 @@ class TestFlattenTileNdTo2DPassProperties:
         with pytest.raises(pypto.Error, match="TileOps2D"):
             passes.verify_properties(props, Unflatten, "test_verifier_fails")
 
-    def test_verifier_flags_nd_offset_on_2d_assemble(self):
+    @pytest.mark.parametrize("has_scale", [False, True])
+    def test_verifier_flags_nd_offset_on_2d_assemble(self, has_scale):
         """A 2D ``tile.assemble`` carrying a leftover ND offset is reported.
 
         Codegen reads the offset positionally (``row = elements[0]``) and ignores
@@ -1687,7 +2930,10 @@ class TestFlattenTileNdTo2DPassProperties:
         span = ir.Span.unknown()
         target = ir.Var("target", ir.TileType([32, 16], DataType.FP32), span)
         source = ir.Var("source", ir.TileType([8, 16], DataType.FP32), span)
-        asm_call = tile_ops.assemble(target, source, [2, 0, 0], span=span)
+        scale = ir.Var("scale", ir.ScalarType(DataType.FP32), span)
+        asm_call = tile_ops.assemble(
+            target, source, [2, 0, 0], pre_quant=scale if has_scale else None, span=span
+        )
         asm = ir.Var("asm", asm_call.type, span)
         body = ir.SeqStmts(
             [ir.AssignStmt(asm, asm_call, span), ir.ReturnStmt([asm], span)],
@@ -1695,7 +2941,7 @@ class TestFlattenTileNdTo2DPassProperties:
         )
         func = ir.Function(
             "nd_offset_assemble",
-            [(target, ir.ParamDirection.In), (source, ir.ParamDirection.In)],
+            [(target, ir.ParamDirection.In), (source, ir.ParamDirection.In), (scale, ir.ParamDirection.In)],
             [asm_call.type],
             body,
             span,
@@ -1817,10 +3063,9 @@ class TestFlattenTileNdTo2DControlFlow:
                     return out_0
 
                 @pl.function
-                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                     out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                    y = self.main_incore_0(x, out_0)
-                    return y
+                    _y = self.main_incore_0(x, out_0)
 
             Before = BeforeForLoop
 
@@ -1843,10 +3088,9 @@ class TestFlattenTileNdTo2DControlFlow:
                     return out_0
 
                 @pl.function
-                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                     out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                    y = self.main_incore_0(x, out_0)
-                    return y
+                    _y = self.main_incore_0(x, out_0)
 
             Before = BeforeWhileLoop
 
@@ -1875,10 +3119,9 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -1896,10 +3139,9 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1936,10 +3178,12 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], destination: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                return pl.assemble(destination, y, [0, 0, 0])
 
         @pl.program
         class Expected:
@@ -1960,10 +3204,12 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], destination: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 y = self.main_incore_0(x, out_0)
-                return y
+                return pl.assemble(destination, y, [0, 0, 0])
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2065,6 +3311,50 @@ class TestFlattenTileNdTo2DBatchMatmul:
         tup = cast(ir.MakeTuple, expr)
         return [cast(ir.ConstInt, elem).value for elem in tup.elements]
 
+    @pytest.mark.parametrize("scale_dtype", [pl.FP32, pl.INT64, pl.UINT64])
+    def test_fused_batch_store_keeps_fixpipe_operand_on_every_page(self, scale_dtype):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                lhs: pl.Tensor[[2, 16, 32], pl.FP16],
+                rhs: pl.Tensor[[2, 32, 32], pl.FP16],
+                scale: pl.Scalar[scale_dtype],
+                out: pl.InOut[pl.Tensor[[3, 16, 32], pl.FP16]],
+            ) -> pl.Tensor[[3, 16, 32], pl.FP16]:
+                a = pl.tile.load(lhs, [0, 0, 0], [2, 16, 32], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0, 0], [2, 32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.batch_matmul(a, b)
+                out = pl.tile.store(acc, [1, 0, 0], out, pre_quant=scale)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                lhs: pl.Tensor[[2, 16, 32], pl.FP16],
+                rhs: pl.Tensor[[2, 32, 32], pl.FP16],
+                scale: pl.Scalar[scale_dtype],
+                out: pl.InOut[pl.Tensor[[3, 16, 32], pl.FP16]],
+            ) -> pl.Tensor[[3, 16, 32], pl.FP16]:
+                lhs_view = pl.tensor.view(lhs, [32, 32])
+                a = pl.tile.load(lhs_view, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Mat)
+                rhs_view = pl.tensor.view(rhs, [64, 32])
+                b = pl.tile.load(rhs_view, [0, 0], [64, 32], [64, 32], target_memory=pl.Mem.Mat)
+                a0 = pl.tile.slice(a, [16, 32], [0, 0])
+                b0 = pl.tile.slice(b, [32, 32], [0, 0])
+                acc0 = pl.tile.matmul(a0, b0)
+                out0 = pl.tile.store(acc0, [1, 0, 0], out, [1, 16, 32], pre_quant=scale)
+                a1 = pl.tile.slice(a, [16, 32], [16, 0])
+                b1 = pl.tile.slice(b, [32, 32], [32, 0])
+                acc1 = pl.tile.matmul(a1, b1)
+                out1 = pl.tile.store(acc1, [2, 0, 0], out0, [1, 16, 32], pre_quant=scale)
+                return out1
+
+        ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
     def test_batch_matmul_default_load_keeps_whole_fit_path(self):
         """Batch-matmul-only default loads use whole-load slicing in the fit path, staged in Mat.
 
@@ -2151,10 +3441,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 3, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -2241,10 +3530,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 3, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -2287,10 +3575,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 3, 2], pl.FP16],
                 rhs_src: pl.Tensor[[2, 4, 5], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 5], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 5], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs_src, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs_src, out_0)
 
         @pl.program
         class Expected:
@@ -2333,10 +3620,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 3, 2], pl.FP16],
                 rhs_src: pl.Tensor[[2, 4, 5], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 5], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 5], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs_src, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs_src, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -2390,10 +3676,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 64, 128], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -2460,10 +3745,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 64, 128], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -2713,10 +3997,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -2771,10 +4054,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -2815,9 +4097,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 1, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[1, 1, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([1, 1, 16, 64], dtype=pl.FP16)
-                return self.main_incore_0(lhs, rhs, out_0)
+                _result = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         op_names = [call.op.name for call in self._top_level_calls(after_func)]
@@ -2897,9 +4179,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 h: pl.Tensor[[T, K], pl.BF16],
                 w: pl.Tensor[[1, K, N], pl.BF16, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
                 cond: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[1, T, N], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([1, T, N], dtype=pl.FP32)
-                return self.main_incore_0(h, w, cond, out_0)
+                _result = self.main_incore_0(h, w, cond, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         after_func = After.get_function("main_incore_0")
@@ -2984,9 +4266,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
             def main(
                 self,
                 w: pl.Tensor[[1, 128, 64], pl.BF16, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
-            ) -> pl.Tensor[[1, 128, 64], pl.BF16]:
+            ):
                 out_0 = pl.create_tensor([1, 128, 64], dtype=pl.BF16)
-                return self.main_incore_0(w, out_0)
+                _result = self.main_incore_0(w, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         after_func = After.get_function("main_incore_0")
@@ -3087,7 +4369,10 @@ class TestFlattenTileNdTo2DBatchMatmulAcc:
         out: list[ir.Call] = []
 
         def walk(n):
-            if n is None:
+            if isinstance(n, ir.ControlFlowBody):
+                walk(n.stmts)
+                for value in n.yield_values:
+                    walk(value)
                 return
 
             # Expressions
@@ -3123,8 +4408,7 @@ class TestFlattenTileNdTo2DBatchMatmulAcc:
             elif isinstance(n, ir.IfStmt):
                 walk(n.condition)
                 walk(n.then_body)
-                if n.else_body is not None:
-                    walk(n.else_body)
+                walk(n.else_body)
             elif isinstance(n, ir.ScopeStmt):
                 walk(n.body)
 
@@ -4002,10 +5286,9 @@ class TestFlattenTileNdTo2DMatLoadRoundtrip:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 16, 128], pl.FP16]) -> pl.Tensor[[1, 16, 128], pl.FP16]:
+            def main(self, x: pl.Tensor[[1, 16, 128], pl.FP16]):
                 out_0 = pl.create_tensor([1, 16, 128], dtype=pl.FP16)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         # The autouse fixture supplies RoundtripInstrument; this call would
         # raise ``[RoundtripInstrument] Structural equality failed after pass
@@ -4279,10 +5562,9 @@ class TestFlattenTileNdTo2DStandaloneTranspose:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 8, 3], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0: pl.Tensor[[2, 8, 3], pl.FP32] = pl.create_tensor([2, 8, 3], dtype=pl.FP32)
-                y: pl.Tensor[[2, 8, 3], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 8, 3], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(ProgNdTransUnroll)
         after_func = after.get_function("main_incore_0")
@@ -4331,10 +5613,9 @@ class TestFlattenTileNdTo2DStandaloneTranspose:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[3, 8], pl.FP32]) -> pl.Tensor[[8, 3], pl.FP32]:
+            def main(self, x: pl.Tensor[[3, 8], pl.FP32]):
                 out_0: pl.Tensor[[8, 3], pl.FP32] = pl.create_tensor([8, 3], dtype=pl.FP32)
-                y: pl.Tensor[[8, 3], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[8, 3], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(ProgTwoDTransScratch)
         after_func = after.get_function("main_incore_0")
@@ -4429,7 +5710,7 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
         walk(node.body)
 
     def walk_leaf(node) -> None:
-        # AssignStmt / ReturnStmt / YieldStmt / EvalStmt.
+        # assignments, returns, yields and evaluations.
         if isinstance(node, ir.AssignStmt):
             defined.add(node.var.unique_id)
             if isinstance(node.value, ir.Call) and node.value.op.name == _OP_TENSOR_VIEW:
@@ -4443,7 +5724,7 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
                 else:
                     loads.append((node.var, "<expr>"))
             use_expr(node.value)
-        elif isinstance(node, (ir.ReturnStmt, ir.YieldStmt)):
+        elif isinstance(node, ir.ReturnStmt):
             for v in node.value:
                 use_expr(v)
         elif isinstance(node, ir.EvalStmt):
@@ -4452,7 +5733,11 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
     def walk(node) -> None:
         if node is None:
             return
-        if isinstance(node, ir.SeqStmts):
+        if isinstance(node, ir.ControlFlowBody):
+            walk(node.stmts)
+            for value in node.yield_values:
+                use_expr(value)
+        elif isinstance(node, ir.SeqStmts):
             for s in node.stmts:
                 walk(s)
         elif isinstance(node, ir.ScopeStmt):
@@ -4523,10 +5808,10 @@ class TestFlattenTileNdTo2DSharedBatchMatmulOperand:
                 x: pl.Tensor[[1, 16, 128], pl.INT8],
                 w1: pl.Tensor[[1, 64, 128], pl.INT8],
                 w3: pl.Tensor[[1, 64, 128], pl.INT8],
-            ) -> tuple[pl.Tensor[[1, 16, 64], pl.INT32], pl.Tensor[[1, 16, 64], pl.INT32]]:
+            ):
                 gate__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
                 up__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                return self.main_incore_0(x, w1, w3, gate__out, up__out)
+                _result = self.main_incore_0(x, w1, w3, gate__out, up__out)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -4593,9 +5878,9 @@ class TestFlattenTileNdTo2DSharedBatchMatmulOperand:
                 self,
                 x: pl.Tensor[[1, 16, 128], pl.INT8],
                 w1: pl.Tensor[[1, 64, 128], pl.INT8],
-            ) -> pl.Tensor[[1, 16, 64], pl.INT32]:
+            ):
                 gate__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                return self.main_incore_0(x, w1, gate__out)
+                _result = self.main_incore_0(x, w1, gate__out)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -4666,10 +5951,9 @@ class TestFlattenTileNdTo2DSpans:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -4722,10 +6006,9 @@ class TestFlattenTileNdTo2DSpans:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -4794,10 +6077,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -4871,10 +6153,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -4950,10 +6231,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         # Expected line comes from the pre-pass IR, so it is not derived from the
         # pass output it is checking.
