@@ -338,19 +338,12 @@ def _without_ptoas(planners, reason_key):
 
 def _bias_case(kernel, name, planner, pid, m, k, n, seed):
     """``a @ b + bias`` with bf16 operands and an fp32 row bias."""
-
-    def _draw_bias_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(seed)
-        return (
-            torch.randn((m, k), dtype=torch.bfloat16, generator=gen),
-            torch.randn((k, n), dtype=torch.bfloat16, generator=gen),
-            torch.randn((1, n), dtype=torch.float32, generator=gen),
-        )
-
     return st.case(
         kernel,
         inputs={
-            ("a", "b", "bias"): _draw_bias_operands,
+            "a": st.randn((m, k), torch.bfloat16, seed=seed),
+            "b": st.randn((k, n), torch.bfloat16, seed=seed + 1),
+            "bias": st.randn((1, n), torch.float32, seed=seed + 2),
             "out": st.zeros((m, n), torch.float32),
         },
         name=f"{name}_{pid}",
@@ -361,18 +354,11 @@ def _bias_case(kernel, name, planner, pid, m, k, n, seed):
 
 def _int_acc_case(kernel, name, planner, pid, m, k, n, seed):
     """INT8 x INT8 -> INT32 split-K. Integer accumulation is exact, so rtol=atol=0."""
-
-    def _draw_int_operands() -> tuple[torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(seed)
-        return (
-            torch.randint(-3, 4, (m, k), dtype=torch.int8, generator=gen),
-            torch.randint(-3, 4, (k, n), dtype=torch.int8, generator=gen),
-        )
-
     return st.case(
         kernel,
         inputs={
-            ("a", "b"): _draw_int_operands,
+            "a": st.randint(-3, 4, (m, k), torch.int8, seed=seed),
+            "b": st.randint(-3, 4, (k, n), torch.int8, seed=seed + 1),
             "c": st.zeros((m, n), torch.int32),
         },
         name=f"{name}_{pid}",
@@ -385,14 +371,6 @@ def _int_acc_case(kernel, name, planner, pid, m, k, n, seed):
 def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
     """``(a @ b) @ e`` with a bf16 on-chip intermediate (FIXPIPE downcast)."""
 
-    def _draw_chained_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(0)
-        return (
-            torch.randn((m, k), dtype=torch.bfloat16, generator=gen),
-            torch.randn((k, n), dtype=torch.bfloat16, generator=gen),
-            torch.randn((n, out_n), dtype=torch.bfloat16, generator=gen),
-        )
-
     def golden(t):
         c_bf16 = (t["a"].float() @ t["b"].float()).to(torch.bfloat16).float()  # FIXPIPE downcast
         return c_bf16 @ t["e"].float()
@@ -400,10 +378,9 @@ def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
     return st.case(
         kernel,
         inputs={
-            "a": st.tensor((m, k), torch.bfloat16),
-            "b": st.tensor((k, n), torch.bfloat16),
-            "e": st.tensor((n, out_n), torch.bfloat16),
-            ("a", "b", "e"): _draw_chained_operands,
+            "a": st.randn((m, k), torch.bfloat16, seed=0),
+            "b": st.randn((k, n), torch.bfloat16, seed=1),
+            "e": st.randn((n, out_n), torch.bfloat16, seed=2),
             "out": st.zeros((m, out_n), torch.float32),
         },
         name=f"{name}_{pid}",
@@ -414,20 +391,11 @@ def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
 
 def _ddr_case(kernel, planner, pid, k):
     """``a @ b`` -> ``[256, 256]`` fp32 stored straight to DDR."""
-
-    def _draw_ddr_operands() -> tuple[torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(0)
-        return (
-            torch.randn((256, k), dtype=torch.float32, generator=gen),
-            torch.randn((k, 256), dtype=torch.float32, generator=gen),
-        )
-
     return st.case(
         kernel,
         inputs={
-            "a": st.tensor((256, k), torch.float32),
-            "b": st.tensor((k, 256), torch.float32),
-            ("a", "b"): _draw_ddr_operands,
+            "a": st.randn((256, k), torch.float32, seed=0),
+            "b": st.randn((k, 256), torch.float32, seed=1),
             "out": st.zeros((256, 256), torch.float32),
         },
         name=f"{kernel.__name__}_ddr_{pid}",
@@ -439,19 +407,12 @@ def _ddr_case(kernel, planner, pid, k):
 
 def _int_bias_case(planner, pid):
     """A2/A3 applies INT32 bias once across an INT8 M/N+K tiled GEMM. Exact."""
-
-    def _draw_int_bias_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(10)
-        return (
-            torch.randint(-3, 4, (_BIAS_INT_M, _BIAS_INT_K), dtype=torch.int8, generator=gen),
-            torch.randint(-3, 4, (_BIAS_INT_K, _BIAS_INT_N), dtype=torch.int8, generator=gen),
-            torch.randint(-20, 21, (1, _BIAS_INT_N), dtype=torch.int32, generator=gen),
-        )
-
     return st.case(
         matmul_bias_a2a3_int_direct,
         inputs={
-            ("a", "b", "bias"): _draw_int_bias_operands,
+            "a": st.randint(-3, 4, (_BIAS_INT_M, _BIAS_INT_K), torch.int8, seed=10),
+            "b": st.randint(-3, 4, (_BIAS_INT_K, _BIAS_INT_N), torch.int8, seed=11),
+            "bias": st.randint(-20, 21, (1, _BIAS_INT_N), torch.int32, seed=12),
             "out": st.zeros((_BIAS_INT_M, _BIAS_INT_N), torch.int32),
         },
         name=f"matmul_bias_a2a3_int_direct_{pid}",
@@ -464,15 +425,6 @@ def _int_bias_case(planner, pid):
 def _bias_scratch_case(planner, pid):
     """A biased producer tiled into Mat scratch for its sole matmul consumer."""
 
-    def _draw_scratch_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(12)
-        return (
-            torch.randn((_BIAS_SCRATCH_M, _BIAS_SCRATCH_K), dtype=torch.bfloat16, generator=gen),
-            torch.randn((_BIAS_SCRATCH_K, _BIAS_SCRATCH_N), dtype=torch.bfloat16, generator=gen),
-            torch.randn((1, _BIAS_SCRATCH_N), dtype=torch.float32, generator=gen),
-            torch.randn((_BIAS_SCRATCH_N, _BIAS_SCRATCH_OUT_N), dtype=torch.bfloat16, generator=gen),
-        )
-
     def golden(t):
         intermediate = (t["a"].float() @ t["b"].float() + t["bias"]).to(torch.bfloat16).float()
         return intermediate @ t["e"].float()
@@ -480,7 +432,10 @@ def _bias_scratch_case(planner, pid):
     return st.case(
         matmul_bias_mn_k_scratch,
         inputs={
-            ("a", "b", "bias", "e"): _draw_scratch_operands,
+            "a": st.randn((_BIAS_SCRATCH_M, _BIAS_SCRATCH_K), torch.bfloat16, seed=12),
+            "b": st.randn((_BIAS_SCRATCH_K, _BIAS_SCRATCH_N), torch.bfloat16, seed=13),
+            "bias": st.randn((1, _BIAS_SCRATCH_N), torch.float32, seed=14),
+            "e": st.randn((_BIAS_SCRATCH_N, _BIAS_SCRATCH_OUT_N), torch.bfloat16, seed=15),
             "out": st.zeros((_BIAS_SCRATCH_M, _BIAS_SCRATCH_OUT_N), torch.float32),
         },
         name=f"matmul_bias_mn_k_scratch_{pid}",

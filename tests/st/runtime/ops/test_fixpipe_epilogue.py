@@ -347,21 +347,13 @@ def _int_score(k: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     return k.int() @ q.int().t()
 
 
-def _draw_gm_kq(seed: int, low: int, high: int) -> tuple[torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(seed)
-    k = torch.randint(low, high, (M, K), dtype=torch.int8, generator=gen)
-    q = torch.randint(low, high, (N, K), dtype=torch.int8, generator=gen)
-    return k, q
-
-
 def _gm_case(kernel, name, scale, *, relu, low=-4, high=5, seed=0, **kwargs):
     """Acc->GM: the dequantized score lands straight in an FP16 tensor."""
     return st.case(
         kernel,
         inputs={
-            "k": st.zeros((M, K), torch.int8),
-            "q": st.zeros((N, K), torch.int8),
-            ("k", "q"): lambda s=seed, lo=low, hi=high: _draw_gm_kq(s, lo, hi),
+            "k": st.randint(low, high, (M, K), torch.int8, seed=seed),
+            "q": st.randint(low, high, (N, K), torch.int8, seed=seed + 1),
             "out": st.zeros((M, N), torch.float16),
         },
         name=name,
@@ -370,14 +362,6 @@ def _gm_case(kernel, name, scale, *, relu, low=-4, high=5, seed=0, **kwargs):
         ),
         **kwargs,
     )
-
-
-def _draw_relu_abe() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.bfloat16, generator=gen)
-    b = torch.randn(K, N, dtype=torch.bfloat16, generator=gen)
-    e = torch.randn(N, H, dtype=torch.bfloat16, generator=gen)
-    return a, b, e
 
 
 def _relu_only_case(kernel, name, **kwargs):
@@ -393,24 +377,15 @@ def _relu_only_case(kernel, name, **kwargs):
     return st.case(
         kernel,
         inputs={
-            "a": st.zeros((M, K), torch.bfloat16),
-            "b": st.zeros((K, N), torch.bfloat16),
-            "e": st.zeros((N, H), torch.bfloat16),
-            ("a", "b", "e"): _draw_relu_abe,
+            "a": st.randn((M, K), torch.bfloat16, seed=0),
+            "b": st.randn((K, N), torch.bfloat16, seed=1),
+            "e": st.randn((N, H), torch.bfloat16, seed=2),
             "out": st.zeros((M, H), torch.float32),
         },
         name=name,
         golden=golden,
         **kwargs,
     )
-
-
-def _draw_scaled_mat_kqw() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(0)
-    k = torch.randint(-4, 5, (M, K), dtype=torch.int8, generator=gen)
-    q = torch.randint(-4, 5, (N, K), dtype=torch.int8, generator=gen)
-    w = torch.randn(N, H, dtype=torch.float16, generator=gen)
-    return k, q, w
 
 
 def _scaled_mat_case(kernel, name, **kwargs):
@@ -423,10 +398,9 @@ def _scaled_mat_case(kernel, name, **kwargs):
     return st.case(
         kernel,
         inputs={
-            "k": st.zeros((M, K), torch.int8),
-            "q": st.zeros((N, K), torch.int8),
-            "w": st.zeros((N, H), torch.float16),
-            ("k", "q", "w"): _draw_scaled_mat_kqw,
+            "k": st.randint(-4, 5, (M, K), torch.int8, seed=0),
+            "q": st.randint(-4, 5, (N, K), torch.int8, seed=1),
+            "w": st.randn((N, H), torch.float16, seed=2),
             "out": st.zeros((M, H), torch.float32),
         },
         name=name,
@@ -1023,13 +997,6 @@ def runtime_scale_to_gm(a: pl.Tensor, b: pl.Tensor, control: pl.Tensor, out: pl.
     return out
 
 
-def _draw_runtime_store_ab(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    generator = torch.Generator().manual_seed(47)
-    a = torch.randint(-4, 5, (32, 64), dtype=torch.int8, generator=generator).to(dtype)
-    b = torch.randint(-4, 5, (64, 32), dtype=torch.int8, generator=generator).to(dtype)
-    return a, b
-
-
 def _runtime_store_case(*, fp32: bool, packed: bool):
     dtype = torch.bfloat16 if fp32 else torch.int8
     ctrl_dtype = torch.int64 if packed else torch.float32
@@ -1037,9 +1004,8 @@ def _runtime_store_case(*, fp32: bool, packed: bool):
     return st.case(
         runtime_scale_to_gm,
         inputs={
-            "a": st.zeros((32, 64), dtype),
-            "b": st.zeros((64, 32), dtype),
-            ("a", "b"): lambda dt=dtype: _draw_runtime_store_ab(dt),
+            "a": st.randint(-4, 5, (32, 64), dtype, seed=47),
+            "b": st.randint(-4, 5, (64, 32), dtype, seed=48),
             "control": st.tensor(
                 (1,),
                 ctrl_dtype,
@@ -1082,12 +1048,6 @@ def _batched_scaled_store_case(accumulate, packed):
             out = pl.tile.store(acc, [1, 0, 0], out, pre_quant=scale)
         return out
 
-    def _draw_batched_ab() -> tuple[torch.Tensor, torch.Tensor]:
-        rng = torch.Generator().manual_seed(17)
-        a = torch.randint(-3, 4, (2, 16, 32), generator=rng).half()
-        b = torch.randint(-3, 4, (2, 32, 32), generator=rng).half()
-        return a, b
-
     def _golden(tensors):
         expected = torch.full((3, 16, 32), -17, dtype=torch.float16)
         expected[1:] = (
@@ -1099,9 +1059,8 @@ def _batched_scaled_store_case(accumulate, packed):
     return st.case(
         batched_store,
         inputs={
-            "lhs": st.zeros((2, 16, 32), torch.float16),
-            "rhs": st.zeros((2, 32, 32), torch.float16),
-            ("lhs", "rhs"): _draw_batched_ab,
+            "lhs": st.randint(-3, 4, (2, 16, 32), torch.float16, seed=17),
+            "rhs": st.randint(-3, 4, (2, 32, 32), torch.float16, seed=18),
             "control": st.tensor(
                 (1,),
                 ctrl_dtype,
@@ -1144,10 +1103,7 @@ def quantized_atomic_stores(
     return scalar_out, channel_out
 
 
-def _make_atomic_store_tensors(src_dtype: torch.dtype, dst_dtype: torch.dtype):
-    generator = torch.Generator().manual_seed(17)
-    a = torch.randint(-4, 5, (32, 64), generator=generator, dtype=torch.int8).to(src_dtype)
-    b = torch.randint(-4, 5, (64, 32), generator=generator, dtype=torch.int8).to(src_dtype)
+def _atomic_store_factors(dst_dtype: torch.dtype):
     scalar = torch.tensor([0.25])
     channels = ((torch.arange(32) % 4 + 1).float() / 8).reshape(1, 32)
     if dst_dtype == torch.float32:
@@ -1158,12 +1114,12 @@ def _make_atomic_store_tensors(src_dtype: torch.dtype, dst_dtype: torch.dtype):
     if dst_dtype == torch.int8:
         words |= 1 << 46
         previous = torch.tensor([127, -128], dtype=dst_dtype).repeat(32, 16)
-    return a, b, scalar, channels, words, previous
+    return scalar, channels, words, previous
 
 
 def _quantized_atomic_store_case(src_dtype, dst_dtype):
     def _golden(tensors):
-        _, _, scalar, channels, _, previous = _make_atomic_store_tensors(src_dtype, dst_dtype)
+        scalar, channels, _, previous = _atomic_store_factors(dst_dtype)
         acc = tensors["a"].float() @ tensors["b"].float()
 
         def converted_sum(factor):
@@ -1175,20 +1131,19 @@ def _quantized_atomic_store_case(src_dtype, dst_dtype):
 
         return {"scalar_out": converted_sum(scalar), "channel_out": converted_sum(channels)}
 
-    def _joint_atomic_inputs():
-        a, b, scalar, _, words, previous = _make_atomic_store_tensors(src_dtype, dst_dtype)
-        return a, b, scalar, words, previous.clone(), previous.clone()
-
     return st.case(
         quantized_atomic_stores,
         inputs={
-            "a": st.zeros((32, 64), src_dtype),
-            "b": st.zeros((64, 32), src_dtype),
-            "scale": st.zeros((1,), torch.float32),
-            "words": st.zeros((1, 32), torch.int64),
-            "scalar_out": st.zeros((32, 32), dst_dtype),
-            "channel_out": st.zeros((32, 32), dst_dtype),
-            ("a", "b", "scale", "words", "scalar_out", "channel_out"): _joint_atomic_inputs,
+            "a": st.randint(-4, 5, (32, 64), src_dtype, seed=17),
+            "b": st.randint(-4, 5, (64, 32), src_dtype, seed=18),
+            "scale": st.tensor((1,), torch.float32, init=lambda dt=dst_dtype: _atomic_store_factors(dt)[0]),
+            "words": st.tensor((1, 32), torch.int64, init=lambda dt=dst_dtype: _atomic_store_factors(dt)[2]),
+            "scalar_out": st.tensor(
+                (32, 32), dst_dtype, init=lambda dt=dst_dtype: _atomic_store_factors(dt)[3]
+            ),
+            "channel_out": st.tensor(
+                (32, 32), dst_dtype, init=lambda dt=dst_dtype: _atomic_store_factors(dt)[3]
+            ),
         },
         golden=_golden,
         rtol=0,
@@ -1280,64 +1235,73 @@ def extract_channel_words(
     return out
 
 
-def _make_extract_channel_words_data(source: torch.dtype, target: torch.dtype):
-    generator = torch.Generator().manual_seed(220)
-    column = torch.arange(64).reshape(1, 64)
-    if target == torch.int16:
-        # The resulting INT16 bit patterns are finite, normal half values.
-        lhs = torch.full((32, 64), 16, dtype=source)
-        rhs = (32 + column % 17).expand(64, 64).to(source).contiguous()
-        shift = (column // 3) % 3
-        words = shift << 32
-        raw = torch.bitwise_right_shift(lhs.int() @ rhs.int(), shift + 1).to(torch.int16)
-        identity = torch.eye(32, dtype=torch.float16)
-        expected = raw.view(torch.float16).float()
-    else:
-        lhs = torch.randint(-5, 6, (32, 64), generator=generator).to(source)
-        rhs = torch.randint(-5, 6, (64, 64), generator=generator).to(source)
-        factor = (column % 7 + 1).float() / 16
-        factor[:, ::3] *= -1
-        offset = column % 13 + (128 if target == torch.uint8 else 0)
-        words = factor.view(torch.int32).long() & 0xFFFFFFFF | (offset << 37)
-        if target == torch.int8:
-            words |= 1 << 46
-        lo, hi = (-128, 127) if target == torch.int8 else (0, 255)
-        # FIXPIPE rounds the scaled accumulator before adding the integer offset.
-        scaled = (lhs.float() @ rhs.float()) * factor
-        raw = (scaled.round() + offset).clamp(lo, hi).to(target)
-        identity = torch.eye(32, dtype=torch.int8)
-        expected = raw.view(torch.int8).int()
-    return lhs, rhs, words, identity, expected[16:32, 16:48].contiguous()
-
-
 def _extract_channel_words_case(source, target):
     if target == torch.int16:
         read_type = pl.FP16
         dst_type = pl.INT16
         ident_dtype = torch.float16
         out_dtype = torch.float32
+        lhs_desc = st.full((32, 64), 16, source)
+        rhs_desc = st.tensor(
+            (64, 64),
+            source,
+            init=lambda s=source: (
+                (32 + torch.arange(64).reshape(1, 64) % 17).expand(64, 64).to(s).contiguous()
+            ),
+        )
     else:
         read_type = pl.INT8
         dst_type = pl.INT8 if target == torch.int8 else pl.UINT8
         ident_dtype = torch.int8
         out_dtype = torch.int32
+        lhs_desc = st.randint(-5, 6, (32, 64), source, seed=220)
+        rhs_desc = st.randint(-5, 6, (64, 64), source, seed=221)
+
+    def _make_controls() -> torch.Tensor:
+        column = torch.arange(64).reshape(1, 64)
+        if target == torch.int16:
+            return (column // 3) % 3 << 32
+        factor = (column % 7 + 1).float() / 16
+        factor[:, ::3] *= -1
+        offset = column % 13 + (128 if target == torch.uint8 else 0)
+        words = factor.view(torch.int32).long() & 0xFFFFFFFF | (offset << 37)
+        if target == torch.int8:
+            words |= 1 << 46
+        return words
+
+    def _golden(tensors):
+        column = torch.arange(64).reshape(1, 64)
+        if target == torch.int16:
+            shift = (column // 3) % 3
+            raw = torch.bitwise_right_shift(tensors["lhs"].int() @ tensors["rhs"].int(), shift + 1).to(
+                torch.int16
+            )
+            expected = raw.view(torch.float16).float()
+        else:
+            factor = (column % 7 + 1).float() / 16
+            factor[:, ::3] *= -1
+            offset = column % 13 + (128 if target == torch.uint8 else 0)
+            lo, hi = (-128, 127) if target == torch.int8 else (0, 255)
+            # FIXPIPE rounds the scaled accumulator before adding the integer offset.
+            scaled = (tensors["lhs"].float() @ tensors["rhs"].float()) * factor
+            raw = (scaled.round() + offset).clamp(lo, hi).to(target)
+            expected = raw.view(torch.int8).int()
+        return expected[16:32, 16:48].contiguous()
+
     return st.case(
         extract_channel_words,
         inputs={
-            "lhs": st.zeros((32, 64), source),
-            "rhs": st.zeros((64, 64), source),
-            "controls": st.zeros((1, 64), torch.int64),
-            "identity": st.zeros((32, 32), ident_dtype),
-            ("lhs", "rhs", "controls", "identity"): lambda s=source, t=target: (
-                _make_extract_channel_words_data(s, t)[:4]
-            ),
+            "lhs": lhs_desc,
+            "rhs": rhs_desc,
+            "controls": st.tensor((1, 64), torch.int64, init=_make_controls),
+            "identity": st.tensor((32, 32), ident_dtype, init=lambda dt=ident_dtype: torch.eye(32, dtype=dt)),
             "out": st.zeros((16, 32), out_dtype),
             "dtype": dst_type,
             "read_dtype": read_type,
             "alias_result": dst_type != read_type,
         },
         name=f"extract_channel_words_{source}_{target}",
-        golden=lambda _, s=source, t=target: _make_extract_channel_words_data(s, t)[4],
+        golden=_golden,
         atol=0,
         rtol=0,
     )
@@ -1354,14 +1318,6 @@ def test_910_extract_channel_words(case_run):
     case_run.assert_passed()
 
 
-def _draw_scaled_extract_kqw() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(0)
-    k = torch.randint(-4, 5, (M, K), dtype=torch.int8, generator=gen)
-    q = torch.randint(-4, 5, (N, K), dtype=torch.int8, generator=gen)
-    w = torch.randn(N // 2, H, dtype=torch.float16, generator=gen)
-    return k, q, w
-
-
 def _scaled_extract_case(*, packed: bool):
     def golden(tensors):
         window = _int_score(tensors["k"], tensors["q"])[16 : 16 + M // 2, 32 : 32 + N // 2]
@@ -1371,10 +1327,9 @@ def _scaled_extract_case(*, packed: bool):
     return st.case(
         score_dequant_relu_extract_window,
         inputs={
-            "k": st.zeros((M, K), torch.int8),
-            "q": st.zeros((N, K), torch.int8),
-            "w": st.zeros((N // 2, H), torch.float16),
-            ("k", "q", "w"): _draw_scaled_extract_kqw,
+            "k": st.randint(-4, 5, (M, K), torch.int8, seed=0),
+            "q": st.randint(-4, 5, (N, K), torch.int8, seed=1),
+            "w": st.randn((N // 2, H), torch.float16, seed=2),
             "coefficient": st.tensor(
                 (1,),
                 coeff_dtype,

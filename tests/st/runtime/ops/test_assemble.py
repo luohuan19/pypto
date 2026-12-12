@@ -32,12 +32,6 @@ from harness import st
 _SLICE_SIM_BUG = "Sim bug: Vec->Vec assemble with pl.slice produces wrong output (496/1024 mismatch)"
 
 
-def _seeded_rand_tensors(*shapes: tuple[int, int]) -> tuple[torch.Tensor, ...]:
-    """Draw uniform ``[0, 1)`` FP32 tensors sequentially from one seed-0 generator."""
-    gen = torch.Generator().manual_seed(0)
-    return tuple(torch.rand(s, dtype=torch.float32, generator=gen) for s in shapes)
-
-
 def _left_half_case(kernel, name, **kwargs):
     """``src`` (32x16) assembled into the left half of a 32x32 ``x``."""
 
@@ -49,9 +43,8 @@ def _left_half_case(kernel, name, **kwargs):
     return st.case(
         kernel,
         inputs={
-            "x": st.tensor((32, 32), torch.float32),
-            "src": st.tensor((32, 16), torch.float32),
-            ("x", "src"): lambda: _seeded_rand_tensors((32, 32), (32, 16)),
+            "x": st.rand((32, 32), torch.float32, seed=0),
+            "src": st.rand((32, 16), torch.float32, seed=1),
             "y": st.zeros((32, 32), torch.float32),
         },
         name=name,
@@ -71,10 +64,9 @@ def _acc_mat_case():
     return st.case(
         tile_assemble_acc_mat,
         inputs={
-            "x": st.tensor((32, 32), torch.float32),
-            "a": st.tensor((32, 16), torch.float32),
-            "b": st.tensor((16, 16), torch.float32),
-            ("x", "a", "b"): lambda: _seeded_rand_tensors((32, 32), (32, 16), (16, 16)),
+            "x": st.rand((32, 32), torch.float32, seed=0),
+            "a": st.rand((32, 16), torch.float32, seed=1),
+            "b": st.rand((16, 16), torch.float32, seed=2),
             "y": st.zeros((32, 32), torch.float32),
         },
         name="assemble_acc_mat",
@@ -96,9 +88,8 @@ def _loop_col_broadcast_case():
     return st.case(
         tile_assemble_loop_col_broadcast,
         inputs={
-            "x": st.tensor((32, 32), torch.float32),
-            "src": st.tensor((32, 8), torch.float32),
-            ("x", "src"): lambda: _seeded_rand_tensors((32, 32), (32, 8)),
+            "x": st.rand((32, 32), torch.float32, seed=0),
+            "src": st.rand((32, 8), torch.float32, seed=1),
             "y": st.zeros((32, 32), torch.float32),
         },
         name="assemble_loop_col_broadcast",
@@ -119,9 +110,8 @@ def _double_loop_broadcast_case():
     return st.case(
         tile_assemble_double_loop_broadcast,
         inputs={
-            "x": st.tensor((32, 32), torch.float32),
-            "src": st.tensor((16, 16), torch.float32),
-            ("x", "src"): lambda: _seeded_rand_tensors((32, 32), (16, 16)),
+            "x": st.rand((32, 32), torch.float32, seed=0),
+            "src": st.rand((16, 16), torch.float32, seed=1),
             "y": st.zeros((32, 32), torch.float32),
         },
         name="assemble_double_loop_broadcast",

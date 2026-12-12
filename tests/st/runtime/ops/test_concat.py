@@ -15,15 +15,6 @@ from examples.basics.concat import tile_concat_32x32
 from harness import st
 
 
-def _seeded_ab() -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw ``a`` then ``b`` sequentially from one seed-0 generator."""
-    gen = torch.Generator().manual_seed(0)
-    return (
-        torch.randn(32, 16, dtype=torch.float32, generator=gen),
-        torch.randn(32, 16, dtype=torch.float32, generator=gen),
-    )
-
-
 def _concat_case():
     """Tile concatenation: 32x16 + 32x16 -> 32x32.
 
@@ -35,9 +26,8 @@ def _concat_case():
     return st.case(
         tile_concat_32x32,
         inputs={
-            "a": st.tensor((32, 16), torch.float32),
-            "b": st.tensor((32, 16), torch.float32),
-            ("a", "b"): _seeded_ab,
+            "a": st.randn((32, 16), torch.float32, seed=0),
+            "b": st.randn((32, 16), torch.float32, seed=1),
             "c": st.zeros((32, 32), torch.float32),
         },
         name="tile_concat_32x32",

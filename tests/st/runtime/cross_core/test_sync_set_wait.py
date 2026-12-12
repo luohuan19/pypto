@@ -211,14 +211,6 @@ def _odd_shape_case():
     is an unchecked GM staging output marked NaN (don't-care) in the golden.
     """
 
-    def _draw_odd_shape() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(0)
-        return (
-            torch.randn((ROWS, K), dtype=torch.float32, generator=gen),
-            torch.randn((ROWS, K), dtype=torch.float32, generator=gen),
-            torch.randn((K, N), dtype=torch.float32, generator=gen),
-        )
-
     def golden(tensors):
         expected = torch.zeros_like(tensors["output"])
         expected[:ROWS] = torch.matmul(tensors["a"] + tensors["b"], tensors["weight"])
@@ -227,7 +219,9 @@ def _odd_shape_case():
     return st.case(
         sync_set_wait_odd_shape,
         inputs={
-            ("a", "b", "weight"): _draw_odd_shape,
+            "a": st.randn((ROWS, K), torch.float32, seed=0),
+            "b": st.randn((ROWS, K), torch.float32, seed=1),
+            "weight": st.randn((K, N), torch.float32, seed=2),
             "ffts_workspace": st.zeros((FFTS_WORKSPACE_ELEMENTS,), torch.int64),
             "transfer": st.zeros((CUBE_PHYSICAL_ROWS, K), torch.float32),
             "output": st.zeros((CUBE_PHYSICAL_ROWS, N), torch.float32),
@@ -242,13 +236,6 @@ def _odd_shape_case():
 def _odd_last_axis_case():
     """Synchronize explicit 127/128-column AIV shards before AIC consumes them."""
 
-    def _draw_odd_last_axis() -> tuple[torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(1)
-        return (
-            torch.randn((LR_ROWS, LR_COLS), dtype=torch.float16, generator=gen),
-            torch.randn((LR_CUBE_COLS, LR_OUTPUT_COLS), dtype=torch.float16, generator=gen),
-        )
-
     def golden(tensors):
         expected = torch.full_like(tensors["output"], float("nan"))
         expected[:LR_ROWS] = torch.matmul(
@@ -259,7 +246,8 @@ def _odd_last_axis_case():
     return st.case(
         sync_set_wait_odd_last_axis,
         inputs={
-            ("input_tensor", "weight"): _draw_odd_last_axis,
+            "input_tensor": st.randn((LR_ROWS, LR_COLS), torch.float16, seed=1),
+            "weight": st.randn((LR_CUBE_COLS, LR_OUTPUT_COLS), torch.float16, seed=2),
             "ffts_workspace": st.zeros((FFTS_WORKSPACE_ELEMENTS,), torch.int64),
             # Keep transfer padding non-zero (ones) to expose accidental inclusion of
             # transfer column 255 in the logical K=255 contraction.

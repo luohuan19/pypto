@@ -102,16 +102,20 @@ def _conv_case(causal: bool, padding: int = 1, future_impulse: bool = False, rep
     padded_reduction = (reduction + 15) // 16 * 16
     out_channels = 16
 
-    def _make_conv_pair() -> tuple[torch.Tensor, torch.Tensor]:
+    def _make_conv_src() -> torch.Tensor:
         generator = torch.Generator().manual_seed(2665)
         src = (torch.randn(shape, generator=generator) * 0.25).half()
         if future_impulse:
             src.zero_()
             src[:, :, -1] = torch.randn((batches, channels, height, width), generator=generator).half()
+        return src.flatten().contiguous()
+
+    def _make_conv_weight() -> torch.Tensor:
+        generator = torch.Generator().manual_seed(2666)
         weights = (torch.randn((out_channels, reduction), generator=generator) * 0.25).half()
         packed_weight = torch.zeros((out_channels, padded_reduction), dtype=torch.float16)
         packed_weight[:, :reduction] = weights
-        return src.flatten().contiguous(), packed_weight
+        return packed_weight
 
     def golden(tensors):
         image = tensors["src"].reshape(shape).float()
@@ -147,9 +151,8 @@ def _conv_case(causal: bool, padding: int = 1, future_impulse: bool = False, rep
     return st.case(
         _conv_kernel(shape, kernel_depth, stride, padding, replicate_past),
         inputs={
-            "src": st.tensor((num_src,), torch.float16),
-            "weight": st.tensor((out_channels, padded_reduction), torch.float16),
-            ("src", "weight"): _make_conv_pair,
+            "src": st.tensor((num_src,), torch.float16, init=_make_conv_src),
+            "weight": st.tensor((out_channels, padded_reduction), torch.float16, init=_make_conv_weight),
             "patches": st.zeros((padded_reduction, padded_positions), torch.float16),
             "out": st.zeros((out_channels, padded_positions), torch.float32),
         },
@@ -228,11 +231,15 @@ def _grid_kernel(align_corners: bool, border: bool):
 
 
 def _grid_case(align_corners: bool, padding_mode: str):
-    def _make_grid_pair() -> tuple[torch.Tensor, torch.Tensor]:
+    def _make_grid_src() -> torch.Tensor:
         generator = torch.Generator().manual_seed(2665)
         image = torch.randn((2, 2, 5, 7), generator=generator)
         # Distinct rows and images expose aliases from incorrectly flattened coordinates.
         image += torch.arange(20, dtype=torch.float32).reshape(2, 2, 5, 1)
+        return image.flatten().contiguous()
+
+    def _make_grid_coords() -> torch.Tensor:
+        generator = torch.Generator().manual_seed(2666)
         grid = torch.rand((2, 4, 8, 2), generator=generator) * 3.0 - 1.5
         boundary_points = torch.tensor(
             [
@@ -256,7 +263,7 @@ def _grid_case(align_corners: bool, padding_mode: str):
             dtype=torch.float32,
         )
         grid.reshape(2, 32, 2)[:, :16] = boundary_points
-        return image.flatten().contiguous(), grid.reshape(2, 32, 2).transpose(1, 2).contiguous()
+        return grid.reshape(2, 32, 2).transpose(1, 2).contiguous()
 
     def golden(tensors):
         original_grid = tensors["grid"].transpose(1, 2).reshape(2, 4, 8, 2)
@@ -272,9 +279,8 @@ def _grid_case(align_corners: bool, padding_mode: str):
     return st.case(
         _grid_kernel(align_corners, padding_mode == "border"),
         inputs={
-            "src": st.tensor((2 * 2 * 5 * 7,), torch.float32),
-            "grid": st.tensor((2, 2, 32), torch.float32),
-            ("src", "grid"): _make_grid_pair,
+            "src": st.tensor((2 * 2 * 5 * 7,), torch.float32, init=_make_grid_src),
+            "grid": st.tensor((2, 2, 32), torch.float32, init=_make_grid_coords),
             "out": st.zeros((2, 2, 32), torch.float32),
         },
         name=f"grid_sample_bilinear_{padding_mode}_align{align_corners}",

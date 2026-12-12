@@ -26,14 +26,6 @@ EPS = 1e-5
 def _layer_norm_case():
     """LayerNorm with 32x64 input: normalize across hidden dim, then scale and shift."""
 
-    def _seeded_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        gen = torch.Generator().manual_seed(0)
-        return (
-            torch.randn((32, HIDDEN_SIZE), dtype=torch.float32, generator=gen),
-            torch.randn((1, HIDDEN_SIZE), dtype=torch.float32, generator=gen),
-            torch.randn((1, HIDDEN_SIZE), dtype=torch.float32, generator=gen),
-        )
-
     def golden(t):
         x, gamma, beta = t["x"], t["gamma"], t["beta"]
         mean = x.sum(dim=-1, keepdim=True) / HIDDEN_SIZE
@@ -45,10 +37,9 @@ def _layer_norm_case():
     return st.case(
         layer_norm,
         inputs={
-            "x": st.tensor((32, HIDDEN_SIZE), torch.float32),
-            "gamma": st.tensor((1, HIDDEN_SIZE), torch.float32),
-            "beta": st.tensor((1, HIDDEN_SIZE), torch.float32),
-            ("x", "gamma", "beta"): _seeded_inputs,
+            "x": st.randn((32, HIDDEN_SIZE), torch.float32, seed=0),
+            "gamma": st.randn((1, HIDDEN_SIZE), torch.float32, seed=1),
+            "beta": st.randn((1, HIDDEN_SIZE), torch.float32, seed=2),
             "output": st.zeros((32, HIDDEN_SIZE), torch.float32),
         },
         name="layer_norm_core",

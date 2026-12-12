@@ -108,15 +108,14 @@ def _program(dtype, relu):
     return main
 
 
-def _inputs():
+def _make_tie_inputs() -> dict[str, torch.Tensor]:
     # Independent FP32 golden: observe conversion ties and keep the original Acc.
     a = torch.zeros(64, 128, dtype=torch.bfloat16)
     a[:, :2] = 1
     b = torch.zeros(128, 128, dtype=torch.bfloat16)
     b[0] = torch.tensor([1.0, 1.0078125, -1.0, -1.0078125] * 32).to(torch.bfloat16)
     b[1] = torch.tensor([2**-8, 2**-11, -(2**-8), -(2**-11)] * 32).to(torch.bfloat16)
-    raw = a.float() @ b.float()
-    return a, b, raw
+    return {"a": a, "b": b}
 
 
 def _case(dtype, torch_dtype, relu):
@@ -127,7 +126,7 @@ def _case(dtype, torch_dtype, relu):
 
     return st.case(
         _program(dtype, relu),
-        inputs={("a", "b"): lambda: _inputs()[:2]},
+        inputs=_make_tie_inputs,
         golden=golden,
         name=f"explicit_{dtype}_relu{relu}",
         rtol=0,
@@ -167,7 +166,7 @@ def _two_groups_case():
 
     return st.case(
         main,
-        inputs={("a", "b"): lambda: _inputs()[:2]},
+        inputs=_make_tie_inputs,
         golden=golden,
         name="explicit_two_groups",
         rtol=0,

@@ -25,15 +25,6 @@ from harness import st
 SHAPE = (32, 128)
 
 
-def _seeded_gate_up() -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw ``gate`` then ``up`` sequentially from a single seed-0 generator."""
-    gen = torch.Generator().manual_seed(0)
-    return (
-        torch.randn(SHAPE, dtype=torch.float32, generator=gen),
-        torch.randn(SHAPE, dtype=torch.float32, generator=gen),
-    )
-
-
 def _unary_case(kernel, name, golden_of_x):
     """A one-input activation: output = f(x)."""
     return st.case(
@@ -52,9 +43,8 @@ def _gated_case(kernel, name, golden_of_gate_up):
     return st.case(
         kernel,
         inputs={
-            "gate": st.tensor(SHAPE, torch.float32),
-            "up": st.tensor(SHAPE, torch.float32),
-            ("gate", "up"): _seeded_gate_up,
+            "gate": st.randn(SHAPE, torch.float32, seed=0),
+            "up": st.randn(SHAPE, torch.float32, seed=1),
             "output": st.zeros(SHAPE, torch.float32),
         },
         name=name,

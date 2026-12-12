@@ -129,24 +129,14 @@ def _acc_pingpong_case():
     )
 
 
-def _seeded_vec_ab(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw ``a`` then ``b`` sequentially from one seed-0 generator so ``a != b``."""
-    gen = torch.Generator().manual_seed(0)
-    a = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
-    b = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
-    return a, b
-
-
 def _vec_pingpong_case(trips=NT):
     """UB ping-pong: the sum is ``a + b``, not ``b + b``."""
     rows = TR * trips
     return st.case(
         vector_slot_pingpong,
         inputs={
-            "a": st.tensor((rows, TC), torch.float32),
-            "b": st.tensor((rows, TC), torch.float32),
-            # Joint factory draws `a` then `b` once from seed 0 so `a + b` differs from `b + b`.
-            ("a", "b"): lambda r=rows: _seeded_vec_ab(r),
+            "a": st.randn((rows, TC), torch.float32, seed=0),
+            "b": st.randn((rows, TC), torch.float32, seed=1),
             "out": st.zeros((rows, TC), torch.float32),
             "trips": trips,
         },

@@ -27,21 +27,14 @@ SHAPE = (64, 64)
 TOL = {"rtol": 3e-3, "atol": 3e-3}
 
 
-def _seeded_randn_n(count: int) -> tuple[torch.Tensor, ...]:
-    """Draw *count* ``SHAPE`` FP32 tensors sequentially from one seed-0 generator."""
-    gen = torch.Generator().manual_seed(0)
-    return tuple(torch.randn(SHAPE, dtype=torch.float32, generator=gen) for _ in range(count))
-
-
 def _ungated_case(kernel, name, activation):
     """FFN whose gate projection feeds one activation: activation(hidden @ gate) @ down."""
     return st.case(
         kernel,
         inputs={
-            "hidden_states": st.tensor(SHAPE, torch.float32),
-            "gate_proj_weight": st.tensor(SHAPE, torch.float32),
-            "down_proj_weight": st.tensor(SHAPE, torch.float32),
-            ("hidden_states", "gate_proj_weight", "down_proj_weight"): lambda: _seeded_randn_n(3),
+            "hidden_states": st.randn(SHAPE, torch.float32, seed=0),
+            "gate_proj_weight": st.randn(SHAPE, torch.float32, seed=1),
+            "down_proj_weight": st.randn(SHAPE, torch.float32, seed=2),
             "output": st.zeros(SHAPE, torch.float32),
         },
         name=name,
@@ -61,16 +54,10 @@ def _swiglu_case():
     return st.case(
         ffn_swiglu,
         inputs={
-            "hidden_states": st.tensor(SHAPE, torch.float32),
-            "gate_proj_weight": st.tensor(SHAPE, torch.float32),
-            "up_proj_weight": st.tensor(SHAPE, torch.float32),
-            "down_proj_weight": st.tensor(SHAPE, torch.float32),
-            (
-                "hidden_states",
-                "gate_proj_weight",
-                "up_proj_weight",
-                "down_proj_weight",
-            ): lambda: _seeded_randn_n(4),
+            "hidden_states": st.randn(SHAPE, torch.float32, seed=0),
+            "gate_proj_weight": st.randn(SHAPE, torch.float32, seed=1),
+            "up_proj_weight": st.randn(SHAPE, torch.float32, seed=2),
+            "down_proj_weight": st.randn(SHAPE, torch.float32, seed=3),
             "output": st.zeros(SHAPE, torch.float32),
         },
         name="ffn_swiglu_64x64",
